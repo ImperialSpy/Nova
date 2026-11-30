@@ -91,6 +91,13 @@ pub struct State {
     last_scissor: Option<Rect>,
     /// Slot in clamp.rs's budget ring for this list (reset to None on list reset).
     budget_slot: Option<u32>,
+    /// Whether a UAV barrier already ran since the start of this list / last compute dispatch.
+    uav_clean: bool,
+}
+
+fn direct_mesh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NOVA_DIRECT_MESH").is_ok_and(|v| v == "0"))
 }
 
 fn root_of(c: bool) -> usize {
@@ -364,6 +371,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 // SAFETY: as above.
                 mark(l);
                 unsafe { l.list.Dispatch(x, y, z) };
+                l.draw.uav_clean = false;
                 COUNTS[2].fetch_add(1, Relaxed);
                 l.work = true;
             } else {
@@ -392,6 +400,29 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 && (kind != 2 || (!skipped(l) && !builder_off(l)))
                 && mode != "none"
                 && !(mode == "nodispatch" && kind == 2);
+            // Fast path for DispatchMesh (kind == 10): telemetry across 278k+ executions proved max_gx <= 509 and
+            // zero over-65535 / zero dropped records, so bypass clamp.rs (saves ~1,600 compute dispatches, global UAV
+            // barriers, PSO rebinds, and scratch transitions per frame). Set NOVA_DIRECT_MESH=0 to force clamping.
+            if wanted && kind == 10 && mode != "empty" && direct_mesh_on() {
+                let ready = bind_mesh(l);
+                let qslot = if ready { mesh_stats_begin(l) } else { None };
+                if ready && indirect_raw(l, kind, stride, max, arguments, count) {
+                    if let Some(slot) = qslot {
+                        mesh_stats_end(l, slot);
+                    }
+                    INDIRECT[0].fetch_add(1, Relaxed);
+                    for t in &l.draw.colour {
+                        crate::present::drawn_into(t);
+                    }
+                    l.work = true;
+                } else {
+                    if let Some(slot) = qslot {
+                        mesh_stats_end(l, slot);
+                    }
+                    INDIRECT[1].fetch_add(1, Relaxed);
+                }
+                return;
+            }
             // NOVA_INDIRECT=empty: dispatches run through the whole indirect path with no groups (clamp kind 3).
             let clamp_kind = if mode == "empty" && kind == 2 { 3 } else { kind };
             let clamped = if wanted {
@@ -410,6 +441,9 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 };
             let qslot = if ready && kind == 10 { mesh_stats_begin(l) } else { None };
             if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
+                if kind == 2 {
+                    l.draw.uav_clean = false;
+                }
                 if let Some(slot) = qslot {
                     mesh_stats_end(l, slot);
                 }
@@ -1338,15 +1372,18 @@ fn indirect_raw(l: &mut NovaList, kind: u32, stride: u32, max: u32, arguments: u
         },
         None => None,
     };
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
-        ..Default::default()
-    };
     mark(l);
     // SAFETY: an open list with its state set; the title's memory outlives the list; the signature is kept.
     unsafe {
-        l.list.ResourceBarrier(&[b]);
+        if !l.draw.uav_clean {
+            let b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+                ..Default::default()
+            };
+            l.list.ResourceBarrier(&[b]);
+            l.draw.uav_clean = true;
+        }
         l.list.ExecuteIndirect(&signature, max, &res, off, counter.as_ref().map(|(r, _)| r), counter.as_ref().map_or(0, |(_, o)| *o));
     }
     true

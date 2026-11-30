@@ -1532,8 +1532,11 @@ fn show_busiest() -> bool {
 }
 
 static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Incremented once per `present()` call (used by `descriptor::ensure_bindless` to scan once per frame).
+pub static PRESENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
+    PRESENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();

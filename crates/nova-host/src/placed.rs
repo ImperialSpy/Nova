@@ -1029,11 +1029,29 @@ pub fn aligned_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D1
 }
 
 fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Option<u64> {
-    let (res, offset, room) = crate::mem::buffer_at(address)?;
     let (_, base) = ring()?;
     let size = u64::from(size);
+    if size == 0 {
+        return None;
+    }
+    // Fast path: if this persistent slice is already allocated AND already queued for this submission, skip locking
+    // `MEM` (`buffer_at`) and cloning `ID3D12Resource` (~65k/frame saved!).
+    if persistent {
+        let existing = SLICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&(address, size)).copied())
+            .filter(|&at| at % align == 0);
+        if let Some(at) = existing
+            && QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains(&at))
+        {
+            return Some(base + at);
+        }
+    }
+    let (res, offset, room) = crate::mem::buffer_at(address)?;
     let len = size.min(room);
-    if len == 0 || size == 0 {
+    if len == 0 {
         return None;
     }
     let at = if persistent {

@@ -460,11 +460,11 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
 }
 
 /// Brings in any bindless slots copied into a visible view heap by title `memcpy` (for shaders using SLOT_STRIDES = 255
-/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per GPU execution batch.
+/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per presented frame (avoids scanning 1M slots 20x/frame).
 pub fn ensure_bindless(heap: This) {
-    static LAST_EXEC: AtomicU64 = AtomicU64::new(u64::MAX);
-    let exec = crate::present::EXEC[1].load(Relaxed);
-    if LAST_EXEC.swap(exec, Relaxed) == exec {
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::present::PRESENT_FRAME.load(Relaxed);
+    if LAST_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
     let count = with(|all| all.get(&(heap as usize)).filter(|h| h.visible.is_some()).map_or(0, |h| h.count));
