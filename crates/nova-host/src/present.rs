@@ -730,6 +730,23 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
             }
         }
     }
+    // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty)) or CPU since last scan.
+    crate::mem::refresh_dirty_mirrors();
+    {
+        static LAST_MIRROR_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let due = {
+            let mut last = LAST_MIRROR_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50)) {
+                *last = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            crate::mem::refresh_cpu_mirrors();
+        }
+    }
     // Textures to detile before these lists read them (placed.rs).
     let detiles = crate::placed::record();
     if run.is_empty() && detiles.is_none() {
@@ -1459,6 +1476,10 @@ fn show_busiest() -> bool {
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
+    // Refresh GPU mirror tiles for any CPU-written mirrored pages (e.g. Bink video planes, CPU-VA DirectStorage).
+    crate::mem::refresh_cpu_mirrors();
+    // Refresh CPU-rewritten single-mip placed textures (e.g. Bink video planes).
+    crate::placed::refresh_cpu_textures();
     if PRESENT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }

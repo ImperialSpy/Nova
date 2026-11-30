@@ -110,6 +110,36 @@ fn sample_hash(address: u64, len: u64) -> Option<u64> {
 unsafe impl Send for Placed {}
 
 static TEXTURES: Mutex<Option<HashMap<u64, Placed>>> = Mutex::new(None);
+/// Addresses of single-mip, CPU-reachable placed textures (e.g. Bink video planes) watched once per frame for CPU
+/// rewrites even when the title never re-creates their SRV.
+static CPU_WATCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Checks watched CPU-reachable single-mip placed textures once per frame and re-queues detiles when their sampled
+/// content hash changes (fixes Bink video planes rewritten in recycled pool pages without recreating SRVs).
+pub fn refresh_cpu_textures() {
+    let addrs: Vec<u64> = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if addrs.is_empty() {
+        return;
+    }
+    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_mut() else {
+        return;
+    };
+    let writes = WRITES.load(Relaxed);
+    for addr in addrs {
+        let Some(p) = all.get_mut(&addr) else {
+            continue;
+        };
+        if let Some(h) = sample_hash(addr, p.layout.size)
+            && h != p.cpu_hash
+            && queue(p, 0)
+        {
+            p.detiled_from = 0;
+            p.detiled_after = writes;
+            p.cpu_hash = h;
+        }
+    }
+}
 
 /// What the GPU must not lose before it is done with it (dropped after the GPU passed the submission).
 struct Keep(#[allow(dead_code)] Vec<ID3D12Resource>);
@@ -300,10 +330,17 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         return false;
     }
     // Detiled again if the view wants levels not detiled yet, DirectStorage wrote its pages since, or (for CPU-updated
-    // textures like video frames / UI) the sampled content hash changed.
+    // textures like Bink video planes / UI) the sampled content hash changed.
     let writes = WRITES.load(Relaxed);
     let ds_written = writes > p.detiled_after && last_write(&p.pages) > p.detiled_after;
-    let cpu_now = if p.pages.is_empty() { sample_hash(address, p.layout.size) } else { None };
+    let watchable = p.pages.is_empty() || (p.mips == 1 && p.slices == 1 && p.layout.size <= (8 << 20));
+    let cpu_now = if watchable { sample_hash(address, p.layout.size) } else { None };
+    if cpu_now.is_some() && p.mips == 1 && p.slices == 1 && p.layout.size <= (8 << 20) {
+        let mut w = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() < 256 && !w.contains(&address) {
+            w.push(address);
+        }
+    }
     let cpu_written = cpu_now.is_some_and(|h| h != p.cpu_hash);
     if first < p.detiled_from || ds_written || cpu_written {
         let from = first.min(if p.detiled_from == u32::MAX { first } else { p.detiled_from });
@@ -728,6 +765,8 @@ const CPU_PERSISTENT: u64 = 64 << 20;
 static CPU_PERSIST_NEXT: AtomicU64 = AtomicU64::new(0);
 static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(CPU_PERSISTENT);
 static CPU_SLICES: Mutex<Option<HashMap<(u64, u32), u64>>> = Mutex::new(None);
+/// Persistent `CPU_RING` offsets already refreshed in the current submission (dedupes per-draw `memcpy`).
+static CPU_QUEUED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
 fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
     static R: OnceLock<Option<(ID3D12Resource, u64, usize)>> = OnceLock::new();
@@ -811,10 +850,16 @@ pub fn cpu_buffer_copy_persistent(address: u64, size: u32, align: u64) -> Option
     Some((res.clone(), off, base + off))
 }
 
-/// Refreshes a persistent `CPU_RING` slice in place from CPU-reachable title memory.
+/// Refreshes a persistent `CPU_RING` slice in place from CPU-reachable title memory (at most once per submission).
 pub fn refresh_cpu_copy(address: u64, size: u32, ring_off: u64) {
     if address == 0 || size == 0 || ring_off + u64::from(size) > CPU_PERSISTENT {
         return;
+    }
+    {
+        let mut q = CPU_QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.get_or_insert_with(Default::default).insert(ring_off) {
+            return;
+        }
     }
     if !nova_d3d12x::device::backend().cpu_reaches(address, u64::from(size)) {
         return;
@@ -1120,6 +1165,9 @@ pub struct Detiles {
 /// The detiles queued since the last submission, recorded in a list of ours (None: none). At most 256 MB of staging
 /// a submission; the rest waits for the next.
 pub fn record() -> Option<Detiles> {
+    if let Some(q) = CPU_QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        q.clear();
+    }
     let copies = {
         let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
         let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));

@@ -1,36 +1,21 @@
-# Ordem de construção do nova
+# Nova Build Order
 
-0. (feito) Desenho, hipóteses, contratos.
-1. Bancadas T1 e T2 (programas pequenos, rodam sem o jogo): decidem H1 e H2 antes de qualquer integração.
-   -> escritas em 2026-11-29 (nova/bench; `cargo run --release --bin t1` / `--bin t2`), ainda NÃO compiladas nem
-      rodadas. PRÓXIMO PASSO DO USUÁRIO: compilar e rodar as duas (de preferência t2 também com NOVA_DEBUG=1 e com
-      NOVA_T2_QUEUE=copy) e colar as saídas no diário.
-2. nova-mem: modelo de regiões/classes/backing (este repositório, crates/nova-mem) — puro Rust, testável. (feito)
-3. nova-gpu: memory.rs (feito: XMem → backings atrás do trait Host, 5 testes); falta o Host de verdade (D3D12:
-   GPU upload heap + recurso colocado + Map; buffer reservado + VirtualAlloc NOACCESS; heap de páginas; UpdateTileMappings),
-   que depende das respostas da T1/T2. Depois: objetos D3D12X mínimos (device, fila, lista, fence) sobre o host D3D12, com o back end de memória do
-   nova; integração com victory-hle (a tabela de exports de xmem e d3d12 aponta para o nova sob uma chave).
-4. Primeiro alvo: o menu do jogo (30 fps, poucos draws) com o tradutor de shaders do VIctory.
-5. Depois: gameplay da prisão; comparar com o VIctory no mesmo trajeto.
+0. (done) Architecture, hypotheses, and console memory contracts.
+1. Benchmarks `t1` and `t2` (standalone Windows programs, no game required): validate memory hypotheses H1 and H2 before integration (`bench/`, `cargo run --release --bin t1` / `--bin t2`).
+2. `nova-mem`: region/class/backing model (`crates/nova-mem`) — pure Rust, unit-tested. (done)
+3. `nova-gpu`: `memory.rs` (done: `XMem` → backings behind the `Host` trait, unit-tested) + real D3D12 `Host` (`GPU_UPLOAD` heap + placed resource + `Map`; reserved buffer + `VirtualAlloc` `NOACCESS`; page heaps; `UpdateTileMappings`). Then minimal D3D12.X objects (device, queue, list, fence) over the D3D12 host with Nova's memory backend, integrated into `victory-hle` under `VICTORY_RENDERER=nova`.
+4. First target: title menu (30 fps, low draw count) using VIctory's shader translator.
+5. Next target: opening gameplay and cutscenes; benchmark and compare against VIctory on the same scene.
 
-## Virada de 2026-11-29 (15h): o nova vira o renderizador; o VIctory vira fornecedor de peças
-Por quê: o estágio A (heap de 32 bits na VRAM dentro do VIctory) mostrou que cada peça do nova enxertada no
-victory-gpu briga com a premissa dele (memória do jogo na RAM + cópias + vigilância): leituras da CPU na VRAM vindas
-de refresh, descritores (40 mil/frame), fills (10 mil/frame), texturas; menu 8 fps contra 21–23. O problema é o
-desenho do victory-gpu (~120 mil linhas, metade é máquina de cópias), não a memória do nova.
-O que fica do VIctory (código que não pesa no fps): victory-loader + victory-pe (carregar o exe), victory-hle (sistema:
-kernel, áudio, entrada, arquivos... menos xmem gráfico e d3d12x), victory-shader (tradutor RDNA2 → DXIL),
-victory-formats (formatos/tiling de textura). Sai: victory-gpu inteiro.
-O que o nova faz (crates novas, sobre nova-mem/nova-gpu já testados):
-1. nova-d3d12x: os objetos D3D12.X que o jogo chama (device, fila, listas, fence, heaps de descritores, recursos
-   colocados, PSO/root signature), com a mesma tabela de métodos que o jogo espera (offsets conferidos no VIctory).
-2. Memória: toda memória gráfica pelo XMem do nova (heap de 32 bits, V, C, pools) — feito e testado (t1–t4).
-3. Descritores: heap de descritores do jogo = heap de descritores do host, slot a slot; Create*View escreve direto no
-   slot do host. Nenhuma leitura de descritor por draw (o VIctory lê 40 mil por frame).
-4. Listas: gravadas direto em listas do host, endereço → recurso + offset (nova-gpu list.rs); CB em 16 B por cópia
-   na GPU (t4: 0,02 µs) ou view crua.
-5. Shaders: victory-shader como biblioteca (traduz + metadados de root/user data); o nova monta root signature e binds.
-6. Texturas: recurso do host + detile NA GPU a partir da memória do jogo na VRAM (nunca a CPU lendo VRAM).
-Alvo 1: o menu. Primeiro passo: inventário da superfície D3D12.X que o jogo usa (imports, métodos chamados por slot,
-o que o VIctory implementa por slot), para dimensionar.
-Estágio A (VICTORY_NOVA=1) fica desligado, só como referência de medição.
+## Pivot: Nova as the Renderer, VIctory as the Runtime Provider
+Why: early prototyping (placing the 32-bit heap in VRAM inside VIctory) showed that grafting Nova's memory model into `victory-gpu` fights its core premise (title memory in RAM + shadow copies + change watching): CPU reads of VRAM from refreshes, descriptor scans (~40k/frame), fills (~10k/frame), and texture re-uploads dropped menu performance from 21–23 fps to 8 fps. The bottleneck is `victory-gpu`'s shadow-copy architecture, not Nova's memory placement.
+
+What stays from VIctory (code that does not bottleneck FPS): `victory-loader` + `victory-pe` (executable loading), `victory-hle` (OS/kernel/audio/input/files, except graphics `xmem` and `d3d12x`), `victory-shader` (RDNA2 → DXIL translator), `victory-formats` (texture formats/tiling). Replaced: `victory-gpu` in full.
+
+What Nova provides (new crates built over `nova-mem` / `nova-gpu`):
+1. `nova-d3d12x`: the D3D12.X objects titles call (device, queue, command lists, fences, descriptor heaps, placed resources, PSO/root signature), matching the exact vtable layouts expected by titles.
+2. **Memory**: all graphics memory managed by Nova's `XMem` (32-bit heap, `V`, `C`, physical pools) — validated by benches `t1`–`t4`.
+3. **Descriptors**: title descriptor heap = host descriptor heap, slot-for-slot; `Create*View` writes directly to the host slot.
+4. **Command lists**: recorded directly into host D3D12 command lists, resolving title address → host resource + offset (`nova-gpu` `list.rs`).
+5. **Shaders**: `victory-shader` used as a library (translates RDNA2 → DXIL + root/user-data metadata); Nova constructs root signatures and bindings.
+6. **Textures**: native host resources + GPU compute detiling directly from Nova's VRAM backing blocks (avoiding CPU reads of VRAM).

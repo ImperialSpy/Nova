@@ -1,15 +1,10 @@
-# Contratos do console usados pelo nova
+# Console Contracts Used by Nova
 
-1. Classe por reserva (XMemVirtualAlloc, graphics-memory-overview): proteção da GPU (NOACCESS 0x800, READONLY 0x1000,
-   READWRITE 0x2000, EXECUTE 0x4000/0x8000/0x10000), COHERENT 0x20000 (onion), NOCACHE 0x40000, WC 0x400 e NOCACHE CPU
-   fixados na reserva; o commit não muda.
-2. Visibilidade CPU→GPU: memória não coerente exige flush do jogo antes da leitura da GPU (barreira de WC + flush de
-   cache da GPU); na prática, o que a GPU vê é o escrito antes da submissão.
-3. Visibilidade GPU→CPU: só depois de fence esperado pelo jogo.
-4. CopyPageMappingsX / BatchX (fila de gráficos ou DMA): muda só as tabelas da GPU, na linha do tempo da GPU, com o
-   pipeline drenado antes (salvo NO_HAZARD) e TLB limpo depois; CPU não muda. Pool registrado com RegisterPagePoolX
-   (páginas travadas). Tipos de faixa: páginas crescentes, página constante, nula, pular.
-5. Recurso = endereço: CreatePlacedResourceX em VA do jogo; views direto de VA (CreatePlacedShaderResourceViewX).
-6. Constant buffer: alinhamento 16 B (PC: 256 B).
-7. Filas: só uma de gráficos; compute/DMA por pipe; filas não são thread-safe (o jogo sincroniza).
-8. Descritores: cópias de qualquer heap; leitura de heap visível pela CPU é WC (lenta) no console também.
+1. **Class per reservation** (`XMemVirtualAlloc`, graphics-memory-overview): GPU protection (`NOACCESS` `0x800`, `READONLY` `0x1000`, `READWRITE` `0x2000`, `EXECUTE` `0x4000`/`0x8000`/`0x10000`), `COHERENT` `0x20000` (onion), `NOCACHE` `0x40000`, `WC` `0x400`, and CPU `NOCACHE` are fixed at reservation time; commit does not change them.
+2. **CPU→GPU visibility**: non-coherent memory requires a flush by the title before GPU reads (write-combining barrier + GPU cache flush); in practice, what the GPU sees is what was written before submission.
+3. **GPU→CPU visibility**: only after a fence waited on by the title.
+4. **CopyPageMappingsX / BatchX** (graphics or DMA queue): modifies only the GPU page tables on the GPU timeline, with the pipeline drained beforehand (unless `NO_HAZARD`) and TLB invalidated afterwards; CPU mappings do not change. Pool registered via `RegisterPagePoolX` (locked pages). Range kinds: incrementing pages, constant page, null, skip.
+5. **Resource = address**: `CreatePlacedResourceX` at a title VA; views created directly from a VA (`CreatePlacedShaderResourceViewX`).
+6. **Constant buffer**: 16-byte alignment on console (256-byte on PC).
+7. **Queues**: single graphics queue; compute/DMA by pipe; queues are not thread-safe (the title synchronizes externally).
+8. **Descriptors**: copies from any heap; reading a CPU-visible heap is write-combined (slow) on console as well.

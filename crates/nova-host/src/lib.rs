@@ -345,6 +345,7 @@ fn status() {
                     aliased_none = placed::ALIASED[2].load(Relaxed),
                     "nova textures"
                 );
+                draw::log_mesh_stats();
                 let v = |i: usize| nova_d3d12x::view::COUNTS[i].load(Relaxed);
                 let d = |i: usize| descriptor::COUNTS[i].load(Relaxed);
                 tracing::warn!(

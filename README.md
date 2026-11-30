@@ -1,8 +1,8 @@
 # Nova
 
 Nova is an experimental Direct3D 12.X layer for running Xbox Series (GDK) titles on Windows PCs with Direct3D 12. It
-is a personal research project: it is incomplete, it does not render a correct image yet, and it is not meant for
-general use.
+is a personal research project: it is incomplete, rendering still has visual artifacts and performance work ahead, and
+it is not meant for general use.
 
 It is not a fork. The memory model and the D3D12.X layer (devices, queues, command lists, descriptors, pipelines,
 textures, presentation) are written from scratch around a different architecture. Several parts are reused from, or
@@ -68,10 +68,35 @@ every submission that reads them), placed textures detiled on the GPU, two-plane
 (one-argument signatures, records clamped on the GPU first), memory by address for translated shaders (`SLOT_MEMORY`
 directory over the host buffers themselves).
 
-Not yet: a correct image, depth views, textures written by the CPU or by GPU copies, the raytracing structure builder
-(off, as in VIctory), raytracing, GDS. See `docs/`.
+Not yet: artifact-free textures/lighting, full depth view coverage, GPU-copy texture invalidation, VRAM eviction/LRU,
+the raytracing structure builder (off, as in VIctory), raytracing, GDS. See `docs/`.
 
-## Where it stands (2026-12-01)
+## Where it stands (2026-12-01, 3D World & Bink Video Rendering!)
+
+**Full 3D cutscene/world geometry and Bink loading videos now render on screen!**
+
+- **Root cause of black 3D world & green Bink videos fixed** (`memory.rs`, `mem.rs`, `present.rs`):
+  Hardware `PIPELINE_STATISTICS` on the `1280×720` G-Buffer `ExecuteIndirect(DispatchMesh)` draws showed
+  `c_inv=1408, c_prim=768, ps_inv=0` — exact multiples of 128 triangles passing the clipper with zero rasterized
+  pixels, proving mesh vertex buffers were reading all zeros (every triangle collapsed to the object origin).
+  Meanwhile `nova memory` reported `mirrored_pages: 35,253` (~2.2 GiB of streamed PC-RAM pages mirrored to GPU tiles
+  in `V`) with **`mirror_refreshes: 0`**! Titles map physical pages into `V` *first* and fill them *afterwards* via
+  DirectStorage (`write_physical`) or CPU writes (including recycled Bink video planes), and `nova-host` never called
+  `refresh_mirrors()`.
+  - Added O(dirty) `refresh_dirty_mirrors()` on every GPU submission (`execute()`) for DirectStorage `write_physical`
+    writes, plus `refresh_cpu_mirrors()` (16-word page sample hash) per frame in `present()` (and periodic in
+    `execute()`) to catch CPU-VA DirectStorage writes and CPU-rewritten video planes, also notifying `placed.rs` to
+    re-detile modified textures.
+  - Result: `ps_inv` jumped from `0` to `28,589+`, 3D world geometry/lighting/foliage appeared immediately, and Bink
+    loading videos render cleanly instead of solid green.
+- **Persistent 64 MiB + 64 MiB CPU upload ring** (`placed.rs`, `descriptor.rs`): `0x9...` (onion/CPU-only) buffers
+  and placed resources refresh per-submission with dedupe (`CPU_QUEUED`).
+- **Known issues / next focus**:
+  - Cutscene performance is currently ~1–3 FPS due to `refresh_cpu_mirrors()` scanning ~54k mirrored pages too
+    frequently inside `execute()` and ~15 GiB of detiled textures causing VRAM oversubscription/PCIe paging.
+  - Some 3D surfaces show swizzled/block-compressed texture artifacts.
+
+## Earlier milestone (2026-12-01, GPU hangs fixed)
 
 With the defaults below the game boots, loads, plays the cutscene and runs gameplay for minutes without a device loss
 (5 min tested, about 11 million indirect executions, 5 to 7 fps). The menu and the gameplay interface are drawn (health
@@ -154,7 +179,7 @@ draws' state.
 - `crates/nova-d3d12x`: the D3D12.X objects the title calls (method tables, lists, descriptors, pipelines).
 - `crates/nova-host`: the Windows back end (D3D12 device, host lists, descriptors, pipelines, textures, present).
 - `bench`: stand-alone Windows benchmarks of the memory hypotheses.
-- `docs`: design notes (in Portuguese).
+- `docs`: design notes.
 
 ## Building
 

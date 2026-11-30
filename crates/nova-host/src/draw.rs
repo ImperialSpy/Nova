@@ -408,7 +408,11 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                     10 => bind_mesh(l),
                     _ => bind(l, false),
                 };
+            let qslot = if ready && kind == 10 { mesh_stats_begin(l) } else { None };
             if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
+                if let Some(slot) = qslot {
+                    mesh_stats_end(l, slot);
+                }
                 INDIRECT[0].fetch_add(1, Relaxed);
                 if kind != 2 {
                     for t in &l.draw.colour {
@@ -417,6 +421,9 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 }
                 l.work = true;
             } else {
+                if let Some(slot) = qslot {
+                    mesh_stats_end(l, slot);
+                }
                 if let Some(c) = &clamped {
                     // Return scratch to COMMON so the next clamp on this list does not hit D3D12 error 527.
                     crate::clamp::release(&l.list, c);
@@ -438,6 +445,146 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         }
         Command::RootSignature { .. } => {}
     }
+}
+
+/// Hardware `PIPELINE_STATISTICS` query sampling up to 16 indirect mesh draws targeting the 1280x720 G-Buffer,
+/// so we see CInvocations / CPrimitives / PSInvocations directly from the GPU.
+struct MeshQuery {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    map: *const u64,
+}
+// SAFETY: D3D12 objects are free-threaded; `map` points to a persistently mapped readback buffer.
+unsafe impl Send for MeshQuery {}
+unsafe impl Sync for MeshQuery {}
+
+const MESH_QUERY_SLOTS: u32 = 16;
+const MESH_QUERY_STRIDE: u64 = 128;
+static MESH_QUERY_SEEN: AtomicU64 = AtomicU64::new(0);
+static MESH_QUERY_USED: AtomicU64 = AtomicU64::new(0);
+
+fn mesh_query() -> Option<&'static MeshQuery> {
+    static Q: OnceLock<Option<MeshQuery>> = OnceLock::new();
+    Q.get_or_init(|| {
+        let g = gpu()?;
+        // SAFETY: plain query heap + readback buffer creation.
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            g.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+                        Count: MESH_QUERY_SLOTS,
+                        NodeMask: 0,
+                    },
+                    &mut heap,
+                )
+                .ok()?;
+            let heap = heap?;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(MESH_QUERY_SLOTS) * MESH_QUERY_STRIDE,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb: Option<ID3D12Resource> = None;
+            let _va = crate::mem::driver_allocates();
+            g.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .ok()?;
+            let readback = rb?;
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            Some(MeshQuery { heap, readback, map: ptr.cast() })
+        }
+    })
+    .as_ref()
+}
+
+fn mesh_stats_begin(l: &NovaList) -> Option<u32> {
+    if MESH_QUERY_USED.load(Relaxed) >= u64::from(MESH_QUERY_SLOTS) {
+        return None;
+    }
+    let is_gbuf = l.draw.colour.first().is_some_and(|t| {
+        // SAFETY: live host texture.
+        let d = unsafe { t.GetDesc() };
+        d.Width == 1280 && d.Height == 720
+    });
+    if !is_gbuf {
+        return None;
+    }
+    if MESH_QUERY_SEEN.fetch_add(1, Relaxed) % 200 != 0 {
+        return None;
+    }
+    let slot = MESH_QUERY_USED.fetch_add(1, Relaxed) as u32;
+    if slot >= MESH_QUERY_SLOTS {
+        return None;
+    }
+    let q = mesh_query()?;
+    // SAFETY: an open list and a live query heap.
+    unsafe { l.list.BeginQuery(&q.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, slot) };
+    Some(slot)
+}
+
+fn mesh_stats_end(l: &NovaList, slot: u32) {
+    let Some(q) = mesh_query() else {
+        return;
+    };
+    // SAFETY: matching EndQuery + ResolveQueryData into our readback buffer.
+    unsafe {
+        l.list.EndQuery(&q.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, slot);
+        l.list.ResolveQueryData(
+            &q.heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            slot,
+            1,
+            &q.readback,
+            u64::from(slot) * MESH_QUERY_STRIDE,
+        );
+    }
+}
+
+/// Logs hardware pipeline statistics collected from sampled 1280x720 G-Buffer indirect mesh draws.
+pub fn log_mesh_stats() {
+    let used = (MESH_QUERY_USED.load(Relaxed) as u32).min(MESH_QUERY_SLOTS);
+    if used == 0 {
+        return;
+    }
+    let Some(q) = mesh_query() else {
+        return;
+    };
+    let (mut c_inv, mut c_prim, mut ps_inv) = (0u64, 0u64, 0u64);
+    // SAFETY: persistently mapped readback buffer of `MESH_QUERY_SLOTS * 128` bytes.
+    unsafe {
+        for s in 0..used {
+            let base = q.map.add(s as usize * (MESH_QUERY_STRIDE as usize / 8));
+            c_inv = c_inv.saturating_add(base.add(5).read_volatile());
+            c_prim = c_prim.saturating_add(base.add(6).read_volatile());
+            ps_inv = ps_inv.saturating_add(base.add(7).read_volatile());
+        }
+    }
+    tracing::warn!(
+        target: "nova",
+        samples = used,
+        c_inv,
+        c_prim,
+        ps_inv,
+        "nova mesh stats (1280x720 G-Buffer)"
+    );
 }
 
 /// Texture copies run on the GPU: buffer-to-texture (uploads, video, UI), texture-to-texture, and dropped.

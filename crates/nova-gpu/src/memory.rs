@@ -480,6 +480,7 @@ impl<H: Host> XMem<H> {
                     self.ram_free.push((pool, at, slot));
                 }
                 self.mirrors.remove(p);
+                self.dirty.remove(p);
             }
         }
     }
@@ -701,6 +702,41 @@ impl<H: Host> XMem<H> {
         }
         self.report.mirror_refreshes += due.len() as u64;
         due.len() as u64
+    }
+
+    /// Fast O(dirty) submission-time refresh: copies only mirrored pages explicitly marked dirty (e.g. DirectStorage
+    /// `write_physical` writes into pages that were already mapped into `V`).
+    pub fn refresh_dirty_mirrors(&mut self) -> u64 {
+        if self.dirty.is_empty() {
+            return 0;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut refreshed = 0u64;
+        for page in dirty {
+            if let Some(&(at, block, tile)) = self.mirrors.get(&page) {
+                self.host.copy_to_tile(block, tile, at);
+                refreshed += 1;
+            }
+        }
+        self.report.mirror_refreshes += refreshed;
+        refreshed
+    }
+
+    /// Scans all mirrored pages (and drains `dirty`), calling `changed(page, pc_address)` for non-dirty entries,
+    /// copies every changed page to its card mirror tile, and returns the physical page numbers refreshed.
+    pub fn refresh_mirrors_returning(&mut self, mut changed: impl FnMut(u64, u64) -> bool) -> Vec<u64> {
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut due: Vec<(u64, u64, BlockId, u32)> = Vec::new();
+        for (&page, &(at, block, tile)) in &self.mirrors {
+            if dirty.contains(&page) || changed(page, at) {
+                due.push((page, at, block, tile));
+            }
+        }
+        for &(_, at, block, tile) in &due {
+            self.host.copy_to_tile(block, tile, at);
+        }
+        self.report.mirror_refreshes += due.len() as u64;
+        due.into_iter().map(|(p, ..)| p).collect()
     }
 
     /// Where the CPU sees physical page `page`, giving it storage (a tile of the page heap) if it has none yet.

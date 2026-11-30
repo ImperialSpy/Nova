@@ -529,12 +529,88 @@ impl Host for CardHost {
         if let Some(Blk::Ram { va }) = self.blocks.get(&block) {
             // SAFETY: as below, in PC memory (NOVA_ALL_RAM).
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, va.cast::<u8>().add(tile as usize * TILE as usize), TILE as usize) };
+            record_mirror_hash(from);
             return;
         }
         if let Some(Blk::Heap { ptr: Some(p), .. }) = self.blocks.get(&block) {
             // SAFETY: `from` is a 64 KB page of PC memory of the title's; the tile is inside the mapped heap.
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, p.add(tile as usize * TILE as usize), TILE as usize) };
+            record_mirror_hash(from);
         }
+    }
+}
+
+/// Fast 16-word sample hash across a 64 KiB `Blk::Pool` page (one `u64` per 4 KiB sub-page, plus offset 64).
+/// SAFETY: `at` is always inside a live `Blk::Pool` view (`MapViewOfFile3`, `SEC_COMMIT | PAGE_READWRITE`),
+/// which stays mapped for the lifetime of the process.
+fn sample_page_hash(at: u64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let p = at as *const u8;
+    // SAFETY: `at..at + 64 KiB` is a committed pool page.
+    unsafe {
+        for k in 0..16usize {
+            let w = p.add(k * 4096).cast::<u64>().read_unaligned();
+            h ^= w;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let w = p.add(64).cast::<u64>().read_unaligned();
+        h ^= w;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+static MIRROR_HASHES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIRROR_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_mirror_hash(at: u64) {
+    let h = sample_page_hash(at);
+    let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    m.get_or_insert_with(HashMap::new).insert(at, h);
+}
+
+/// O(dirty) refresh of mirrored pages written by DirectStorage (`write_physical`) after they were mapped into `V`.
+pub fn refresh_dirty_mirrors() -> u64 {
+    let n = with(|x| x.refresh_dirty_mirrors());
+    if n > 0 {
+        MIRROR_DIRTY.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    n
+}
+
+/// Periodic / per-frame scan of all mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
+/// Bink video planes) that bypassed `write_physical`. Also marks changed pages dirty for `placed.rs` texture detiles.
+pub fn refresh_cpu_mirrors() -> u64 {
+    let changed = with(|x| {
+        // Move the map out in O(1) so `copy_to_tile` -> `record_mirror_hash` never deadlocks on `MIRROR_HASHES`.
+        let mut prev = {
+            let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+            h.take().unwrap_or_default()
+        };
+        let pages = x.refresh_mirrors_returning(|_page, at| {
+            let now = sample_page_hash(at);
+            match prev.get(&at) {
+                Some(&old) => old != now,
+                None => true,
+            }
+        });
+        {
+            let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(updated) = h.take() {
+                prev.extend(updated);
+            }
+            *h = Some(prev);
+        }
+        pages
+    });
+    if !changed.is_empty() {
+        let n = changed.len() as u64;
+        MIRROR_CPU.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        crate::placed::pages_written(&changed);
+        n
+    } else {
+        0
     }
 }
 
@@ -756,5 +832,7 @@ pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
 
 /// For the log: the memory report.
 pub fn report() -> String {
-    with(|x| format!("{:?}; tile calls {}; PC pools {}, views {}", x.report, x.host.tile_calls, x.host.pools, x.host.views))
+    let dirty = MIRROR_DIRTY.load(std::sync::atomic::Ordering::Relaxed);
+    let cpu = MIRROR_CPU.load(std::sync::atomic::Ordering::Relaxed);
+    with(|x| format!("{:?}; tile calls {}; PC pools {}, views {}; mirror_dirty {}, mirror_cpu {}", x.report, x.host.tile_calls, x.host.pools, x.host.views, dirty, cpu))
 }
