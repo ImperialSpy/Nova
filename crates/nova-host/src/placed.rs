@@ -50,6 +50,10 @@ static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_OVERLAP: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_UNMAP: AtomicU64 = AtomicU64::new(0);
+/// Detile pool reuse hits, pool buffer allocations, and already-detiled mips skipped.
+pub static DETILE_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+pub static DETILE_POOL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+pub static DETILE_MIPS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn evict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -476,7 +480,13 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     let cpu_written = cpu_now.is_some_and(|h| h != p.cpu_hash);
     if first < p.detiled_from || ds_written || cpu_written {
         let from = first.min(if p.detiled_from == u32::MAX { first } else { p.detiled_from });
-        if queue(p, from) {
+        let to = if !ds_written && !cpu_written && p.detiled_from < p.mips {
+            DETILE_MIPS_SKIPPED.fetch_add(u64::from(p.mips - p.detiled_from), Relaxed);
+            p.detiled_from
+        } else {
+            p.mips
+        };
+        if queue_range(p, from, to) {
             p.detiled_from = from;
             p.detiled_after = writes;
             if let Some(h) = cpu_now {
@@ -1067,6 +1077,15 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
 /// Queues the detile of `p` from level `from` on; false: the GPU cannot read its memory (or the layout runs past
 /// it).
 fn queue(p: &Placed, from: u32) -> bool {
+    queue_range(p, from, p.mips)
+}
+
+/// Queues the detile of `p` for mip levels `from..to`.
+fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
+    let to = to.min(p.mips);
+    if from >= to {
+        return true;
+    }
     let Some(g) = gpu() else {
         return false;
     };
@@ -1090,7 +1109,7 @@ fn queue(p: &Placed, from: u32) -> bool {
     let mut staging = 0u64;
     let mut reach = 0u64;
     for slice in 0..p.slices {
-        for mip in from..p.mips {
+        for mip in from..to {
             let index = mip + slice * p.mips;
             let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut rows = 0u32;
@@ -1293,8 +1312,22 @@ fn buffer(heap: D3D12_HEAP_TYPE, bytes: u64, unordered: bool) -> Option<ID3D12Re
     r
 }
 
+struct DetileSlot {
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: u64,
+    /// Persistently mapped UPLOAD buffer reused for all jobs' offset tables in a submission: (res, ptr, gpu_va, cap).
+    tables: Option<(ID3D12Resource, *mut u8, u64, u64)>,
+    /// DEFAULT UAV buffer reused sequentially for every job's detile staging in a submission: (res, gpu_va, cap).
+    staging: Option<(ID3D12Resource, u64, u64)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; `tables` pointer stays valid for the lifetime of its `ID3D12Resource`
+// and is only written while the slot's fence has completed (`fence <= done`).
+unsafe impl Send for DetileSlot {}
+
 /// Lists of ours for detiles and the fence value of their last submission.
-static LISTS: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>> = Mutex::new(Vec::new());
+static LISTS: Mutex<Vec<DetileSlot>> = Mutex::new(Vec::new());
 
 /// A recorded detile list: which of ours (to note its submission) and what it names.
 pub struct Detiles {
@@ -1335,31 +1368,71 @@ pub fn record() -> Option<Detiles> {
     let g = gpu()?;
     let pass = pass()?;
     let done = g.done();
+    let total_tables: u64 = jobs.iter().map(|j| (j.tables.len() as u64 * 4).next_multiple_of(256)).sum();
+    let max_staging: u64 = jobs.iter().map(|j| j.staging).max().unwrap_or(0);
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = match lists.iter().position(|l| l.2 <= done) {
+    let slot = match lists.iter().position(|l| l.fence <= done) {
         Some(i) => i,
         None => {
             let _va = crate::mem::driver_allocates();
             // SAFETY: plain creation.
             unsafe {
-                let a: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let l: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).ok()?;
-                l.Close().ok()?;
-                lists.push((a, l, 0));
+                let alloc: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
+                list.Close().ok()?;
+                lists.push(DetileSlot { alloc, list, fence: 0, tables: None, staging: None });
             }
             lists.len() - 1
         }
     };
     // (Not reused before the submission notes its fence value.)
-    lists[slot].2 = u64::MAX;
-    let (a, l) = (lists[slot].0.clone(), lists[slot].1.clone());
+    lists[slot].fence = u64::MAX;
+    // Grow this slot's reusable tables/staging buffers only if needed (0 CreateCommittedResource on steady state!).
+    let mut keep = Vec::new();
+    let pooled_tables = if total_tables > 0 {
+        let need_new = lists[slot].tables.as_ref().is_none_or(|t| t.3 < total_tables);
+        if need_new {
+            let cap = total_tables.next_power_of_two().max(4 << 20);
+            if let Some(res) = buffer(D3D12_HEAP_TYPE_UPLOAD, cap, false) {
+                let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: freshly created UPLOAD buffer, stays mapped for the lifetime of `res`.
+                if unsafe { res.Map(0, None, Some(&mut at)) }.is_ok() && !at.is_null() {
+                    let va = unsafe { res.GetGPUVirtualAddress() };
+                    DETILE_POOL_ALLOCS.fetch_add(1, Relaxed);
+                    if let Some((old, ..)) = lists[slot].tables.replace((res, at.cast::<u8>(), va, cap)) {
+                        keep.push(old);
+                    }
+                }
+            }
+        }
+        lists[slot].tables.as_ref().map(|(r, p, va, _)| (r.clone(), *p, *va))
+    } else {
+        None
+    };
+    let pooled_staging = if max_staging > 0 {
+        let need_new = lists[slot].staging.as_ref().is_none_or(|s| s.2 < max_staging);
+        if need_new {
+            let cap = max_staging.next_power_of_two().max(16 << 20);
+            if let Some(res) = buffer(D3D12_HEAP_TYPE_DEFAULT, cap, true) {
+                // SAFETY: freshly created DEFAULT UAV buffer.
+                let va = unsafe { res.GetGPUVirtualAddress() };
+                DETILE_POOL_ALLOCS.fetch_add(1, Relaxed);
+                if let Some((old, ..)) = lists[slot].staging.replace((res, va, cap)) {
+                    keep.push(old);
+                }
+            }
+        }
+        lists[slot].staging.as_ref().map(|(r, va, _)| (r.clone(), *va))
+    } else {
+        None
+    };
+    let (a, l) = (lists[slot].alloc.clone(), lists[slot].list.clone());
     drop(lists);
     let unused = |slot: usize| {
         if let Some(e) = LISTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot) {
-            e.2 = 0;
+            e.fence = 0;
         }
     };
-    let mut keep = Vec::new();
     // SAFETY (all): a list of ours the GPU is done with; resources kept until the GPU passes this submission.
     unsafe {
         let _ = a.Reset();
@@ -1375,58 +1448,60 @@ pub fn record() -> Option<Detiles> {
         }
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
-        for job in jobs.drain(..) {
-            let (Some(tables), Some(staging)) =
-                (buffer(D3D12_HEAP_TYPE_UPLOAD, job.tables.len() as u64 * 4, false), buffer(D3D12_HEAP_TYPE_DEFAULT, job.staging, true))
-            else {
-                continue;
-            };
-            let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
-            if tables.Map(0, None, Some(&mut at)).is_err() || at.is_null() {
-                continue;
-            }
-            std::ptr::copy_nonoverlapping(job.tables.as_ptr(), at.cast::<u32>(), job.tables.len());
-            tables.Unmap(0, None);
-            l.SetComputeRootShaderResourceView(1, job.source);
-            l.SetComputeRootShaderResourceView(2, tables.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(3, staging.GetGPUVirtualAddress());
-            for sub in &job.subs {
-                let [w, h, d, eb, ..] = sub.k;
-                l.SetComputeRoot32BitConstants(0, 9, sub.k.as_ptr().cast(), 0);
-                let across = if eb >= 4 { w } else { w.div_ceil(4 / eb) };
-                l.Dispatch(across.div_ceil(8), h.div_ceil(8), d.max(1));
-            }
-            l.ResourceBarrier(&[
-                crate::present::transition(&staging, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            let desc = job.texture.GetDesc();
-            for sub in &job.subs {
-                if let Some(why) = bad_copy(&g.device, &desc, sub, job.staging) {
-                    let n = COPIES_REFUSED.fetch_add(1, Relaxed);
-                    if n < 12 {
-                        tracing::error!(target: "nova", why, index = sub.index, format = sub.footprint.Footprint.Format.0, texture_format = desc.Format.0, footprint = ?sub.footprint, staging = job.staging, texture = ?desc, "nova: a detile copy left out (the driver crashes on it)");
-                    }
-                    continue;
+        let job_count = jobs.len();
+        let mut table_off: u64 = 0;
+        if let (Some((_t_res, t_ptr, t_va)), Some((s_res, s_va))) = (pooled_tables, pooled_staging) {
+            for (idx, job) in jobs.drain(..).enumerate() {
+                let bytes = (job.tables.len() as u64 * 4).next_multiple_of(256);
+                std::ptr::copy_nonoverlapping(job.tables.as_ptr(), t_ptr.add(table_off as usize).cast::<u32>(), job.tables.len());
+                l.SetComputeRootShaderResourceView(1, job.source);
+                l.SetComputeRootShaderResourceView(2, t_va + table_off);
+                l.SetComputeRootUnorderedAccessView(3, s_va);
+                table_off += bytes;
+                for sub in &job.subs {
+                    let [w, h, d, eb, ..] = sub.k;
+                    l.SetComputeRoot32BitConstants(0, 9, sub.k.as_ptr().cast(), 0);
+                    let across = if eb >= 4 { w } else { w.div_ceil(4 / eb) };
+                    l.Dispatch(across.div_ceil(8), h.div_ceil(8), d.max(1));
                 }
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&job.texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.index },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&staging),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub.footprint },
-                };
-                l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                COUNTS[5].fetch_add(u64::from(sub.k[7]) * u64::from(sub.k[2].max(1)), Relaxed);
+                l.ResourceBarrier(&[
+                    crate::present::transition(&s_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                let desc = job.texture.GetDesc();
+                for sub in &job.subs {
+                    if let Some(why) = bad_copy(&g.device, &desc, sub, job.staging) {
+                        let n = COPIES_REFUSED.fetch_add(1, Relaxed);
+                        if n < 12 {
+                            tracing::error!(target: "nova", why, index = sub.index, format = sub.footprint.Footprint.Format.0, texture_format = desc.Format.0, footprint = ?sub.footprint, staging = job.staging, texture = ?desc, "nova: a detile copy left out (the driver crashes on it)");
+                        }
+                        continue;
+                    }
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&job.texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.index },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&s_res),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub.footprint },
+                    };
+                    l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    COUNTS[5].fetch_add(u64::from(sub.k[7]) * u64::from(sub.k[2].max(1)), Relaxed);
+                }
+                if idx + 1 < job_count {
+                    l.ResourceBarrier(&[
+                        crate::present::transition(&s_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                } else {
+                    l.ResourceBarrier(&[crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                COUNTS[4].fetch_add(1, Relaxed);
+                DETILE_POOL_HITS.fetch_add(1, Relaxed);
+                keep.push(job.texture);
             }
-            l.ResourceBarrier(&[crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
-            COUNTS[4].fetch_add(1, Relaxed);
-            keep.push(tables);
-            keep.push(staging);
-            keep.push(job.texture);
         }
         let closed = l.Close();
         // (Under the debug layer: what it said about this list's calls, read now, next to them.)
@@ -1448,7 +1523,7 @@ pub fn record() -> Option<Detiles> {
 pub fn submitted(d: Detiles, v: Option<u64>) {
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = lists.get_mut(d.slot) {
-        l.2 = v.unwrap_or(0);
+        l.fence = v.unwrap_or(0);
     }
     drop(lists);
     let keep = d.keep;
