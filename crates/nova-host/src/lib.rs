@@ -330,6 +330,7 @@ fn status() {
                     tex_tex_copies = draw::TEX_COPIES[1].load(Relaxed),
                     tex_copies_dropped = draw::TEX_COPIES[2].load(Relaxed),
                     tables_relocated = descriptor::RELOCATED.load(Relaxed),
+                    ring_waits = descriptor::RING_WAITS.load(Relaxed),
                     memory_pages_filled = memdir::COUNTS[0].load(Relaxed),
                     memory_faults = memdir::COUNTS[1].load(Relaxed),
                     memory_pages_unbacked = memdir::COUNTS[2].load(Relaxed),

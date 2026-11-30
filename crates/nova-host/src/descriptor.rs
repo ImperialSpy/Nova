@@ -62,9 +62,20 @@ pub struct HostHeap {
     dyn_base: u32,
     dyn_len: u32,
     dyn_next: u32,
+    /// The ring's quarter `dyn_next` is in, and for each quarter the fence value the GPU must pass before it is
+    /// written again (see `relocate_table`).
+    dyn_quarter: u32,
+    dyn_marks: [u64; 4],
 }
 
-const DYN_SLOTS: u32 = 16384;
+/// The dynamic ring's slots. With 16,384 it wrapped several times a frame in gameplay and its tables were written over
+/// while lists that read them still waited on the GPU: GPU-based validation saw compute 4401d482ef24797c (the culling
+/// chain's first step) read a constant buffer view as an unordered access view at ring slots 980,985..990,224, and that
+/// chain hung the GPU in every run (run-20261201-012006). Now 2^18 (title slots past 1M minus this go to the ring), and a
+/// quarter is not written again before the GPU passed the lists that read it.
+const DYN_SLOTS: u32 = 1 << 18;
+/// Relocations that waited for the GPU to pass a ring quarter before writing it again.
+pub static RING_WAITS: AtomicU64 = AtomicU64::new(0);
 /// Tables past the visible heap cap relocated into the dynamic ring.
 pub static RELOCATED: AtomicU64 = AtomicU64::new(0);
 
@@ -319,8 +330,22 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         };
         let off = if dyn_next + n > dyn_len { 0 } else { dyn_next };
         let slot = dyn_base + off;
+        let mut need = 0;
         if let Some(hm) = all.get_mut(&(heap as usize)) {
             hm.dyn_next = off + n;
+            // Entering another quarter: lists recorded while the ring was two quarters back have been submitted by now,
+            // so the last fence value submitted covers them; this quarter is written once the GPU passed its mark.
+            let quarter_len = (dyn_len / 4).max(1);
+            let q = ((off + n - 1) / quarter_len).min(3);
+            if q != hm.dyn_quarter {
+                hm.dyn_marks[((q + 2) % 4) as usize] = g.submitted();
+                need = std::mem::take(&mut hm.dyn_marks[q as usize]);
+                hm.dyn_quarter = q;
+            }
+        }
+        if need > g.done() {
+            RING_WAITS.fetch_add(1, Relaxed);
+            g.wait_for(need);
         }
         for k in 0..n {
             let ti = title_index.saturating_add(k);
@@ -525,6 +550,8 @@ pub fn made(heap: This) {
             dyn_base,
             dyn_len,
             dyn_next: 0,
+            dyn_quarter: 0,
+            dyn_marks: [0; 4],
         };
         COUNTS[5].fetch_add(1, Relaxed);
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
