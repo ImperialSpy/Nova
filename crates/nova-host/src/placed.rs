@@ -19,7 +19,7 @@
 //! the host renders them itself); other placed views stay null. Placed unordered access views stay null. Writes by
 //! the CPU outside DirectStorage and by the GPU (copies into texture memory) do not detile again yet.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -40,17 +40,135 @@ pub static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 // ---------- writes into title memory ----------
 
-/// Every DirectStorage write numbered, and the last one into each physical page.
+/// Every DirectStorage / CPU-mirror write numbered, and the last one into each physical page.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static PAGE_WRITE: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// Reverse index: physical page → addresses of live `Placed` textures backed by that page.
+static PAGE_TO_TEX: Mutex<Option<HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+/// Live placed texture count and total layout bytes currently held in `TEXTURES`.
+static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static EVICT_OVERLAP: AtomicU64 = AtomicU64::new(0);
+pub static EVICT_UNMAP: AtomicU64 = AtomicU64::new(0);
 
-/// DirectStorage wrote `pages` (mem.rs).
-pub fn pages_written(pages: &[u64]) {
-    let n = WRITES.fetch_add(1, Relaxed) + 1;
-    let mut m = PAGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+fn evict_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NOVA_EVICT").is_ok_and(|v| v == "0"))
+}
+
+pub fn live_stats() -> (u64, u64) {
+    (LIVE_COUNT.load(Relaxed), LIVE_BYTES.load(Relaxed) >> 20)
+}
+
+/// Evicts any live placed textures whose starting address falls inside an unmapped GPU-only (`V`) range
+/// (`XMemMapPhysicalPages(..., None)` or `CopyPageMappingsBatchX(NULL_PAGES)`). Resources are dropped after the GPU
+/// finishes all already-submitted lists (`after_gpu`).
+pub fn unmap_range(start: u64, len: u64) {
+    if !evict_on() || len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    {
+        let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = all.as_mut() else {
+            return;
+        };
+        let keys: Vec<u64> = all.range(start..end).map(|(&k, _)| k).collect();
+        if keys.is_empty() {
+            return;
+        }
+        for k in keys {
+            if let Some(old) = all.remove(&k) {
+                LIVE_COUNT.fetch_sub(1, Relaxed);
+                LIVE_BYTES.fetch_sub(old.layout.size, Relaxed);
+                EVICT_UNMAP.fetch_add(1, Relaxed);
+                unregister_pages(k, &old.pages);
+                dropped.push(old.texture);
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        let keep = Keep(dropped);
+        crate::present::after_gpu(Box::new(move || drop(keep)));
+    }
+}
+
+fn register_pages(addr: u64, pages: &[u64]) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut m = PAGE_TO_TEX.lock().unwrap_or_else(|e| e.into_inner());
     let m = m.get_or_insert_with(HashMap::new);
     for &p in pages {
-        m.insert(p, n);
+        let v = m.entry(p).or_default();
+        if !v.contains(&addr) {
+            v.push(addr);
+        }
+    }
+}
+
+fn unregister_pages(addr: u64, pages: &[u64]) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut m = PAGE_TO_TEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = m.as_mut() {
+        for &p in pages {
+            if let Some(v) = m.get_mut(&p) {
+                v.retain(|&a| a != addr);
+                if v.is_empty() {
+                    m.remove(&p);
+                }
+            }
+        }
+    }
+}
+
+/// DirectStorage or CPU mirror refresh wrote `pages` (mem.rs). Marks pages dirty and immediately re-queues detiles
+/// for any already-viewed placed textures backed by those pages (so Bink video planes and streamed textures in `V`
+/// update even when the title reuses the same SRV without recreating it).
+pub fn pages_written(pages: &[u64]) {
+    let n = WRITES.fetch_add(1, Relaxed) + 1;
+    {
+        let mut m = PAGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = m.get_or_insert_with(HashMap::new);
+        for &p in pages {
+            m.insert(p, n);
+        }
+    }
+    // Collect any live placed textures backed by these pages (drop PAGE_TO_TEX before locking TEXTURES).
+    let mut affected: Vec<u64> = Vec::new();
+    {
+        let m = PAGE_TO_TEX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = m.as_ref() {
+            for &p in pages {
+                if let Some(addrs) = m.get(&p) {
+                    affected.extend_from_slice(addrs);
+                }
+            }
+        }
+    }
+    if affected.is_empty() {
+        return;
+    }
+    affected.sort_unstable();
+    affected.dedup();
+    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_mut() else {
+        return;
+    };
+    for addr in affected {
+        if let Some(p) = all.get_mut(&addr)
+            && p.mips == 1
+            && p.slices == 1
+            && p.layout.size <= (8 << 20)
+            && p.detiled_from < u32::MAX
+            && p.detiled_after < n
+            && queue(p, 0)
+        {
+            p.detiled_after = n;
+        }
     }
 }
 
@@ -109,7 +227,7 @@ fn sample_hash(address: u64, len: u64) -> Option<u64> {
 // SAFETY: D3D12 objects are free-threaded; used under the map's lock.
 unsafe impl Send for Placed {}
 
-static TEXTURES: Mutex<Option<HashMap<u64, Placed>>> = Mutex::new(None);
+static TEXTURES: Mutex<Option<BTreeMap<u64, Placed>>> = Mutex::new(None);
 /// Addresses of single-mip, CPU-reachable placed textures (e.g. Bink video planes) watched once per frame for CPU
 /// rewrites even when the title never re-creates their SRV.
 static CPU_WATCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -121,23 +239,31 @@ pub fn refresh_cpu_textures() {
     if addrs.is_empty() {
         return;
     }
-    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(all) = all.as_mut() else {
-        return;
-    };
-    let writes = WRITES.load(Relaxed);
-    for addr in addrs {
-        let Some(p) = all.get_mut(&addr) else {
-            continue;
+    let mut dead: Vec<u64> = Vec::new();
+    {
+        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = guard.as_mut() else {
+            return;
         };
-        if let Some(h) = sample_hash(addr, p.layout.size)
-            && h != p.cpu_hash
-            && queue(p, 0)
-        {
-            p.detiled_from = 0;
-            p.detiled_after = writes;
-            p.cpu_hash = h;
+        let writes = WRITES.load(Relaxed);
+        for addr in addrs {
+            let Some(p) = all.get_mut(&addr) else {
+                dead.push(addr);
+                continue;
+            };
+            if let Some(h) = sample_hash(addr, p.layout.size)
+                && h != p.cpu_hash
+                && queue(p, 0)
+            {
+                p.detiled_from = 0;
+                p.detiled_after = writes;
+                p.cpu_hash = h;
+            }
         }
+    }
+    if !dead.is_empty() {
+        let mut w = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|a| !dead.contains(a));
     }
 }
 
@@ -285,11 +411,14 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         return false;
     }
     let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(HashMap::new);
+    let all = all.get_or_insert_with(BTreeMap::new);
     if all.get(&address).is_some_and(|p| p.desc != *resource) {
         // Another texture at this memory now (streaming reuses it): the old one goes once the GPU is done with it.
         if let Some(old) = all.remove(&address) {
             COUNTS[7].fetch_add(1, Relaxed);
+            LIVE_COUNT.fetch_sub(1, Relaxed);
+            LIVE_BYTES.fetch_sub(old.layout.size, Relaxed);
+            unregister_pages(address, &old.pages);
             let keep = Keep(vec![old.texture]);
             crate::present::after_gpu(Box::new(move || drop(keep)));
         }
@@ -304,8 +433,11 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
             return false;
         };
         COUNTS[0].fetch_add(1, Relaxed);
+        LIVE_COUNT.fetch_add(1, Relaxed);
+        LIVE_BYTES.fetch_add(layout.size, Relaxed);
         let three_d = d.dimension == 4;
-        let pages = crate::mem::pages_of(address, layout.size).into_iter().flatten().collect();
+        let pages: Vec<u64> = crate::mem::pages_of(address, layout.size).into_iter().flatten().collect();
+        register_pages(address, &pages);
         all.insert(
             address,
             Placed {
@@ -337,7 +469,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     let cpu_now = if watchable { sample_hash(address, p.layout.size) } else { None };
     if cpu_now.is_some() && p.mips == 1 && p.slices == 1 && p.layout.size <= (8 << 20) {
         let mut w = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-        if w.len() < 256 && !w.contains(&address) {
+        if w.len() < 4096 && !w.contains(&address) {
             w.push(address);
         }
     }
@@ -1006,8 +1138,17 @@ fn queue(p: &Placed, from: u32) -> bool {
         COUNTS[6].fetch_add(1, Relaxed);
         return false;
     }
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(Job { texture: p.texture.clone(), source, tables, subs, staging });
-    COUNTS[3].fetch_add(1, Relaxed);
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job { texture: p.texture.clone(), source, tables, subs, staging };
+        // Dedupe: if this host texture is already queued for this submission, replace it instead of detiling twice.
+        if let Some(existing) = pending.iter_mut().find(|j| j.texture.as_raw() == job.texture.as_raw()) {
+            *existing = job;
+        } else {
+            pending.push(job);
+            COUNTS[3].fetch_add(1, Relaxed);
+        }
+    }
     true
 }
 

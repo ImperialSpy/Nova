@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible};
-use windows::core::Interface;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowTextW};
+use windows::core::{Interface, PCWSTR};
 
 const BUFFERS: u32 = 3;
 /// Render target views of ours, a ring (lists run and finish before it wraps: execution waits).
@@ -730,21 +730,29 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
             }
         }
     }
-    // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty)) or CPU since last scan.
+    // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty), ~0 ns when empty).
     crate::mem::refresh_dirty_mirrors();
+    // During loading screens (when `present()` is not being called), still run a periodic CPU mirror scan so
+    // CPU-VA DirectStorage writes land before draws; during active rendering, `present()` runs it once per frame.
     {
-        static LAST_MIRROR_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-        let due = {
-            let mut last = LAST_MIRROR_SCAN.lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50)) {
-                *last = Some(std::time::Instant::now());
-                true
-            } else {
-                false
+        static LAST_FALLBACK_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let no_recent_present = LAST_PRESENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500));
+        if no_recent_present {
+            let due = {
+                let mut last = LAST_FALLBACK_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)) {
+                    *last = Some(std::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                crate::mem::refresh_cpu_mirrors();
             }
-        };
-        if due {
-            crate::mem::refresh_cpu_mirrors();
         }
     }
     // Textures to detile before these lists read them (placed.rs).
@@ -992,6 +1000,7 @@ pub(crate) fn debug_messages() {
 // ---------- the window ----------
 
 struct Presenter {
+    hwnd: HWND,
     swap: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -1081,7 +1090,56 @@ fn make_presenter(g: &Gpu, width: u32, height: u32, format: DXGI_FORMAT) -> wind
         let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
         list.Close()?;
         tracing::warn!(target: "nova", width, height, format = format.0, adapter = %g.name, "nova: presenting to the title's window");
-        Ok(Presenter { swap, width, height, format, alloc, list, last: 0 })
+        set_window_title(hwnd, "Nova");
+        Ok(Presenter { hwnd, swap, width, height, format, alloc, list, last: 0 })
+    }
+}
+
+fn set_window_title(hwnd: HWND, text: &str) {
+    // Calling `SetWindowTextW` synchronously from the render thread deadlocks Win32 if the window's UI thread is
+    // waiting on the render thread (classic `WM_SETTEXT` cross-thread AB-BA deadlock). Dispatch on a dedicated worker.
+    static TX: OnceLock<std::sync::mpsc::SyncSender<(usize, String)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, String)>(4);
+        let _ = std::thread::Builder::new().name("nova-title".into()).spawn(move || {
+            while let Ok((h, s)) = rx.recv() {
+                let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+                // SAFETY: valid HWND and null-terminated UTF-16 string.
+                let _ = unsafe { SetWindowTextW(HWND(h as *mut c_void), PCWSTR(wide.as_ptr())) };
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send((hwnd.0 as usize, text.to_owned()));
+}
+
+fn update_title_hud(hwnd: HWND, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static HUD: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None);
+    let mut hud = HUD.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let exec_ns = EXEC[0].load(Relaxed);
+    match *hud {
+        Some((prev_t, prev_f, prev_exec)) => {
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt >= 0.5 {
+                let df = frame.saturating_sub(prev_f);
+                let fps = df as f64 / dt;
+                let frame_ms = if df > 0 { (dt * 1000.0) / df as f64 } else { 0.0 };
+                let exec_ms = if df > 0 { exec_ns.saturating_sub(prev_exec) as f64 / 1e6 / df as f64 } else { 0.0 };
+                let (_, vram_mb) = crate::placed::live_stats();
+                let title = format!(
+                    "Nova  |  {fps:.1} FPS ({frame_ms:.1} ms)  |  Exec {exec_ms:.1} ms  |  Tex VRAM {:.2} GB",
+                    vram_mb as f64 / 1024.0
+                );
+                set_window_title(hwnd, &title);
+                *hud = Some((now, frame, exec_ns));
+            }
+        }
+        None => {
+            set_window_title(hwnd, "Nova");
+            *hud = Some((now, frame, exec_ns));
+        }
     }
 }
 
@@ -1473,7 +1531,10 @@ fn show_busiest() -> bool {
     *ON.get_or_init(|| std::env::var("NOVA_SHOW").is_ok_and(|v| v == "busiest"))
 }
 
+static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
+    *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
     // Refresh GPU mirror tiles for any CPU-written mirrored pages (e.g. Bink video planes, CPU-VA DirectStorage).
@@ -1553,6 +1614,7 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         None
     };
     let p = lock.as_mut().expect("made above");
+    update_title_hud(p.hwnd, frame);
     if let Err(e) = show(g, p, texture, ui, frame) {
         tracing::error!(target: "nova", error = %e, "nova: a present failed; nothing more will be shown");
         PRESENT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);

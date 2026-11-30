@@ -540,7 +540,7 @@ impl Host for CardHost {
     }
 }
 
-/// Fast 16-word sample hash across a 64 KiB `Blk::Pool` page (one `u64` per 4 KiB sub-page, plus offset 64).
+/// Fast 4-word sample hash across a 64 KiB `Blk::Pool` page (one `u64` per 16 KiB).
 /// SAFETY: `at` is always inside a live `Blk::Pool` view (`MapViewOfFile3`, `SEC_COMMIT | PAGE_READWRITE`),
 /// which stays mapped for the lifetime of the process.
 fn sample_page_hash(at: u64) -> u64 {
@@ -548,14 +548,11 @@ fn sample_page_hash(at: u64) -> u64 {
     let p = at as *const u8;
     // SAFETY: `at..at + 64 KiB` is a committed pool page.
     unsafe {
-        for k in 0..16usize {
-            let w = p.add(k * 4096).cast::<u64>().read_unaligned();
+        for k in 0..4usize {
+            let w = p.add(k * 16384).cast::<u64>().read_unaligned();
             h ^= w;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let w = p.add(64).cast::<u64>().read_unaligned();
-        h ^= w;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
@@ -684,10 +681,14 @@ pub fn free_physical_pages(pages: &[u64]) {
 
 /// XMemMapPhysicalPages (None: unmap).
 pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
-    let (r, region) = with(|x| {
+    let (r, region, is_reserved) = with(|x| {
         let region = x.region(at).map(|g| (g.start, g.len, g.backing));
-        (x.map_physical_pages(at, count, pages), region)
+        let is_reserved = x.reserved_tile(at).is_ok();
+        (x.map_physical_pages(at, count, pages), region, is_reserved)
     });
+    if r.is_ok() && is_reserved && count > 0 && pages.is_none_or(|p| p.iter().all(|&n| n == 0)) {
+        crate::placed::unmap_range(at & !(TILE - 1), count.saturating_mul(TILE));
+    }
     static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n < 48 || (r.is_err() && n < 400) {
@@ -765,6 +766,7 @@ pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
 
 /// CopyPageMappingsBatchX: maps 64 KiB page ranges from `pool` into GPU-only reserved slices via UpdateTileMappings.
 pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
+    let mut unmapped: Vec<(u64, u64)> = Vec::new();
     with(|x| {
         for &(dest_va, ranges) in batches {
             let Ok((block, first)) = x.reserved_tile(dest_va) else {
@@ -788,36 +790,52 @@ pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
                 }
                 runs.push(next);
             };
+            let mut dest_page_va = dest_va & !(TILE - 1);
             for &(kind, start, count) in ranges {
                 match kind {
                     0 => {
                         // INCREMENTING_PAGE_INDICES
                         for k in 0..count {
                             let va = pool.wrapping_add(u64::from(start + k) * TILE);
+                            x.set_gpu_page(dest_page_va.wrapping_add(u64::from(k) * TILE), x.page_at(va));
                             if let Ok(src) = x.gpu_tile_for_cpu(va) {
                                 push(&mut runs, TileRun { dest: dest + k, count: 1, src: Some(src) });
                             }
                         }
                         dest += count;
+                        dest_page_va = dest_page_va.wrapping_add(u64::from(count) * TILE);
                     }
                     1 => {
                         // CONSTANT_PAGE_INDEX
                         let va = pool.wrapping_add(u64::from(start) * TILE);
+                        let p = x.page_at(va);
+                        for k in 0..count {
+                            x.set_gpu_page(dest_page_va.wrapping_add(u64::from(k) * TILE), p);
+                        }
                         if let Ok(src) = x.gpu_tile_for_cpu(va) {
                             for k in 0..count {
                                 push(&mut runs, TileRun { dest: dest + k, count: 1, src: Some(src) });
                             }
                         }
                         dest += count;
+                        dest_page_va = dest_page_va.wrapping_add(u64::from(count) * TILE);
                     }
                     2 => {
                         // NULL_PAGES
+                        for k in 0..count {
+                            x.set_gpu_page(dest_page_va.wrapping_add(u64::from(k) * TILE), None);
+                        }
+                        if count > 0 {
+                            unmapped.push((dest_page_va, u64::from(count) * TILE));
+                        }
                         push(&mut runs, TileRun { dest, count, src: None });
                         dest += count;
+                        dest_page_va = dest_page_va.wrapping_add(u64::from(count) * TILE);
                     }
                     3 => {
                         // SKIP_RANGE
                         dest += count;
+                        dest_page_va = dest_page_va.wrapping_add(u64::from(count) * TILE);
                     }
                     _ => {}
                 }
@@ -828,6 +846,9 @@ pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
             }
         }
     });
+    for (start, len) in unmapped {
+        crate::placed::unmap_range(start, len);
+    }
 }
 
 /// For the log: the memory report.

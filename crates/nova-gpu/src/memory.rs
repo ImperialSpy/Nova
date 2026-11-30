@@ -243,6 +243,8 @@ pub struct XMem<H: Host> {
     mirrors: HashMap<u64, (u64, BlockId, u32)>,
     /// CPU address → the physical page mapped there (CardMapped and PC memory regions).
     by_cpu: HashMap<u64, u64>,
+    /// GPU-only reserved address (64 KiB aligned) → the physical page mapped there (`V`).
+    by_gpu: HashMap<u64, u64>,
     /// Where the CPU sees blocks of card memory it maps that are not regions (page heaps with a CPU view, the
     /// mirror heap).
     cpu_base: HashMap<BlockId, u64>,
@@ -270,6 +272,7 @@ impl<H: Host> XMem<H> {
             mirror_heap: None,
             mirrors: HashMap::new(),
             by_cpu: HashMap::new(),
+            by_gpu: HashMap::new(),
             cpu_base: HashMap::new(),
             dirty: std::collections::HashSet::new(),
             report: Report::default(),
@@ -595,8 +598,14 @@ impl<H: Host> XMem<H> {
                 Backing::CardReserved => {
                     let dest = ((va - r.start) / PAGE) as u32;
                     let src = match page {
-                        None => None,
-                        Some(p) => Some(self.tile_of(p, None)?),
+                        None => {
+                            self.by_gpu.remove(&va);
+                            None
+                        }
+                        Some(p) => {
+                            self.by_gpu.insert(va, p);
+                            Some(self.tile_of(p, None)?)
+                        }
                     };
                     push_run(&mut runs, TileRun { dest, count: 1, src });
                 }
@@ -776,9 +785,23 @@ impl<H: Host> XMem<H> {
         Ok(())
     }
 
-    /// The physical page the title's address `va` shows (a mapped page; None: none mapped there).
+    /// The physical page the title's address `va` shows (CPU-mapped or GPU-reserved `V`; None if unmapped).
     pub fn page_at(&self, va: u64) -> Option<u64> {
-        self.by_cpu.get(&(va & !(PAGE - 1))).copied()
+        let key = va & !(PAGE - 1);
+        self.by_cpu.get(&key).or_else(|| self.by_gpu.get(&key)).copied()
+    }
+
+    /// Records (or clears) the physical page mapped at GPU-only reserved address `va` (used by `CopyPageMappingsBatchX`).
+    pub fn set_gpu_page(&mut self, va: u64, page: Option<u64>) {
+        let key = va & !(PAGE - 1);
+        match page {
+            Some(p) => {
+                self.by_gpu.insert(key, p);
+            }
+            None => {
+                self.by_gpu.remove(&key);
+            }
+        }
     }
 
     /// The tile behind a CPU address of a mapped page (CopyPageMappingsX: pool page k = pool start + k pages).
