@@ -324,7 +324,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
 /// The title's texture resources by the address of their memory (resource objects; render targets, depth, unordered
 /// access textures are host textures of those, present.rs): a placed view of such memory is a view of that host
 /// texture (the frame's passes read and write their render targets through placed views: the scene plane stayed as
-/// cleared, log_novar_cleartest_20261130-023103).
+/// cleared, run cleartest).
 static BY_ADDRESS: Mutex<Option<std::collections::BTreeMap<u64, Vec<usize>>>> = Mutex::new(None);
 static BY_RESOURCE: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 /// Placed views made of host-rendered textures (shader, unordered), and left null for want of one.
@@ -529,7 +529,7 @@ static PENDING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 // ---------- constant buffers the host would refuse ----------
 
 /// A ring of ours (256 MB) for 256-aligned copies of the title's constant buffers that are not (the console takes
-/// 16-byte aligned ones; D3D12 wants 256: 77,778 of them were left zero in log_novar_temporal_20261130-021452), and the
+/// 16-byte aligned ones; D3D12 wants 256: 77,778 of them were left zero in run temporal), and the
 /// copies queued for the next submission (source buffer, offset in it, offset in the ring, bytes).
 const RING: u64 = 256 << 20;
 static RING_NEXT: AtomicU64 = AtomicU64::new(0);
@@ -551,26 +551,70 @@ fn ring() -> Option<&'static (ID3D12Resource, u64)> {
     .as_ref()
 }
 
+/// The ring's first part keeps one slice per constant buffer of a view (title address, size) for as long as the ring
+/// holds out, so the view made once keeps pointing at it; the rest takes root constant buffers, a slice per draw.
+const PERSISTENT: u64 = 192 << 20;
+static TRANSIENT_NEXT: AtomicU64 = AtomicU64::new(PERSISTENT);
+static SLICES: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+/// Ring offsets whose copy is already queued for the next submission (one copy each a submission).
+static QUEUED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Times the views' part of the ring filled and started over (views made before then may read others' data).
+pub static CB_RESTARTS: AtomicU64 = AtomicU64::new(0);
+
 /// The GPU address of a 256-aligned copy of the title's constant buffer at `address` (`size` bytes, a multiple of
-/// 256), copied when the next submission runs (the title has written it by then); None: memory the GPU cannot read.
+/// 256) for a view: the same slice for the same buffer, copied again at every submission it is asked for in
+/// (descriptor.rs `refresh_constants`, for the slots a draw reads). Before, the copy was made once, when the view was:
+/// what the title wrote there afterwards (cameras, per-frame constants) never reached the GPU. VIctory copies the
+/// constant data of a table at each submission too (victory-gpu draw.rs `tables`). None: memory the GPU cannot read.
 /// shortcut: a constant buffer the GPU itself writes earlier in the same submission is copied before it does.
 pub fn constant_copy(address: u64, size: u32) -> Option<u64> {
+    constant_slice(address, size, true)
+}
+
+/// As [`constant_copy`] for a root constant buffer whose host address is not 256-aligned (D3D12 reads root CBVs from
+/// the address rounded down: every constant shifted): a slice for this draw.
+pub fn root_constant_copy(address: u64, size: u32) -> Option<u64> {
+    constant_slice(address, size, false)
+}
+
+fn constant_slice(address: u64, size: u32, persistent: bool) -> Option<u64> {
     let (res, offset, room) = crate::mem::buffer_at(address)?;
     let (_, base) = ring()?;
     let size = u64::from(size);
-    let at = loop {
-        let now = RING_NEXT.load(Relaxed);
-        let start = if now + size > RING { 0 } else { now };
-        if RING_NEXT.compare_exchange(now, start + size, Relaxed, Relaxed).is_ok() {
-            break start;
-        }
-    };
     let len = size.min(room);
-    if len == 0 {
+    if len == 0 || size == 0 {
         return None;
     }
-    CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(CbCopy(res, offset, at, len));
-    CB_COUNT.fetch_add(1, Relaxed);
+    let at = if persistent {
+        let mut s = SLICES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = s.get_or_insert_with(HashMap::new);
+        if let Some(&at) = map.get(&(address, size)) {
+            at
+        } else {
+            let mut next = RING_NEXT.load(Relaxed);
+            if next + size > PERSISTENT {
+                map.clear();
+                next = 0;
+                CB_RESTARTS.fetch_add(1, Relaxed);
+            }
+            RING_NEXT.store(next + size, Relaxed);
+            map.insert((address, size), next);
+            next
+        }
+    } else {
+        loop {
+            let now = TRANSIENT_NEXT.load(Relaxed);
+            let start = if now + size > RING { PERSISTENT } else { now };
+            if TRANSIENT_NEXT.compare_exchange(now, start + size, Relaxed, Relaxed).is_ok() {
+                break start;
+            }
+        }
+    };
+    let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.get_or_insert_with(Default::default).insert(at) {
+        CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(CbCopy(res, offset, at, len));
+        CB_COUNT.fetch_add(1, Relaxed);
+    }
     Some(base + at)
 }
 
@@ -801,7 +845,14 @@ pub struct Detiles {
 /// The detiles queued since the last submission, recorded in a list of ours (None: none). At most 256 MB of staging
 /// a submission; the rest waits for the next.
 pub fn record() -> Option<Detiles> {
-    let copies = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let copies = {
+        let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(q) = q.as_mut() {
+            q.clear();
+        }
+        c
+    };
     let mut jobs = {
         let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if p.is_empty() && copies.is_empty() {

@@ -1,6 +1,6 @@
 //! Host pipelines kept on disk (a D3D12 pipeline library, as xcl keeps the driver's pipeline blobs): the driver
 //! compiles each translated pipeline in ~1 s and its own cache did not keep them between runs
-//! (log_novar_step7_20261130-010100: 709 pipelines, 674 s of compiling, as in the run before). A pipeline stored
+//! (run step7: 709 pipelines, 674 s of compiling, as in the run before). A pipeline stored
 //! here comes back in milliseconds in the next run.
 //!
 //! Files under NOVA_PIPELINE_CACHE (default %LOCALAPPDATA%\nova): pipelines.bin (the library), pipelines.names (the

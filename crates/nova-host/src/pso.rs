@@ -31,6 +31,20 @@ pub struct Translated {
     /// The descriptors the console program reads (root parameter, offset in its table): the slots a draw brings in
     /// before it runs (descriptor.rs `ensure`).
     pub used: Vec<victory_shader::native::UsedResource>,
+    /// A compute program of the ray-tracing structure builder (a spilled user-data table, as victory-gpu pipeline.rs
+    /// `of_builder`): off unless NOVA_BVH_BUILDER=1 (draw.rs `builder_off`).
+    pub builder: bool,
+}
+
+/// Whether the container is a compute program of the structure builder (victory-gpu pipeline.rs `of_builder`).
+fn builder_of(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC, HwStage};
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .is_some_and(|ps| ps.iter().any(|p| matches!(p.stage, HwStage::Cs)) && ps.iter().any(victory_shader::spill::is_spilled))
 }
 
 /// What the console program of a shader container reads (victory-shader native_programs, as VIctory's
@@ -86,7 +100,7 @@ pub fn translated(s: &Shader) -> Option<&Translated> {
             match done {
                 Ok(Ok(host)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
-                    Some(Box::new(Translated { host, used: used_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
+                    Some(Box::new(Translated { host, used: used_of(bytes), builder: builder_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
                 }
                 Ok(Err(e)) => {
                     note_refused(&format!("{s:?} does not translate: {e}"));
@@ -492,7 +506,7 @@ fn graphics(
     }
     // The console's rectangles (topology type 19: three corners of a rectangle each): a geometry stage completes
     // each from the three vertices (victory-shader rect_list_gs, as VIctory's pipeline/host.rs); drawn as one triangle
-    // they covered half the target (log_novar_cleartest_20261130-023103: half the interface plane written).
+    // they covered half the target (run cleartest: half the interface plane written).
     let rect_gs = if s.topology_type == 19 && stages[0].0.stage != "mesh" {
         let vs = &translated(stages[0].0).ok_or("gone")?.host.dxil;
         let ps = stages.get(1).and_then(|(sh, _)| translated(sh)).map(|t| &t.host.dxil[..]);

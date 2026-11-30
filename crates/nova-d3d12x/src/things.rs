@@ -76,9 +76,47 @@ pub extern "system" fn create_root(_: This, _nodes: u32, blob: *const u8, size: 
     thing(&ROOT_FUNCTIONS, blob.cast(), bytes, out)
 }
 
-/// Device method CreateCommandSignature(desc, root, iid, out).
+/// D3D12_COMMAND_SIGNATURE_DESC: record stride, argument count, the arguments (a type and up to three fields each,
+/// 16 bytes), node mask.
+#[repr(C)]
+struct SignatureDesc {
+    stride: u32,
+    count: u32,
+    arguments: *const [u32; 4],
+    nodes: u32,
+}
+
+/// Device method CreateCommandSignature(desc, root, iid, out): the description is kept (stride, then the arguments'
+/// words) in `blob`, since the title's description may not outlive the call.
 pub extern "system" fn create_signature(_: This, desc: *const c_void, _root: This, _iid: *const Iid, out: *mut This) -> HRESULT {
-    thing(&SIGNATURE_FUNCTIONS, desc, Vec::new(), out)
+    // SAFETY: the title passes a description (null refused).
+    let Some(d) = (unsafe { desc.cast::<SignatureDesc>().as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if d.arguments.is_null() && d.count > 0 {
+        return E_INVALIDARG;
+    }
+    let mut words = vec![d.stride];
+    if d.count > 0 {
+        // SAFETY: `count` argument descriptions.
+        for a in unsafe { std::slice::from_raw_parts(d.arguments, d.count.min(64) as usize) } {
+            words.extend_from_slice(a);
+        }
+    }
+    let blob: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    thing(&SIGNATURE_FUNCTIONS, desc, blob, out)
+}
+
+/// A command signature's record stride and arguments (type, then up to three fields each).
+pub fn signature_layout(this: This) -> Option<(u32, Vec<[u32; 4]>)> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our signature objects.
+    let t = unsafe { &*this.cast::<Thing>() };
+    let words: Vec<u32> = t.blob.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (&stride, rest) = words.split_first()?;
+    Some((stride, rest.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()))
 }
 
 /// Device method CreateQueryHeap(desc, iid, out).

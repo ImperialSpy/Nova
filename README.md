@@ -63,13 +63,15 @@ Tested only on Windows with an NVIDIA GPU. AMD and Intel GPUs are untested.
 Working: memory (aliasing, 40-bit address limit, CPU-read placement), DirectStorage writes, asynchronous submission
 with fences, descriptor heaps mirrored on the host (including descriptors the title copies itself, found by a tag left
 in each slot), shader translation through victory-shader with a disk cache, pipelines with a D3D12 pipeline library on
-disk, draws, dispatches and mesh dispatches, 256-byte-aligned copies of the title's constant buffers, placed textures
-detiled on the GPU, two-plane presentation.
+disk, draws, dispatches and mesh dispatches, 256-byte-aligned copies of the title's constant buffers (copied again at
+every submission that reads them), placed textures detiled on the GPU, two-plane presentation, ExecuteIndirect
+(one-argument signatures, records clamped on the GPU first), memory by address for translated shaders (`SLOT_MEMORY`
+directory over the host buffers themselves).
 
-Not yet: a correct image, ExecuteIndirect, depth views, textures written by the CPU or by GPU copies, raytracing,
-GDS. See `docs/`.
+Not yet: a correct image, depth views, textures written by the CPU or by GPU copies, the raytracing structure builder
+(off, as in VIctory), raytracing, GDS. See `docs/`.
 
-## Where it stands (2026-11-30)
+## Where it stands (2026-11-30, end of day)
 
 The whole path from the title's command lists to the screen runs on the GPU without device losses as long as one
 compute pipeline is left out (see below). A forced clear color (`NOVA_CLEAR_TEST=1`) reaches the window, and the first
@@ -87,6 +89,23 @@ menu). The screen is still black otherwise. In order of what was found last:
 3. **Loading is very slow** (down to 1 fps): tens of thousands of detiles, each making its own staging and table
    buffers.
 
+Latest session (untested beyond a few runs each; all build, none gives an image yet):
+
+4. **ExecuteIndirect** now runs (`Command::Indirect`, `clamp.rs`): the title's signatures hold one argument (draw,
+   indexed draw, dispatch, mesh dispatch, and type 105 run as a dispatch). Records are copied and clamped on the GPU
+   into a scratch ring first (count applied, dispatches at most 65,535 a dimension), as VIctory does. In gameplay about
+   1.2 million ran per run where before they were dropped; the scene is GPU-driven.
+5. **Memory by address** (`memdir.rs`): gameplay shaders read title memory through raw addresses (about 150,000 to
+   450,000 stages a run); they read zeros before. The directory points at the host buffers themselves, faults are read
+   once a frame.
+6. **Constant buffers not 256-aligned** were copied once, when their view was made, so the GPU kept reading the first
+   values; now each has a fixed slice re-copied at every submission whose draws read it.
+7. **A second compute pipeline hangs the GPU through ExecuteIndirect** (`18567a5f0145bde9`, about 80 s in, DRED), even
+   with clamped records: its own loop does not end, like `339ca8f420103222`. Untested next step: skip it too
+   (`NOVA_SKIP`) and find what it reads.
+8. The ray-tracing structure builder (compute programs with a spilled user-data table) is skipped unless
+   `NOVA_BVH_BUILDER=1`.
+
 Diagnostics built in: per-target pixel probes every 150 frames (`nova probe` in the log), where each frame's draws
 went and the two present planes, why views were left null, what each slot of a draw's tables holds, and the first
 draws' state.
@@ -96,12 +115,13 @@ draws' state.
 1. Loading speed: pooled staging and table buffers, batched detiles, no detile of levels no view uses.
 2. Depth views: placed views of depth textures are still null (about 200,000 in a run); lighting, shadows and the
    final composition read depth. They need typeless host depth textures.
-3. ExecuteIndirect: about 2,300 per frame in gameplay are dropped; much of the world's geometry.
+3. The two hanging compute pipelines (`339ca8f420103222`, `18567a5f0145bde9`): what they read that is wrong.
 4. Textures written by the CPU (video frames) or by GPU copies: today they are detiled once, then only after
    DirectStorage writes.
-5. The hanging compute pipeline: why its loop does not end (data it reads that is still wrong or missing).
-6. Shaders that index the whole heap by a computed index (`root_indexed_views`, the memory directory `SLOT_MEMORY`):
-   VIctory sweeps the heap for those.
+5. Constant buffers the GPU writes earlier in the same submission are still copied before it does (culling passes
+   write parameters later draws read): copy them inside the list, before the draw.
+6. `USER_VIEW_ADDRESS` (a buffer view's address used as a pointer) is still 0; buffers and textures that alias the
+   same physical pages (a 3 GiB pool of the title's) are separate host objects.
 7. Texture states beyond render targets and depth (shader resource and unordered access uses), FSR4 translation,
    raytracing, GDS.
 

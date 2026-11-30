@@ -47,7 +47,7 @@ pub static COUNTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atom
 /// The tag a view leaves in its slot's memory: [TAG, the slot's own handle (low, high), a write number]. A title that
 /// copies descriptors with its own memory copies (not CopyDescriptors) moves the tag with them, and the host finds,
 /// where the copy landed, the slot the view was made in (VIctory's descriptor.rs `record` leaves a tag the same way:
-/// the frame's tables are filled so, every slot the probes found never written, log_novar_temporal_20261130-024629).
+/// the frame's tables are filled so, every slot the probes found never written, run temporal).
 pub const VIEW_TAG: u32 = 0x4156_4f4e;
 static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 

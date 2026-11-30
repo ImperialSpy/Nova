@@ -49,6 +49,9 @@ pub struct HostHeap {
     /// Visible heaps: the tag (source slot, write number) of the view last brought into each slot from where it was
     /// made (`ensure`).
     sources: Vec<(u64, u32)>,
+    /// Slots holding a view of a constant buffer copied to our ring (placed.rs `constant_copy`): its title address and
+    /// size, to copy it again when a draw reads the slot (`refresh_constants`).
+    cbs: HashMap<u32, (u64, u32)>,
     /// The title heap's memory (slot 0's handle) and its slot size.
     title_start: u64,
     title_step: u64,
@@ -216,6 +219,7 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 continue;
             }
             let (from, stride, kind) = (handle(sh.shadow_start, sh.step, si), sh.strides.get(si as usize).copied().unwrap_or(0), sh.kinds.get(si as usize).copied().unwrap_or(0));
+            let cb = sh.cbs.get(&si).copied();
             let (to_shadow, to_visible, step, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.step, h.kind);
             let _ = step;
             // SAFETY: slots of our heaps, a CPU-only one as the source.
@@ -232,10 +236,35 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 if let Some(e) = hm.kinds.get_mut(i as usize) {
                     *e = kind;
                 }
+                match cb {
+                    Some(c) => hm.cbs.insert(i, c),
+                    None => hm.cbs.remove(&i),
+                };
             }
         }
     });
 }
+
+/// Copies again, for the next submission, the constant buffers of ring views in slots `index..index + n` (a draw
+/// reads them): the title rewrites constant buffers in place between frames.
+pub fn refresh_constants(heap: This, index: u32, n: u32) {
+    let wanted: Vec<(u64, u32)> = with(|all| {
+        let Some(h) = all.get(&(heap as usize)) else {
+            return Vec::new();
+        };
+        if h.cbs.is_empty() {
+            return Vec::new();
+        }
+        (index..index.saturating_add(n)).filter_map(|i| h.cbs.get(&i).copied()).collect()
+    });
+    for (address, size) in wanted {
+        crate::placed::constant_copy(address, size);
+        REFRESHED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Constant buffers of views copied again for a draw (`refresh_constants`).
+pub static REFRESHED: AtomicU64 = AtomicU64::new(0);
 
 /// Slots brought in from where their view was made (`ensure`).
 pub static ENSURED: AtomicU64 = AtomicU64::new(0);
@@ -266,7 +295,7 @@ pub fn visible_of(heap: This) -> Option<ID3D12DescriptorHeap> {
 
 /// NOVA_DESC (unset: 0, as the build of 20:08 that kept the host device): 0 no host heaps; `heaps` heaps without
 /// views; 1 everything; else a list of what to make: cbv, srv, uav, placed, sampler, copy (to isolate the fault that
-/// removes the device, log_novar_nodrawdbg_20261129-212345).
+/// removes the device, run nodrawdbg).
 fn wants() -> &'static (u8, String) {
     static M: std::sync::OnceLock<(u8, String)> = std::sync::OnceLock::new();
     M.get_or_init(|| {
@@ -275,7 +304,7 @@ fn wants() -> &'static (u8, String) {
         // 2026-11-29 21:01-21:49; draws need a heap bound whatever they read).
         let m = match v.as_str() {
             "0" => 0,
-            // Unset: none (bisection from the build of 20:08, log_novar_cached_20261129-220242: no loss).
+            // Unset: none (bisection from the build of 20:08, run cached: no loss).
             "" => 0,
             "heaps" | "null" => 1,
             _ => 2,
@@ -353,13 +382,15 @@ pub fn made(heap: This) {
         let strides_gpu = if visible.is_some() && table > 0 { strides_buffer(&g.device, table) } else { None };
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
+            cbs: HashMap::new(),
             title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
             title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
             kinds: vec![0; count.min(1 << 21) as usize],
             strides: vec![0; table],
             strides_gpu,
             kind,
-            count,
+            // A visible view heap keeps the title out of the run of slots for memory by address (memdir.rs).
+            count: if visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { count.min(crate::memdir::base()) } else { count },
             step: g.device.GetDescriptorHandleIncrementSize(kind),
             shadow_start: shadow.GetCPUDescriptorHandleForHeapStart().ptr,
             visible_start: visible.as_ref().map_or(0, |v| v.GetCPUDescriptorHandleForHeapStart().ptr),
@@ -370,8 +401,54 @@ pub fn made(heap: This) {
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
             tracing::warn!(target: "nova", title_count = d.count, count, visible = h.visible.is_some(), kind = d.kind, "nova descriptors: heap mirrored");
         }
+        let memory_runs = h.visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         with(|all| all.insert(heap as usize, h));
+        // The run of slots for memory by address (memdir.rs): the zeros and the copies so far.
+        if memory_runs {
+            crate::memdir::heap_made(heap);
+        }
     }
+}
+
+/// Runs `f` with the device and the slots of `heap`'s visible view heap (by index).
+pub fn write_visible(heap: This, f: impl FnOnce(&ID3D12Device, &dyn Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE)) {
+    let Some(g) = gpu() else {
+        return;
+    };
+    with(|all| {
+        let Some(h) = all.get(&(heap as usize)) else {
+            return;
+        };
+        if h.visible.is_none() || h.kind != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            return;
+        }
+        let (start, step) = (h.visible_start, h.step);
+        f(&g.device, &|i| handle(start, step, i));
+    });
+}
+
+/// As [`write_visible`] for every visible view heap.
+pub fn write_all_visible(f: impl Fn(&ID3D12Device, &dyn Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE)) {
+    let Some(g) = gpu() else {
+        return;
+    };
+    with(|all| {
+        for h in all.values() {
+            if h.visible.is_none() || h.kind != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+                continue;
+            }
+            let (start, step) = (h.visible_start, h.step);
+            f(&g.device, &|i| handle(start, step, i));
+        }
+    });
+}
+
+/// A null raw unordered view (memdir.rs: the slot of pages without a copy).
+/// # Safety
+/// `at` is a slot of a heap of ours.
+pub unsafe fn null_raw_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: as the caller says.
+    unsafe { null_uav(device, at, true) }
 }
 
 pub fn gone(heap: This) {
@@ -443,7 +520,7 @@ fn buffer_view_ok(format: u32, first: u64, count: u32, stride: u32, raw: bool, w
     };
     // Also within what the hardware addresses: a typed view of at most 2^27 elements
     // (D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP), ending in the first 4 GB of its resource (a view 5.7 GB into
-    // the 16 GB reserved buffer of the V removed the device, log_novar_step3_20261129-222135).
+    // the 16 GB reserved buffer of the V removed the device, run step3).
     let typed = !raw && stride == 0;
     count > 0
         && (!typed || count <= 1 << 27)
@@ -682,7 +759,7 @@ fn typeless(f: i32) -> bool {
 
 /// The format a view of a typeless host texture of `resource` takes for the title's `format`: the title's (in its
 /// stand-in, format::target_format) when it is of the texture's family, else the family's own (a view of 86, the
-/// stand-in's original, on an RGBA8 texture removed the device, log_novar_step3_20261129-221834; VIctory's `fits`).
+/// stand-in's original, on an RGBA8 texture removed the device, run step3; VIctory's `fits`).
 fn view_format(format: i32, resource: i32) -> DXGI_FORMAT {
     let f = nova_d3d12x::format::target_format(format.max(0) as u32);
     let family = |x: u32| nova_d3d12x::format::typeless_of(x).unwrap_or(x);
@@ -844,7 +921,7 @@ pub fn written(title_handle: u64, v: &View) {
         };
         let made = make(&g.device, v, shadow);
         // The first view after which the device is gone, said once (the views of the title removed it,
-        // log_novar_step3/4_20261129): then no more views.
+        // runs step3/4): then no more views.
         // SAFETY: a plain query.
         if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
             if !GONE.swap(true, Relaxed) {
@@ -862,6 +939,18 @@ pub fn written(title_handle: u64, v: &View) {
             }
         }
         COUNTS[usize::from(!made)].fetch_add(1, Relaxed);
+        let ring_cb = match *v {
+            View::Constants { address, size } => crate::mem::gpu_address(address)
+                .filter(|&(va, _)| va % 256 != 0)
+                .map(|_| (address, size.min(64 << 10).next_multiple_of(256))),
+            _ => None,
+        };
+        if let Some(hm) = all.get_mut(&(heap as usize)) {
+            match ring_cb {
+                Some(c) => hm.cbs.insert(index, c),
+                None => hm.cbs.remove(&index),
+            };
+        }
         let k = kind_of(v, made);
         if let Some(hm) = all.get_mut(&(heap as usize))
             && let Some(e) = hm.kinds.get_mut(index as usize)
@@ -913,6 +1002,7 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         // The strides and kinds go with the views.
         let words: Vec<u32> = (0..n).map(|k| s.strides.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let kinds: Vec<u8> = (0..n).map(|k| s.kinds.get((si + k) as usize).copied().unwrap_or(0)).collect();
+        let cbs: Vec<Option<(u64, u32)>> = (0..n).map(|k| s.cbs.get(&(si + k)).copied()).collect();
         if let Some(dm) = all.get_mut(&(dh as usize)) {
             for (k, w) in words.into_iter().enumerate() {
                 dm.set_stride(di + k as u32, w);
@@ -921,6 +1011,12 @@ pub fn copied(dst: u64, src: u64, count: u32) {
                 if let Some(e) = dm.kinds.get_mut((di + k as u32) as usize) {
                     *e = w;
                 }
+            }
+            for (k, c) in cbs.into_iter().enumerate() {
+                match c {
+                    Some(c) => dm.cbs.insert(di + k as u32, c),
+                    None => dm.cbs.remove(&(di + k as u32)),
+                };
             }
         }
     });

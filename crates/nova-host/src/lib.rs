@@ -16,6 +16,8 @@ mod present;
 #[cfg(windows)]
 mod descriptor;
 #[cfg(windows)]
+mod clamp;
+mod memdir;
 mod draw;
 #[cfg(windows)]
 mod pso;
@@ -306,6 +308,22 @@ fn status() {
                     textures_replaced = t(7),
                     constant_copies = placed::CB_COUNT.load(Relaxed),
                     slots_brought_in = descriptor::ENSURED.load(Relaxed),
+                    indexed_views = draw::INDEXED_VIEWS.load(Relaxed),
+                    memory_by_address_stages = draw::MEMORY_USERS.load(Relaxed),
+                    view_address_stages = draw::VIEW_ADDRESS_USERS.load(Relaxed),
+                    constants_refreshed = descriptor::REFRESHED.load(Relaxed),
+                    root_constant_copies = draw::ROOT_CB_COPIES.load(Relaxed),
+                    ring_restarts = placed::CB_RESTARTS.load(Relaxed),
+                    indirect_run = draw::INDIRECT[0].load(Relaxed),
+                    indirect_left_out = draw::INDIRECT[1].load(Relaxed),
+                    memory_pages_filled = memdir::COUNTS[0].load(Relaxed),
+                    memory_faults = memdir::COUNTS[1].load(Relaxed),
+                    memory_pages_unbacked = memdir::COUNTS[2].load(Relaxed),
+                    memory_copies = memdir::COUNTS[3].load(Relaxed),
+                    memory_copies_refused = memdir::COUNTS[4].load(Relaxed),
+                    builder_dispatches_off = draw::BUILDER_OFF.load(Relaxed),
+                    indirect_clamped = clamp::COUNTS[0].load(Relaxed),
+                    indirect_clamp_refused = clamp::COUNTS[1].load(Relaxed),
                     aliased_srv = placed::ALIASED[0].load(Relaxed),
                     aliased_uav = placed::ALIASED[1].load(Relaxed),
                     aliased_none = placed::ALIASED[2].load(Relaxed),

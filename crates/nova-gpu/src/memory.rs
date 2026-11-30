@@ -1092,7 +1092,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_cpu_window_shows_the_graphics_windows_pages_too() {
-        // The run of 2026-11-29 (log_novar_20261129-160829): a 3977 MB graphics window (Tracked) gets 63632 pages, then
+        // A run of 2026-11-29: a 3977 MB graphics window (Tracked) gets 63632 pages, then
         // the title's 16 GB CPU window (Plain) shows the same pages one by one.
         let mut x = XMem::new(Rec::default());
         let cpu = x.virtual_alloc(0, 16 << 30, MEM_64K_PAGES | MEM_RESERVE, XMEM_CPU | XMEM_MAPPABLE, 0x4).unwrap();

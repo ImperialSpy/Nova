@@ -469,8 +469,36 @@ extern "system" fn copy_not_yet(_: This) {
     count(6);
 }
 /// ExecuteIndirect: not yet (counted).
+#[allow(dead_code)]
 extern "system" fn indirect_not_yet(_: This) {
     count(7);
+}
+
+/// ExecuteIndirect(signature, max count, arguments, offset, count buffer, offset). The title's signatures hold one
+/// argument each (VIctory list.rs, title+0x2479466): draw (stride 16), indexed draw (20), dispatch (12), mesh dispatch
+/// (12) and the console's single-pass dispatch, type 105 (stride 12, run as a plain dispatch). The host runs them
+/// with its own ExecuteIndirect over the title's memory (draw.rs). Others are dropped (counted).
+/// shortcut: signatures that change root arguments are dropped.
+extern "system" fn execute_indirect(this: This, signature: This, max: u32, arguments: This, offset: u64, counter: This, count_offset: u64) {
+    const DISPATCH_SINGLE: u32 = 105;
+    let Some((stride, args)) = crate::things::signature_layout(signature) else {
+        count(7);
+        return;
+    };
+    let address = buffer_at(arguments).map(|(a, _)| a + offset);
+    let at_count = buffer_at(counter).map(|(a, _)| a + count_offset);
+    match (args.as_slice(), address) {
+        ([[kind, ..]], Some(address)) if counter.is_null() || at_count.is_some() => {
+            let kind = if *kind == DISPATCH_SINGLE { 2 } else { *kind };
+            if matches!(kind, 0 | 1 | 2 | 10) {
+                count(if kind == 2 { 4 } else { 3 });
+                record(this, Command::Indirect { kind, stride, max, arguments: address, count: at_count });
+            } else {
+                count(7);
+            }
+        }
+        _ => count(7),
+    }
 }
 /// State the nova does not need (markers, queries, sync points, shading rate, depth order, driver hints).
 extern "system" fn ignored(_: This) -> u64 {
@@ -542,7 +570,7 @@ const METHODS: [(usize, *const ()); 68] = [
     (56, ignored as *const ()),           // 0x1c0 SetMarker
     (57, ignored as *const ()),           // 0x1c8 BeginEvent
     (58, ignored as *const ()),           // 0x1d0 EndEvent
-    (59, indirect_not_yet as *const ()),  // 0x1d8 ExecuteIndirect
+    (59, execute_indirect as *const ()),  // 0x1d8 ExecuteIndirect
     (60, copy_memory as *const ()),       // 0x1e0
     (68, depth_bounds as *const ()),      // 0x220
     (69, write32 as *const ()),           // 0x228

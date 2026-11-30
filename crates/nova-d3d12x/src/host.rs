@@ -96,6 +96,10 @@ pub enum Command<'a> {
     Dispatch { x: u32, y: u32, z: u32 },
     /// DispatchMesh: the console numbers mesh groups in x only.
     DispatchMesh { x: u32 },
+    /// ExecuteIndirect of a one-argument signature: `kind` in PC numbering (0 draw, 1 indexed draw, 2 dispatch, 10
+    /// mesh dispatch), records `stride` bytes apart at title address `arguments`, at most `max`, the count at title
+    /// address `count` if the title gives one.
+    Indirect { kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64> },
     /// A barrier the nova does not decode further: every earlier write is done before what follows.
     Barrier,
 }

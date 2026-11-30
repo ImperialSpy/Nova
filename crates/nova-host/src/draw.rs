@@ -98,7 +98,20 @@ fn root_of(c: bool) -> usize {
 /// memory by address has 2^21 entries of 8 bytes).
 fn zeros() -> Option<(&'static ID3D12Resource, u64)> {
     static Z: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
-    Z.get_or_init(|| {
+    buffer_of_ours(&Z)
+}
+
+/// A buffer of ours that takes stores nobody reads: the faults the translated shaders note (SLOT_FAULTS) and root
+/// UAVs the title did not set. Before, those went to the zeroed buffer, which is also every null view's and the
+/// directory of memory by address: shaders stored page numbers over its first 16 KiB, so null constant buffers read
+/// garbage and directory entries named copies that do not exist.
+fn sink() -> Option<(&'static ID3D12Resource, u64)> {
+    static S: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
+    buffer_of_ours(&S)
+}
+
+fn buffer_of_ours(cell: &'static OnceLock<Option<(ID3D12Resource, u64)>>) -> Option<(&'static ID3D12Resource, u64)> {
+    cell.get_or_init(|| {
         let g = gpu()?;
         let mut r: Option<ID3D12Resource> = None;
         let desc = D3D12_RESOURCE_DESC {
@@ -170,7 +183,7 @@ fn dsv_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 /// A depth view of ours for the title's record, its texture, and the state the view needs the texture in.
 ///
 /// The view always names a depth format: a texture in a depth format's typeless family (the title's 1x1 depth
-/// target is R32G8X24 typeless, format 19, log_novar_step7_20261129-223742) takes no view without one, and a view
+/// target is R32G8X24 typeless, format 19, run step7) takes no view without one, and a view
 /// D3D12 refuses is not refused without the debug layer: the slot is left with junk and the GPU hangs when it is
 /// bound or cleared (the hang of every run with draws or depth clears on). The read-only flags ask for DEPTH_READ
 /// (VIctory's victory-gpu draw.rs `depth_state`).
@@ -229,7 +242,7 @@ pub fn closing(_l: &mut NovaList) {}
 
 pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
     // Off (as in the build of 20:08, which ran 18k GPU submissions): the device went 0.17 s after the draws' first
-    // commands in every run with it, whatever else was left out (log_novar_draw_20261129-213022). NOVA_DEPTH_CLEAR=1.
+    // commands in every run with it, whatever else was left out (run draw). NOVA_DEPTH_CLEAR=1.
     if !l.open || !on() || !std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "1") {
         return;
     }
@@ -342,7 +355,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::Dispatch { x, y, z } => {
-            if skipped(l) {
+            if skipped(l) || builder_off(l) {
                 COUNTS[3].fetch_add(1, Relaxed);
             } else if bind(l, true) {
                 // SAFETY: as above.
@@ -368,6 +381,32 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 l.work = true;
             }
         }
+        Command::Indirect { kind, stride, max, arguments, count } => {
+            // The records copied and clamped first (clamp.rs: garbage ones reset the display driver), with a pass of
+            // ours: then the title's pipeline and root arguments are bound again.
+            let wanted = kind != 2 || (!skipped(l) && !builder_off(l));
+            let clamped = if wanted { crate::clamp::clamp(&l.list, kind, stride, max, arguments, count) } else { None };
+            if clamped.is_some() {
+                l.draw.set_pipeline = 0;
+            }
+            let ready = clamped.is_some()
+                && match kind {
+                    2 => bind(l, true),
+                    10 => bind_mesh(l),
+                    _ => bind(l, false),
+                };
+            if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
+                INDIRECT[0].fetch_add(1, Relaxed);
+                if kind != 2 {
+                    for t in &l.draw.colour {
+                        crate::present::drawn_into(t);
+                    }
+                }
+                l.work = true;
+            } else {
+                INDIRECT[1].fetch_add(1, Relaxed);
+            }
+        }
         Command::Barrier => {
             let b = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -383,7 +422,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
 
 /// The console's own topologies (console ABI: triangle fan 6, rectangles 17, line loop 18,
 /// quads 19, quad strip 20) are not the PC's: passed on raw they hung the GPU before the first draw (every run with
-/// draws on; NOVA_DRAW_SKIP=vio ran 5103 draws, log_novar_skipB_20261130-003753). As VIctory (victory-gpu draw.rs
+/// draws on; NOVA_DRAW_SKIP=vio ran 5103 draws, run skipB). As VIctory (victory-gpu draw.rs
 /// `set_topology`): triangle lists for now.
 /// shortcut: rectangles and quads drawn as triangle lists lose their last corner (VIctory's primitive.rs expands them).
 fn host_topology(t: u32) -> u32 {
@@ -400,7 +439,7 @@ fn host_topology(t: u32) -> u32 {
 }
 
 /// NOVA_SKIP=hash,hash: dispatches and draws of pipelines with these shader hashes are left out (the one the GPU hung
-/// in, found by NOVA_DRED: compute 339ca8f420103222, log_novar_dred_20261130-030217), the first time said with what
+/// in, found by NOVA_DRED: compute 339ca8f420103222, run dred), the first time said with what
 /// its translation reads.
 fn skipped(l: &NovaList) -> bool {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
@@ -465,7 +504,7 @@ fn mark(l: &mut NovaList) {
 }
 
 /// The first 40 draws into a target, in the log: what could keep them from writing a pixel (the probes saw every
-/// target all zero, log_novar_temporal_20261130-022407).
+/// target all zero, run temporal).
 fn told(l: &NovaList, count: u32, instances: u32) {
     static N: AtomicU64 = AtomicU64::new(0);
     if l.draw.colour.is_empty() || N.fetch_add(1, Relaxed) >= 40 {
@@ -638,7 +677,7 @@ fn host_word(root: &Root, kind: u32, slot: u8, dword: u32) -> u32 {
     let view = root.views.get(usize::from(slot)).copied().unwrap_or(0);
     let _ = dword;
     match kind {
-        USER_MEMORY_BASE => crate::pso::VIEW_HEAP.get().map_or(999_999, |v| v.0 - 1),
+        USER_MEMORY_BASE => crate::memdir::base(),
         USER_DISPATCH_THREADS_X => 0,
         USER_ROOT_ADDRESS => view as u32,
         k if k == USER_ROOT_ADDRESS + 1 => (view >> 32) as u32,
@@ -687,10 +726,116 @@ fn bind_mesh(l: &mut NovaList) -> bool {
     set_common(l, hp, false)
 }
 
+/// Views brought in for root-indexed picks; stages that read title memory by address (SLOT_MEMORY, not served yet:
+/// every such read gives 0); stages that use a table's buffer address as a pointer (USER_VIEW_ADDRESS, given 0).
+pub static INDEXED_VIEWS: AtomicU64 = AtomicU64::new(0);
+pub static MEMORY_USERS: AtomicU64 = AtomicU64::new(0);
+pub static VIEW_ADDRESS_USERS: AtomicU64 = AtomicU64::new(0);
+/// Root constant buffers not 256-aligned on the host, copied for their draw.
+pub static ROOT_CB_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches of the ray-tracing structure builder left out (NOVA_BVH_BUILDER=1 runs them). As VIctory, which keeps
+/// the builder off by default (`VICTORY_BVH_BUILDER`): its first whole run wrote garbage over the title's objects. With
+/// memory by address served (memdir.rs) its stores reach the title's memory; the GPU went right after
+/// (run skip, a dispatch, 80 s in).
+pub static BUILDER_OFF: AtomicU64 = AtomicU64::new(0);
+
+fn builder_off(l: &NovaList) -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    if *RUNS.get_or_init(|| std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
+        return false;
+    };
+    let off = hp.stages.iter().any(|s| crate::pso::translated(&s.shader).is_some_and(|t| t.builder));
+    if off {
+        BUILDER_OFF.fetch_add(1, Relaxed);
+    }
+    off
+}
+
+/// Indirect executions run on the host, and left out (pipeline not ready, arguments outside memory the GPU reads).
+pub static INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The host's one-argument command signature of `kind` (PC numbering) and `stride`, made once (victory-gpu draw.rs
+/// `host_signature`).
+fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s.clone());
+    }
+    let g = gpu()?;
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32), ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of one argument; no root arguments.
+    if let Err(e) = unsafe { g.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature) } {
+        tracing::warn!(target: "nova", error = %e, kind, stride, "nova draws: host command signature refused");
+        return None;
+    }
+    let signature = signature?;
+    made.push(((kind, stride), signature.clone()));
+    Some(signature)
+}
+
+/// Runs an indirect execution with its state already bound: the records and the count read by the GPU straight from
+/// the title's memory (where earlier dispatches of the frame wrote them), after a barrier on every unordered access.
+/// shortcut: the buffers are not moved to INDIRECT_ARGUMENT (promoted from COMMON; one a dispatch of the same
+/// submission wrote stays UNORDERED_ACCESS: the debug layer would say so).
+fn indirect(l: &mut NovaList, kind: u32, stride: u32, c: &crate::clamp::Clamped) -> bool {
+    let Some(signature) = host_signature(kind, stride) else {
+        return false;
+    };
+    mark(l);
+    crate::clamp::execute(&l.list, &signature, c);
+    true
+}
+
+/// The unclamped way (kept for reference: garbage records reset the display driver).
+#[allow(dead_code)]
+fn indirect_raw(l: &mut NovaList, kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) -> bool {
+    if stride == 0 || max == 0 {
+        return false;
+    }
+    let Some(signature) = host_signature(kind, stride) else {
+        return false;
+    };
+    let Some((res, off, room)) = crate::mem::buffer_at(arguments) else {
+        return false;
+    };
+    // Not past the memory behind the records.
+    let max = max.min(u32::try_from(room / u64::from(stride)).unwrap_or(u32::MAX));
+    if max == 0 {
+        return false;
+    }
+    let counter = match count {
+        Some(at) => match crate::mem::buffer_at(at) {
+            Some((r, o, room)) if room >= 4 => Some((r, o)),
+            _ => return false,
+        },
+        None => None,
+    };
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+        ..Default::default()
+    };
+    mark(l);
+    // SAFETY: an open list with its state set; the title's memory outlives the list; the signature is kept.
+    unsafe {
+        l.list.ResourceBarrier(&[b]);
+        l.list.ExecuteIndirect(&signature, max, &res, off, counter.as_ref().map(|(r, _)| r), counter.as_ref().map_or(0, |(_, o)| *o));
+    }
+    true
+}
+
 fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) -> bool {
     let Some((_, zero)) = zeros() else {
         return false;
     };
+    let sink = sink().map_or(zero, |s| s.1);
     // SAFETY (all): an open list; live host objects.
     unsafe {
         if l.draw.set_pipeline != l.draw.pipeline {
@@ -745,7 +890,34 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     let dwords = if kind == 1 { 4 } else { 8 };
                     let n = if u.stride > 0 { 8 } else { 1 };
                     crate::descriptor::ensure(heap, index + u.table_offset_dwords / dwords, n);
+                    crate::descriptor::refresh_constants(heap, index + u.table_offset_dwords / dwords, n);
                 }
+            }
+            // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +
+            // constant << shift from the table's start; victory-gpu draw.rs brings them into its fresh tables the same
+            // way). Without this a material or bindless index read whatever the slot held: null for slots the title
+            // filled by memcpy.
+            for v in &t.host.root_indexed_views {
+                let Some(&handle) = root.tables.get(usize::from(v.table_slot)) else {
+                    continue;
+                };
+                let constant = root
+                    .constants
+                    .get(usize::from(v.constant_slot))
+                    .and_then(|c| c.get(v.constant_dword as usize))
+                    .copied()
+                    .unwrap_or(0);
+                let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
+                if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
+                    crate::descriptor::ensure(heap, index.wrapping_add(byte / 32), 1);
+                    INDEXED_VIEWS.fetch_add(1, Relaxed);
+                }
+            }
+            if t.host.root_srvs.contains(&SLOT_MEMORY) {
+                MEMORY_USERS.fetch_add(1, Relaxed);
+            }
+            if t.host.user_data.iter().any(|u| matches!(u.root, RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1)) {
+                VIEW_ADDRESS_USERS.fetch_add(1, Relaxed);
             }
             if let Some((param, n)) = stage.user_data {
                 let mut words = vec![0u32; n as usize];
@@ -780,14 +952,27 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         // shader picks from the heap by index read its element 0 (stride 0).
                         crate::descriptor::strides_of(l.draw.heaps[0] as This).unwrap_or(zero)
                     } else if ours {
-                        zero
+                        // Memory by address (memdir.rs): the directory and the faults; without them zeros and the sink.
+                        match (slot, crate::memdir::addresses()) {
+                            (SLOT_MEMORY, Some((directory, _))) => directory,
+                            (SLOT_FAULTS, Some((_, faults))) => faults,
+                            (SLOT_FAULTS, None) => sink,
+                            _ => zero,
+                        }
                     } else {
                         let a = root.views.get(usize::from(slot)).copied().unwrap_or(0);
                         match crate::mem::gpu_address(a) {
+                            // D3D12 reads a root constant buffer from its address rounded down to 256: a copy of ours
+                            // instead (the console takes 16-byte aligned ones; victory-gpu draw.rs `root_view`).
+                            // shortcut: 16 KiB of it (VIctory takes 64 KiB, cut at the buffer's end).
+                            Some((va, _)) if a != 0 && va % 256 != 0 && matches!(kind, RootView::Constants) => {
+                                ROOT_CB_COPIES.fetch_add(1, Relaxed);
+                                crate::placed::root_constant_copy(a, 16 << 10).unwrap_or(zero)
+                            }
                             Some((va, _)) if a != 0 => va,
                             _ => {
                                 COUNTS[6].fetch_add(1, Relaxed);
-                                zero
+                                if matches!(kind, RootView::Unordered) { sink } else { zero }
                             }
                         }
                     };

@@ -372,7 +372,7 @@ fn host_texture(resource: This) -> Option<HostTexture> {
     }
     // An sRGB texture the title writes with unordered access: typeless, so its unordered access views can be the
     // linear format (D3D12 has none in sRGB; the title names the linear one: a view of format 28 on a texture of 29
-    // removed the device, log_novar_step3_20261129-221504) and its other views sRGB.
+    // removed the device, run step3) and its other views sRGB.
     let wanted = if d.flags & 0x5 != 0 { nova_d3d12x::format::target_format(d.format) } else { nova_d3d12x::format::pc_format(d.format) };
     let host_format = if d.flags & 4 != 0 { nova_d3d12x::format::typeless_of(wanted).unwrap_or(wanted) } else { wanted };
     let desc = D3D12_RESOURCE_DESC {
@@ -388,7 +388,7 @@ fn host_texture(resource: This) -> Option<HostTexture> {
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         // The title's flags are the PC's: render target 1, depth 2, unordered access 4.
         // (Depth textures: D3D12 takes neither render target nor unordered access with depth.) No simultaneous access:
-        // with it and no barriers before clears, the first lists hung the GPU (log_novar_desc0_20261129-205619).
+        // with it and no barriers before clears, the first lists hung the GPU (run desc0).
         // As the build of 20:08 (the last that kept the device): the title's flags as they are; a texture asking for
         // depth with render target or unordered access is refused by D3D12 and gets no host texture (made depth-only
         // from 20:54 on, it was in every run that lost the device since).
@@ -461,7 +461,7 @@ pub(crate) fn rtv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE
 }
 
 /// The first render target or depth view after which the device is gone, said once (the views' kind of fault,
-/// log_novar_step7_20261129-222641).
+/// run step7).
 pub(crate) fn gone_after(what: &str, texture: &ID3D12Resource, view: &str) {
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(g) = gpu() else {
@@ -767,7 +767,7 @@ pub(crate) fn dred_report() {
                 }
             }
             if let Ok(b) = d.GetAutoBreadcrumbsOutput() {
-                // Every list DRED kept (the first 16 were all finished, log_novar_dred_20261130-011904): the
+                // Every list DRED kept (the first 16 were all finished, run dred): the
                 // unfinished ones, with the operations around the last one done.
                 let mut node = b.pHeadAutoBreadcrumbNode;
                 let (mut lists, mut unfinished) = (0u32, 0u32);
@@ -932,7 +932,7 @@ fn make_presenter(g: &Gpu, width: u32, height: u32, format: DXGI_FORMAT) -> wind
 /// One frame: the title's back buffer's host texture copied into the next buffer, or a colour of the frame while it
 /// has none.
 /// The console's second present plane (the interface, drawn at 3840x2160 with alpha over the 1920x1080 scene plane:
-/// log_novar_show_20261130-020053, the menu's draws all went there): its image, noted each frame (lib.rs
+/// run show, the menu's draws all went there): its image, noted each frame (lib.rs
 /// `planes_seen`). The display hardware puts it over the first; here a pass of ours does (`overlay`).
 static PLANE1: Mutex<usize> = Mutex::new(0);
 
@@ -1304,7 +1304,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
 /// PresentX's host side.
 /// Draws into each render target since the last present (draw.rs), to say in the log where the frame's drawing went
 /// and, with NOVA_SHOW=busiest, to show the target drawn into most instead of the title's back buffer (the screen
-/// stayed black with draws running: log_novar_temporal_20261130-014956).
+/// stayed black with draws running: run temporal).
 static DRAWN: Mutex<Option<HashMap<usize, (ID3D12Resource, u64)>>> = Mutex::new(None);
 
 pub(crate) fn drawn_into(t: &ID3D12Resource) {
@@ -1318,6 +1318,8 @@ fn show_busiest() -> bool {
 }
 
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
+    // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
+    crate::memdir::service();
     if PRESENT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
