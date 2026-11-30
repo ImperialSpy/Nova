@@ -547,6 +547,54 @@ pub fn alias_view(
 // ---------- detiling ----------
 
 /// One subresource's detile: where in the staging buffer, its size in elements, and its tables.
+/// Detile copies left out by [`bad_copy`].
+pub static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Why a detile copy into `desc` from the staging buffer (`staging` bytes) is not one D3D12 allows, if it is not:
+/// with the debug layer the list then fails to close, and NVIDIA's driver read past a table on one
+/// (nvwgf2umx.dll, from `record`'s CopyTextureRegion, run-20261201-005146).
+fn bad_copy(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, sub: &Sub, staging: u64) -> Option<&'static str> {
+    let arrays = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    let planes = if matches!(desc.Format.0, 19 | 20 | 44 | 45 | 103 | 104) { 2 } else { 1 };
+    if sub.index >= u32::from(desc.MipLevels.max(1)) * arrays * planes {
+        return Some("subresource past the texture's");
+    }
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0u32;
+    let mut row_bytes = 0u64;
+    // SAFETY: out pointers of ours, one subresource.
+    unsafe { device.GetCopyableFootprints(desc, sub.index, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), None) };
+    let (f, want) = (&sub.footprint.Footprint, &fp.Footprint);
+    if want.Width == 0 {
+        return Some("no footprint for the texture");
+    }
+    if f.Width > want.Width.next_multiple_of(4) || f.Height > want.Height.next_multiple_of(4) || f.Depth > want.Depth {
+        return Some("larger than the subresource");
+    }
+    if f.Format != want.Format {
+        return Some("format not the texture's (as its copyable footprint)");
+    }
+    let depth = matches!(desc.Format.0, 19 | 20 | 39 | 40 | 44 | 45 | 55 | 22 | 21);
+    if depth && (f.Width != want.Width || f.Height != want.Height || f.Depth != want.Depth) {
+        return Some("part of a depth subresource");
+    }
+    if f.RowPitch % 256 != 0 || sub.footprint.Offset % 512 != 0 {
+        return Some("pitch or offset not aligned");
+    }
+    if f.Width == want.Width && f.RowPitch < want.RowPitch {
+        return Some("row pitch shorter than a row");
+    }
+    // (rows of this footprint: the subresource's, scaled when the footprint is shorter)
+    let rows = (u64::from(rows) * u64::from(f.Height)).div_ceil(u64::from(want.Height.max(1))).max(1);
+    // (the last row needs only its own bytes, not a whole pitch)
+    let last = (row_bytes * u64::from(f.Width)).div_ceil(u64::from(want.Width.max(1)));
+    let need = sub.footprint.Offset + u64::from(f.RowPitch) * (rows * u64::from(f.Depth.max(1)) - 1) + last;
+    if need > staging {
+        return Some("past the staging buffer");
+    }
+    None
+}
+
 struct Sub {
     index: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -1054,7 +1102,15 @@ pub fn record() -> Option<Detiles> {
                 crate::present::transition(&staging, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
+            let desc = job.texture.GetDesc();
             for sub in &job.subs {
+                if let Some(why) = bad_copy(&g.device, &desc, sub, job.staging) {
+                    let n = COPIES_REFUSED.fetch_add(1, Relaxed);
+                    if n < 12 {
+                        tracing::error!(target: "nova", why, index = sub.index, format = sub.footprint.Footprint.Format.0, texture_format = desc.Format.0, footprint = ?sub.footprint, staging = job.staging, texture = ?desc, "nova: a detile copy left out (the driver crashes on it)");
+                    }
+                    continue;
+                }
                 let dst = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&job.texture),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1074,7 +1130,15 @@ pub fn record() -> Option<Detiles> {
             keep.push(staging);
             keep.push(job.texture);
         }
-        if l.Close().is_err() {
+        let closed = l.Close();
+        // (Under the debug layer: what it said about this list's calls, read now, next to them.)
+        crate::present::debug_messages();
+        if let Err(e) = closed {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 8 {
+                tracing::error!(target: "nova", error = %e, "nova: the detile list was refused at Close; not run");
+            }
+            crate::present::debug_messages();
             unused(slot);
             return None;
         }

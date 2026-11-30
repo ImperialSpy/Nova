@@ -19,6 +19,11 @@ fn main() {
     let shader = here.join("../../../VIctory/crates/victory-shader");
     let mut all = vec![shader.join("Cargo.toml"), here.join("src/shader_cache.rs")];
     let source = shader.join("src");
+    assert!(
+        source.is_dir(),
+        "victory-shader not found at {} (Nova expects the VIctory checkout beside it)",
+        source.display()
+    );
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
     all.sort();

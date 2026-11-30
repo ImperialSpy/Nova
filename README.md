@@ -71,7 +71,29 @@ directory over the host buffers themselves).
 Not yet: a correct image, depth views, textures written by the CPU or by GPU copies, the raytracing structure builder
 (off, as in VIctory), raytracing, GDS. See `docs/`.
 
-## Where it stands (2026-11-30, end of day)
+## Where it stands (2026-12-01)
+
+With the defaults below the game boots, loads, plays the cutscene and runs gameplay for minutes without a device loss
+(5 min tested, about 11 million indirect executions, 5 to 7 fps). The menu and the gameplay interface are drawn (health
+bars, money, the weapon wheel), and the first lit 3D content shows (distant lights); the 3D world is still mostly black.
+
+- **Gameplay hang fixed** (`descriptor.rs`): the culling chain (computes `4401d482ef24797c`, `a6724f20f309a480`,
+  `1ada490879c33c0e`, `376a323cea463f28`, `51788b20c402ace3`) hung the GPU 10 to 15 s into gameplay in every run. The
+  dynamic ring for tables past the 1M heap cap had 16,384 slots and wrapped several times a frame, so tables were written
+  over while lists that read them still waited on the GPU (GPU-based validation caught a constant buffer view read as an
+  unordered access view at ring slots). The ring now has 2^18 slots and a quarter is not written again before the GPU
+  passed the lists that read it (`ring_waits` in the status line).
+- **Defaults**: draws, host descriptors and depth clears are on, and the pipelines known to hang are left out, without
+  any switch (see Running).
+- **Diagnosis**: `NOVA_GBV=1` (with `NOVA_D3D12_DEBUG=1`) turns on GPU-based validation without resource state tracking
+  (with it, validation's own list failed to close while loading and removed the device; `NOVA_GBV_STATES=1` keeps it);
+  `NOVA_GBV_FOCUS=<hash>,...` logs every message naming those pipelines; debug-layer errors are logged as raised, with
+  Nova's stack. DRED names the hung pipeline by the recording that hung, not the list's latest one.
+  `NOVA_INDIRECT=none|nodispatch|empty` leaves ExecuteIndirect out or runs it with zero groups.
+- **Robustness**: host lists that failed to close are not run, detile copies D3D12 would refuse are left out, and the
+  swap chain goes to the title's window, not VIctory's `VictoryBackdrop` popup.
+
+## Where it stood (2026-11-30, end of day)
 
 The whole path from the title's command lists to the screen runs on the GPU without device losses as long as one
 compute pipeline is left out (see below). A forced clear color (`NOVA_CLEAR_TEST=1`) reaches the window, and the first
@@ -139,6 +161,20 @@ draws' state.
 Nova is not a stand-alone program. It is used as the renderer of a VIctory build, which provides the loader and the
 HLE runtime. `nova-host` and `nova-d3d12x` expect a VIctory checkout next to this repository (`../VIctory`), for
 `victory-shader` and `victory-formats`. You need your own legally obtained game files; none are included here.
+
+## Running
+
+Nova's switches default to the configuration above; on the VIctory side set `VICTORY_RENDERER=nova` and
+`VICTORY_RENDERER_TEMPORAL=1` (the title's own temporal pass; FSR4's network hangs the GPU). To change the defaults:
+
+| Switch | Default | Meaning |
+|---|---|---|
+| `NOVA_DRAW` | on | `0`: no draws or dispatches reach the GPU |
+| `NOVA_DESC` | `1` | `0` no host heaps; `heaps` heaps of null views; or a list of kinds (cbv, srv, uav, placed, sampler, copy) |
+| `NOVA_DEPTH_CLEAR` | on | `0`: depth clears left out |
+| `NOVA_SKIP` | `339ca8f420103222,02384a60fda6f2d0,731a39171b568298` | pipelines left out (Nova's or VIctory's hashes); replaces the default; `none` leaves out nothing |
+| `NOVA_DRED` | off | `1`: name the pipeline the GPU hung in |
+| `NOVA_D3D12_DEBUG`, `NOVA_GBV` | off | debug layer, GPU-based validation (very slow) |
 
 ## Copyright and license
 

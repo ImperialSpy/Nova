@@ -60,6 +60,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         g = min(g, uint3(65535u, 65535u, 65535u));
         if (!live || (g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) g = uint3(0, 0, 0);
         cost = g.x * g.y * g.z * 64u;
+    } else if (kind == 3) {
+        g = uint3(0, 0, 0);
     } else {
         // Mesh: the console's are one-dimensional; past the most a dispatch runs is a slot the title left (all ones).
         g = src.Load3(at);

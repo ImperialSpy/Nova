@@ -428,19 +428,16 @@ pub fn visible_of(heap: This) -> Option<ID3D12DescriptorHeap> {
     with(|all| all.get(&(heap as usize)).and_then(|h| h.visible.clone()))
 }
 
-/// NOVA_DESC (unset: 0, as the build of 20:08 that kept the host device): 0 no host heaps; `heaps` heaps without
-/// views; 1 everything; else a list of what to make: cbv, srv, uav, placed, sampler, copy (to isolate the fault that
-/// removes the device, run nodrawdbg).
+/// NOVA_DESC (unset: 1, everything): 0 no host heaps; `heaps` heaps without views; 1 everything; else a list of what
+/// to make: cbv, srv, uav, placed, sampler, copy (to isolate a fault that removes the device).
 fn wants() -> &'static (u8, String) {
     static M: std::sync::OnceLock<(u8, String)> = std::sync::OnceLock::new();
     M.get_or_init(|| {
         let v = std::env::var("NOVA_DESC").unwrap_or_default();
-        // Unset: heaps of null views, none of the title's (the device went in every run with the title's views,
-        // 2026-11-29 21:01-21:49; draws need a heap bound whatever they read).
         let m = match v.as_str() {
             "0" => 0,
-            // Unset: none (bisection from the build of 20:08, run cached: no loss).
-            "" => 0,
+            // Unset: everything (kind_on takes an empty list as all).
+            "" => 2,
             "heaps" | "null" => 1,
             _ => 2,
         };

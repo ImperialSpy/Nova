@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible};
 use windows::core::Interface;
 
 const BUFFERS: u32 = 3;
@@ -102,8 +102,24 @@ impl Gpu {
                 }
                 match D3D12GetDebugInterface(&mut debug) {
                     Ok(()) if debug.is_some() => {
-                        debug.unwrap().EnableDebugLayer();
-                        tracing::warn!(target: "nova", "nova: D3D12 debug layer on");
+                        let debug = debug.unwrap();
+                        debug.EnableDebugLayer();
+                        // NOVA_GBV=1: GPU-based validation too (very slow): descriptors of the wrong type, states
+                        // and out-of-bounds reads as the GPU meets them.
+                        let gbv = std::env::var("NOVA_GBV").is_ok_and(|v| v == "1");
+                        if gbv && let Ok(d1) = debug.cast::<ID3D12Debug1>() {
+                            d1.SetEnableGPUBasedValidation(true);
+                            // Without resource state tracking (NOVA_GBV_STATES=1 keeps it): with it, validation makes
+                            // and runs a list of its own at each resource the title's ~40,000 textures make, and one of
+                            // those failed to close in every run, which removed the device while loading
+                            // ("Command lists must be successfully closed", raised inside CreateCommittedResource from
+                            // placed.rs make_texture, run-20261201-011629). Descriptor types and bounds are still checked.
+                            let states = std::env::var("NOVA_GBV_STATES").is_ok_and(|v| v == "1");
+                            if !states && let Ok(d3) = debug.cast::<ID3D12Debug3>() {
+                                d3.SetGPUBasedValidationFlags(D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
+                            }
+                        }
+                        tracing::warn!(target: "nova", gbv, "nova: D3D12 debug layer on");
                     }
                     r => tracing::error!(
                         target: "nova",
@@ -145,6 +161,9 @@ impl Gpu {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             let device = device.ok_or_else(windows::core::Error::empty)?;
+            if debug_on {
+                message_callback(&device);
+            }
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -177,6 +196,9 @@ impl Gpu {
         unsafe {
             if !lists.is_empty() {
                 self.queue.ExecuteCommandLists(lists);
+                if let Err(e) = self.device.GetDeviceRemovedReason() {
+                    tracing::error!(target: "nova", error = %e, lists = lists.len(), "nova: the device went right after this submission's lists (title lists, preludes, or the present list)");
+                }
             }
             self.queue.Signal(&self.fence, *value)?;
             self.device.GetDeviceRemovedReason()?;
@@ -258,6 +280,10 @@ impl Gpu {
         if let Some(f) = first {
             // SAFETY: a closed list of ours.
             unsafe { self.queue.ExecuteCommandLists(&[Some(f.clone())]) };
+            // SAFETY: a plain query.
+            if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+                tracing::error!(target: "nova", error = %e, "nova: the device went right after the detile list (placed.rs)");
+            }
         }
         let r = self.run_in(&mut order, &all);
         drop(pool);
@@ -520,6 +546,34 @@ pub struct NovaList {
     retired: Vec<(ID3D12CommandAllocator, u64, Vec<ID3D12Resource>)>,
     /// NOVA_DRED=1: the pipeline of each draw and dispatch recorded, in order (draw.rs `mark`).
     pub(crate) marks: Vec<String>,
+    /// Its last Close succeeded and it was not reset since: only such a list is run (running one D3D12 did not close
+    /// removes the device: the debug layer's "Command lists must be successfully closed before execution").
+    closed_ok: bool,
+}
+
+/// Lists the title ran that were not closed successfully (left out), and Resets D3D12 refused.
+pub static UNCLOSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl NovaList {
+    /// Resets the list onto its allocator; a refused Reset is told and tried once more after a Close.
+    /// SAFETY: an allocator the GPU is done with.
+    unsafe fn reopen(&mut self) {
+        // SAFETY: as the caller says.
+        unsafe {
+            let _ = self.alloc.Reset();
+            let mut r = self.list.Reset(&self.alloc, None);
+            if let Err(e) = &r {
+                let n = UNCLOSED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 8 {
+                    tracing::error!(target: "nova", error = %e, "nova: a host list's Reset was refused; closing it and trying again");
+                }
+                let _ = self.list.Close();
+                r = self.list.Reset(&self.alloc, None);
+            }
+            self.open = r.is_ok();
+        }
+        self.closed_ok = false;
+    }
 }
 
 /// NOVA_DRED=1: the marks of the lists submitted lately (list, its marks), for `dred_report`.
@@ -546,6 +600,7 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
             last: 0,
             retired: Vec::new(),
             marks: Vec::new(),
+            closed_ok: false,
         }))
     }
 }
@@ -557,6 +612,7 @@ impl HostList for NovaList {
             let _ = unsafe { self.list.Close() };
         }
         self.work = false;
+        self.closed_ok = false;
         self.draw = Default::default();
         self.marks.clear();
         let done = gpu().map_or(u64::MAX, |g| g.done());
@@ -584,10 +640,7 @@ impl HostList for NovaList {
                 drop(held);
                 self.last = 0;
                 // SAFETY: the GPU passed its last submission.
-                unsafe {
-                    let _ = self.alloc.Reset();
-                    self.open = self.list.Reset(&self.alloc, None).is_ok();
-                }
+                unsafe { self.reopen() };
                 return;
             };
             let old = std::mem::replace(&mut self.alloc, free);
@@ -597,17 +650,16 @@ impl HostList for NovaList {
         }
         self.last = 0;
         // SAFETY: an allocator the GPU is done with.
-        unsafe {
-            let _ = self.alloc.Reset();
-            self.open = self.list.Reset(&self.alloc, None).is_ok();
-        }
+        unsafe { self.reopen() };
     }
 
     fn close(&mut self) {
         crate::draw::closing(self);
         if self.open {
             // SAFETY: an open list of ours.
-            if let Err(e) = unsafe { self.list.Close() } {
+            let closed = unsafe { self.list.Close() };
+            self.closed_ok = closed.is_ok();
+            if let Err(e) = closed {
                 // A list D3D12 refused is never run (running it removes the device).
                 self.work = false;
                 static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -664,6 +716,13 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
     for l in lists.iter_mut() {
         if let Some(n) = l.as_any().downcast_mut::<NovaList>() {
             n.close();
+            if n.work && !n.closed_ok {
+                let k = UNCLOSED[0].fetch_add(1, Relaxed);
+                if k < 8 {
+                    tracing::error!(target: "nova", open = n.open, "nova: the title ran a host list that was not closed successfully; left out");
+                }
+                continue;
+            }
             if n.work
                 && let Ok(c) = n.list.cast::<ID3D12CommandList>()
             {
@@ -785,14 +844,21 @@ pub(crate) fn dred_report() {
                         if done > 0 && !n.pCommandHistory.is_null() {
                             let markers = (0..done.min(count)).filter(|&i| (*n.pCommandHistory.add(i as usize)).0 == 0).count();
                             let raw = n.pCommandList.as_ref().map_or(0, |l| l.as_raw() as usize);
-                            let name = SUBMITTED
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .iter()
-                                .rev()
-                                .find(|(l, _)| *l == raw)
-                                .and_then(|(_, m)| markers.checked_sub(1).and_then(|k| m.get(k)).cloned());
-                            tracing::error!(target: "nova", done, markers, pipeline = ?name, "nova: DRED the pipeline the GPU was on");
+                            // A list object is recorded again while the GPU is still behind: the recording that hung is
+                            // the one with as many markers as this node has, not simply the latest of that list.
+                            let total = (0..count).filter(|&i| (*n.pCommandHistory.add(i as usize)).0 == 0).count();
+                            let submitted = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+                            let same: Vec<Vec<String>> = submitted.iter().rev().filter(|(l, m)| *l == raw && m.len() == total).map(|(_, m)| m.clone()).collect();
+                            let mut names: Vec<String> =
+                                same.iter().filter_map(|m| markers.checked_sub(1).and_then(|k| m.get(k)).cloned()).collect();
+                            names.dedup();
+                            let around: Vec<String> = same
+                                .first()
+                                .map(|m| (markers.saturating_sub(3)..(markers + 2).min(m.len())).map(|k| format!("{}: {}", k + 1, m[k])).collect())
+                                .unwrap_or_default();
+                            let latest = submitted.iter().rev().find(|(l, _)| *l == raw).map(|(_, m)| m.len());
+                            drop(submitted);
+                            tracing::error!(target: "nova", done, markers, total, recordings = same.len(), latest_marks = ?latest, pipeline = ?names, ?around, "nova: DRED the pipeline the GPU was on");
                         }
                         if unfinished <= 8 {
                             let from = done.saturating_sub(8);
@@ -819,6 +885,46 @@ pub(crate) fn dred_report() {
 
 /// The debug layer's errors/corruptions since the last call (NOVA_D3D12_DEBUG=1), into the log (up to 5 per message ID,
 /// 400 total; warnings/info skipped so one noisy warning does not hide later errors).
+/// Under the debug layer: each error message as it is raised, on the thread whose call raised it, with that call's
+/// stack (nova's frames) for the first few of each kind. The stored messages (`debug_messages`) come only at the next
+/// submission, too late to tell which call or list was at fault ("Command lists must be successfully closed").
+fn message_callback(device: &ID3D12Device) {
+    unsafe extern "system" fn told(
+        _category: D3D12_MESSAGE_CATEGORY,
+        severity: D3D12_MESSAGE_SEVERITY,
+        id: D3D12_MESSAGE_ID,
+        text: windows::core::PCSTR,
+        _context: *mut c_void,
+    ) {
+        if severity.0 > 1 {
+            return;
+        }
+        static BY_ID: Mutex<Option<std::collections::HashMap<i32, u32>>> = Mutex::new(None);
+        let n = {
+            let mut map = BY_ID.lock().unwrap_or_else(|e| e.into_inner());
+            let c = map.get_or_insert_with(Default::default).entry(id.0).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if n > 3 {
+            return;
+        }
+        // SAFETY: the runtime's NUL-terminated string, valid during the call.
+        let text = unsafe { text.to_string() }.unwrap_or_default();
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        let ours: Vec<&str> = stack.lines().map(str::trim).filter(|l| l.contains("nova")).take(24).collect();
+        tracing::error!(target: "nova", id = id.0, severity = severity.0, n, stack = ?ours, "nova: D3D12 raised: {text}");
+    }
+    let Ok(q) = windows::core::Interface::cast::<ID3D12InfoQueue1>(device) else {
+        tracing::warn!(target: "nova", "nova: no ID3D12InfoQueue1 (no message callback)");
+        return;
+    };
+    let mut cookie = 0u32;
+    // SAFETY: a plain function with no context; the cookie is ours.
+    let r = unsafe { q.RegisterMessageCallback(Some(told), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie) };
+    tracing::warn!(target: "nova", ok = r.is_ok(), "nova: D3D12 message callback");
+}
+
 pub(crate) fn debug_messages() {
     let Some(g) = gpu() else {
         return;
@@ -838,17 +944,27 @@ pub(crate) fn debug_messages() {
             }
             let mut buf = vec![0u8; len];
             let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
-            if q.GetMessage(i, Some(m), &mut len).is_ok() && (*m).Severity.0 <= 1 {
+            if q.GetMessage(i, Some(m), &mut len).is_ok() && (*m).Severity.0 <= 2 {
                 let id = (*m).ID.0;
-                let show = {
+                let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
+                // NOVA_GBV_FOCUS=<hash>,...: messages naming those pipelines (draw.rs names each pipeline object
+                // under the debug layer) all logged, up to 2000, apart from the per-kind cap.
+                static FOCUS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                static FOCUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let focus = FOCUS.get_or_init(|| {
+                    std::env::var("NOVA_GBV_FOCUS").unwrap_or_default().split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+                });
+                let focused = focus.iter().any(|f| text.contains(f.as_str()));
+                let show = if focused {
+                    FOCUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2000
+                } else {
                     let mut map = BY_ID.lock().unwrap_or_else(|e| e.into_inner());
                     let entry = map.get_or_insert_with(std::collections::HashMap::new).entry(id).or_insert(0);
                     *entry += 1;
-                    *entry <= 5 && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400
+                    *entry <= 30 && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000
                 };
                 if show {
-                    let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
-                    tracing::warn!(target: "nova", id, severity = (*m).Severity.0, "nova: D3D12 says: {text}");
+                    tracing::warn!(target: "nova", id, severity = (*m).Severity.0, focused, "nova: D3D12 says: {text}");
                 }
             }
         }
@@ -875,6 +991,10 @@ unsafe impl Send for Presenter {}
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 static PRESENT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The title's window: a visible window of this process with a client area, not one of the host's own. VIctory's
+/// runtime also makes a `VictoryBackdrop` popup (victory-hle lifecycle.rs), and a process started under a
+/// pseudoconsole owns a `PseudoConsoleWindow`; the first visible window was sometimes one of those, and the swap
+/// chain went to it (as VIctory's `pick_title_window` found). Of what is left, the largest.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -882,18 +1002,23 @@ fn title_window() -> Option<HWND> {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == GetCurrentProcessId() && IsWindowVisible(hwnd).as_bool() {
+                let mut class = [0u16; 64];
+                let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..n]);
+                let ours = class == "VictoryBackdrop" || class == "PseudoConsoleWindow";
                 let mut area = RECT::default();
-                if GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top {
-                    (*(found.0 as *mut Vec<usize>)).push(hwnd.0 as usize);
+                if !ours && GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top {
+                    let size = (area.right - area.left) as i64 * (area.bottom - area.top) as i64;
+                    (*(found.0 as *mut Vec<(usize, i64)>)).push((hwnd.0 as usize, size));
                 }
             }
         }
         true.into()
     }
-    let mut found: Vec<usize> = Vec::new();
+    let mut found: Vec<(usize, i64)> = Vec::new();
     // SAFETY: the callback writes into `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found.first().map(|&h| HWND(h as *mut c_void))
+    found.iter().max_by_key(|w| w.1).map(|&(h, _)| HWND(h as *mut c_void))
 }
 
 /// A swap-chain format for the back buffer's (flip swap chains take these four).

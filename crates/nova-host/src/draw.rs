@@ -37,7 +37,8 @@ pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("NOVA_DRAW").is_ok_and(|v| v == "1");
+        // On unless NOVA_DRAW=0.
+        let on = !std::env::var("NOVA_DRAW").is_ok_and(|v| v == "0");
         tracing::warn!(target: "nova", on, "nova draws: NOVA_DRAW");
         on
     })
@@ -243,9 +244,9 @@ fn dsv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Res
 pub fn closing(_l: &mut NovaList) {}
 
 pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
-    // Off (as in the build of 20:08, which ran 18k GPU submissions): the device went 0.17 s after the draws' first
-    // commands in every run with it, whatever else was left out (run draw). NOVA_DEPTH_CLEAR=1.
-    if !l.open || !on() || !std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "1") {
+    // On unless NOVA_DEPTH_CLEAR=0 (once it removed the device; since 878abcb it runs, and without it depth is never
+    // cleared).
+    if !l.open || !on() || std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "0") {
         return;
     }
     // (A clear writes: DEPTH_WRITE whatever the view's flags.)
@@ -386,9 +387,15 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         Command::Indirect { kind, stride, max, arguments, count } => {
             // The records copied and clamped first (clamp.rs: garbage ones reset the display driver), with a pass of
             // ours: then the title's pipeline and root arguments are bound again.
-            let wanted = l.draw.pipeline != 0 && (kind != 2 || (!skipped(l) && !builder_off(l)));
+            let mode = indirect_mode();
+            let wanted = l.draw.pipeline != 0
+                && (kind != 2 || (!skipped(l) && !builder_off(l)))
+                && mode != "none"
+                && !(mode == "nodispatch" && kind == 2);
+            // NOVA_INDIRECT=empty: dispatches run through the whole indirect path with no groups (clamp kind 3).
+            let clamp_kind = if mode == "empty" && kind == 2 { 3 } else { kind };
             let clamped = if wanted {
-                crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, kind, stride, max, arguments, count)
+                crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, clamp_kind, stride, max, arguments, count)
             } else {
                 None
             };
@@ -743,13 +750,20 @@ fn host_topology(t: u32) -> u32 {
     }
 }
 
-/// NOVA_SKIP=hash,hash: dispatches and draws of pipelines with these shader hashes are left out (the one the GPU hung
-/// in, found by NOVA_DRED: compute 339ca8f420103222, run dred), the first time said with what
-/// its translation reads.
+/// Left out unless NOVA_SKIP says otherwise: compute 339ca8f420103222 (its loop never ends, found by NOVA_DRED), and the
+/// two VIctory leaves out by default (VICTORY_LEAVE_OUT's hashes): 02384a60fda6f2d0 (face relocation, which waits on
+/// other work groups) and 731a39171b568298 (heat haze); without them the GPU hung in 2cd36caebbbb63b7.
+const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298";
+
+/// NOVA_SKIP=hash,hash: dispatches and draws of pipelines with these shader hashes (Nova's or VIctory's) are left out,
+/// the first time said with what its translation reads. It replaces [`DEFAULT_SKIP`]; NOVA_SKIP=none leaves out nothing.
 fn skipped(l: &NovaList) -> bool {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
     let list = LIST.get_or_init(|| {
-        std::env::var("NOVA_SKIP").unwrap_or_default().split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+        let v = std::env::var("NOVA_SKIP").unwrap_or_else(|_| DEFAULT_SKIP.to_string());
+        let list: Vec<String> = v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty() && s != "none").collect();
+        tracing::warn!(target: "nova", ?list, "nova draws: NOVA_SKIP");
+        list
     });
     if list.is_empty() {
         return false;
@@ -800,6 +814,29 @@ fn skipped(l: &NovaList) -> bool {
         }
     }
     hit
+}
+
+/// Under the debug layer, each pipeline object named once with its shaders (as DRED's markers): GPU-based validation
+/// messages then say which pipeline (NOVA_GBV_FOCUS, present.rs).
+fn name_pipeline(pipeline: usize, pso: &ID3D12PipelineState) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NOVA_D3D12_DEBUG").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    static NAMED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+    if !NAMED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(pipeline) {
+        return;
+    }
+    let name = nova_d3d12x::pipeline::pipeline(pipeline as This).map_or_else(|| "?".to_string(), |p| format!("{:?}", p.shaders));
+    // SAFETY: a live pipeline object.
+    let _ = unsafe { pso.SetName(&windows::core::HSTRING::from(name)) };
+}
+
+/// NOVA_INDIRECT: "none" leaves every ExecuteIndirect out, "nodispatch" the dispatches only, "empty" runs the
+/// dispatches with no groups (everything else of the indirect path kept); anything else runs them all.
+fn indirect_mode() -> &'static str {
+    static MODE: OnceLock<String> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("NOVA_INDIRECT").unwrap_or_default().to_lowercase()).as_str()
 }
 
 /// NOVA_DRED=1: a marker naming the pipeline before each draw and dispatch (DRED 1.2 keeps the strings with its
@@ -1195,6 +1232,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 l.list.SetGraphicsRootSignature(&hp.root);
             }
             l.list.SetPipelineState(&hp.pso);
+            name_pipeline(l.draw.pipeline, &hp.pso);
             l.draw.set_pipeline = l.draw.pipeline;
         }
         let root = &l.draw.roots[root_of(compute)];
