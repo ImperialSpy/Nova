@@ -20,17 +20,17 @@ use windows::core::s;
 use crate::present::gpu;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
     uint records;
     uint has_count;
 };
-RWByteAddressBuffer src : register(u0);
-RWByteAddressBuffer cnt : register(u1);
-RWByteAddressBuffer dst : register(u2);
-RWByteAddressBuffer budget : register(u3);
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer cnt : register(t1);
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer budget : register(u1);
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint BUDGET = 1u << 27;
@@ -293,8 +293,8 @@ pub fn clamp(
         list.ResourceBarrier(&[uav.clone()]);
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pso);
-        list.SetComputeRootUnorderedAccessView(1, args_va);
-        list.SetComputeRootUnorderedAccessView(2, count_va.unwrap_or(args_va));
+        list.SetComputeRootShaderResourceView(1, args_va);
+        list.SetComputeRootShaderResourceView(2, count_va.unwrap_or(args_va));
         list.SetComputeRootUnorderedAccessView(3, p.scratch_va + at);
         list.SetComputeRootUnorderedAccessView(4, budget_va);
         if first_on_list {

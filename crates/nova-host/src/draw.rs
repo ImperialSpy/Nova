@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use nova_d3d12x::host::{Command, CopyLocation, IndexView, Rect, RootView, TargetRecord, VertexView, Viewport};
 use nova_d3d12x::object::This;
-use victory_shader::RootType;
+use victory_shader::{ResourceType, RootType};
 use victory_shader::emit::{
     SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -1044,8 +1044,12 @@ fn host_word(root: &Root, kind: u32, slot: u8, dword: u32) -> u32 {
         k if k == USER_ROOT_ADDRESS + 1 => (view >> 32) as u32,
         // Root views are root descriptors at the title's address exactly: no bias.
         USER_VIEW_BIAS => 0,
-        // shortcut: the address of a buffer view in a table is not looked up yet.
-        k if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => 0,
+        // The title GPU address of a buffer view in a table (passed into `memdir` by shaders that read/write by pointer).
+        k if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
+            let table = root.tables.get(usize::from(slot)).copied().unwrap_or(0);
+            let addr = crate::descriptor::view_address(table, dword);
+            if k == USER_VIEW_ADDRESS { addr as u32 } else { (addr >> 32) as u32 }
+        }
         _ => 0,
     }
 }
@@ -1273,15 +1277,14 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 }
             }
             // The slots the program reads, brought in from where their views were made (the title fills its tables
-            // by copying descriptors itself: descriptor.rs `ensure`).
+            // by copying descriptors itself: descriptor.rs `ensure`). Also transition any host-rendered textures
+            // (G-Buffer, depth, UAV targets) out of RENDER_TARGET / DEPTH_WRITE / COMMON before the shader reads or
+            // writes them (triggers hardware DCC / Z decompression on NVIDIA).
             for u in &t.used {
                 if !matches!(u.root, RootType::Table) {
                     continue;
                 }
                 let s = usize::from(u.slot);
-                if relocated[s].is_some() {
-                    continue;
-                }
                 let Some(&handle) = root.tables.get(s) else {
                     continue;
                 };
@@ -1290,8 +1293,30 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
                     let dwords = if kind == 1 { 4 } else { 8 };
                     let n = if u.stride > 0 { 8 } else { 1 };
-                    crate::descriptor::ensure(heap, index + u.table_offset_dwords / dwords, n);
-                    crate::descriptor::refresh_constants(heap, index + u.table_offset_dwords / dwords, n);
+                    let start = index + u.table_offset_dwords / dwords;
+                    if relocated[s].is_none() {
+                        crate::descriptor::ensure(heap, start, n);
+                        crate::descriptor::refresh_constants(heap, start, n);
+                    }
+                    if kind == 0 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
+                        for (tex, is_uav) in crate::descriptor::table_textures(heap, start, n) {
+                            let raw = tex.as_raw();
+                            if !compute
+                                && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
+                                    || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
+                            {
+                                continue;
+                            }
+                            let wanted = if is_uav {
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                            } else if compute {
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            } else {
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            };
+                            l.states.want(&l.list, &tex, wanted);
+                        }
+                    }
                 }
             }
             // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +

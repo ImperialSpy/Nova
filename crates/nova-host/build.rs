@@ -14,14 +14,42 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn find_victory_shader(here: &Path) -> PathBuf {
+    if let Some(p) = std::env::var_os("NOVA_VICTORY_SHADER") {
+        let p = PathBuf::from(p);
+        if p.join("src").is_dir() {
+            return p;
+        }
+    }
+    let sibling = here.join("../../../VIctory/crates/victory-shader");
+    if sibling.join("src").is_dir() {
+        return sibling;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let from_cwd = cwd.join("crates/victory-shader");
+        if from_cwd.join("src").is_dir() {
+            return from_cwd;
+        }
+    }
+    if let Some(out) = std::env::var_os("OUT_DIR") {
+        for anc in PathBuf::from(out).ancestors() {
+            let cand = anc.join("crates/victory-shader");
+            if cand.join("src").is_dir() {
+                return cand;
+            }
+        }
+    }
+    sibling
+}
+
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let shader = here.join("../../../VIctory/crates/victory-shader");
+    let shader = find_victory_shader(&here);
     let mut all = vec![shader.join("Cargo.toml"), here.join("src/shader_cache.rs")];
     let source = shader.join("src");
     assert!(
         source.is_dir(),
-        "victory-shader not found at {} (Nova expects the VIctory checkout beside it)",
+        "victory-shader not found at {} (set NOVA_VICTORY_SHADER or place the VIctory checkout beside Nova)",
         source.display()
     );
     println!("cargo:rerun-if-changed={}", source.display());

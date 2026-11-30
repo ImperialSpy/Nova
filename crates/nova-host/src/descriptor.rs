@@ -48,12 +48,17 @@ pub struct HostHeap {
     strides_gpu: Option<(ID3D12Resource, u64, usize, usize)>,
     /// What each slot holds (`kind_of`), for the log of a draw's tables (draw.rs `told`).
     kinds: Vec<u8>,
+    /// Title GPU address of the buffer/view at each slot (for `USER_VIEW_ADDRESS` in draw.rs).
+    addrs: Vec<u64>,
     /// Visible heaps: the tag (source slot, write number) of the view last brought into each slot from where it was
     /// made (`ensure`).
     sources: Vec<(u64, u32)>,
     /// Slots holding a view of a constant buffer copied to our ring (placed.rs `constant_copy`): its title address and
     /// size, to copy it again when a draw reads the slot (`refresh_constants`).
     cbs: HashMap<u32, (u64, u32)>,
+    /// Slots holding a host-rendered texture view `(texture, is_uav)`, so `draw.rs` transitions G-Buffer/depth/UAV
+    /// textures out of `RENDER_TARGET` / `DEPTH_WRITE` / `COMMON` before shaders read or write them.
+    textures: HashMap<u32, (ID3D12Resource, bool)>,
     /// The title heap's memory (slot 0's handle) and its slot size.
     title_start: u64,
     title_step: u64,
@@ -193,6 +198,99 @@ impl HostHeap {
     }
 }
 
+/// Title GPU address of a view (for `USER_VIEW_ADDRESS`, which shaders pass into `memdir` to read/write by pointer).
+fn view_title_address(v: &View) -> u64 {
+    let word = |d: &[u8], i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap_or([0; 4]));
+    let qword = |d: &[u8], i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap_or([0; 8]));
+    let buf_off = |d: &[u8], unordered: bool| -> u64 {
+        let fmt = nova_d3d12x::format::pc_format(word(d, 0));
+        let (first, stride, flags) = if unordered {
+            (qword(d, 8), word(d, 20), word(d, 32))
+        } else {
+            (qword(d, 16), word(d, 28), word(d, 32))
+        };
+        let eb = if stride > 0 {
+            u64::from(stride)
+        } else if flags & 1 != 0 {
+            4
+        } else {
+            nova_d3d12x::resource::element(fmt).map_or(0, |(b, _)| u64::from(b))
+        };
+        first.saturating_mul(eb)
+    };
+    match v {
+        View::Constants { address, .. } => *address,
+        View::Resource { resource, desc } => {
+            if resource.is_null() {
+                return 0;
+            }
+            // SAFETY: a live title resource.
+            let base = unsafe { (*resource.cast::<Resource>()).address() };
+            if base == 0 {
+                return 0;
+            }
+            match desc {
+                Some(d) if word(d, 4) == 1 => base.wrapping_add(buf_off(d, false)),
+                _ => base,
+            }
+        }
+        View::Unordered { resource, desc, .. } => {
+            if resource.is_null() {
+                return 0;
+            }
+            // SAFETY: a live title resource.
+            let base = unsafe { (*resource.cast::<Resource>()).address() };
+            if base == 0 {
+                return 0;
+            }
+            match desc {
+                Some(d) if word(d, 4) == 1 => base.wrapping_add(buf_off(d, true)),
+                _ => base,
+            }
+        }
+        View::PlacedResource { resource, desc } => {
+            let base = qword(desc, 40);
+            if base == 0 {
+                return 0;
+            }
+            if word(resource, 0) == 1 && word(desc, 4) == 1 {
+                base.wrapping_add(buf_off(&desc[..40], false))
+            } else {
+                base
+            }
+        }
+        View::PlacedUnordered { resource, desc } => {
+            let base = qword(desc, 40);
+            if base == 0 {
+                return 0;
+            }
+            if word(resource, 0) == 1 && word(desc, 4) == 1 {
+                base.wrapping_add(buf_off(&desc[..40], true))
+            } else {
+                base
+            }
+        }
+        View::Sampler { .. } | View::SamplerX { .. } => 0,
+    }
+}
+
+/// The title GPU address of the buffer view at `table_handle + dword * 4` (for `USER_VIEW_ADDRESS`).
+pub fn view_address(table_handle: u64, dword: u32) -> u64 {
+    if table_handle == 0 {
+        return 0;
+    }
+    let at = table_handle.wrapping_add(u64::from(dword) * 4);
+    let target = nova_d3d12x::view::tag_at(at).map_or(at, |(src, _)| src);
+    let Some((heap, index)) = locate(target) else {
+        return 0;
+    };
+    with(|all| {
+        all.get(&(heap as usize))
+            .and_then(|h| h.addrs.get(index as usize).copied())
+            .unwrap_or(0)
+    })
+}
+
 /// What a slot holds, as one letter in the log: `.` never written, C constants, c constants left zero, B buffer view,
 /// T texture view, n null view, U / u unordered view made / null, P / p placed buffer view made / null, X / x placed
 /// texture view made / null, Q / q placed unordered made / null, S sampler, s console sampler (default).
@@ -253,8 +351,14 @@ pub fn ensure(heap: This, index: u32, n: u32) {
             if sh.kind != h.kind || si >= sh.shadow_count {
                 continue;
             }
-            let (from, stride, kind) = (handle(sh.shadow_start, sh.step, si), sh.strides.get(si as usize).copied().unwrap_or(0), sh.kinds.get(si as usize).copied().unwrap_or(0));
+            let (from, stride, kind, addr) = (
+                handle(sh.shadow_start, sh.step, si),
+                sh.strides.get(si as usize).copied().unwrap_or(0),
+                sh.kinds.get(si as usize).copied().unwrap_or(0),
+                sh.addrs.get(si as usize).copied().unwrap_or(0),
+            );
             let cb = sh.cbs.get(&si).copied();
+            let tex = sh.textures.get(&si).cloned();
             let (to_shadow, to_visible, step, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.step, h.kind);
             let _ = step;
             // SAFETY: slots of our heaps, a CPU-only one as the source.
@@ -271,13 +375,47 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 if let Some(e) = hm.kinds.get_mut(i as usize) {
                     *e = kind;
                 }
+                if let Some(e) = hm.addrs.get_mut(i as usize) {
+                    *e = addr;
+                }
                 match cb {
                     Some(c) => hm.cbs.insert(i, c),
                     None => hm.cbs.remove(&i),
                 };
+                match tex {
+                    Some(t) => hm.textures.insert(i, t),
+                    None => hm.textures.remove(&i),
+                };
             }
         }
     });
+}
+
+/// Host-rendered textures (and whether UAV) bound in slots `index..index + n` of `heap` (following `tag_at` for
+/// `memcpy`-copied slots), so `draw.rs` transitions them to SRV/UAV state before a draw or dispatch.
+pub fn table_textures(heap: This, index: u32, n: u32) -> Vec<(ID3D12Resource, bool)> {
+    with(|all| {
+        let Some(h) = all.get(&(heap as usize)) else {
+            return Vec::new();
+        };
+        let (title_start, title_step) = (h.title_start, h.title_step);
+        let mut out = Vec::new();
+        for i in index..index.saturating_add(n) {
+            let at = title_start + u64::from(i) * title_step;
+            let found = if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
+                && let Some((sheap, si)) = locate(src)
+                && let Some(sh) = all.get(&(sheap as usize))
+            {
+                sh.textures.get(&si).cloned()
+            } else {
+                all.get(&(heap as usize)).and_then(|h| h.textures.get(&i).cloned())
+            };
+            if let Some(t) = found {
+                out.push(t);
+            }
+        }
+        out
+    })
 }
 
 /// Copies again, for the next submission, the constant buffers of ring views in slots `index..index + n` (a draw
@@ -530,9 +668,11 @@ pub fn made(heap: This) {
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
             cbs: HashMap::new(),
+            textures: HashMap::new(),
             title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
             title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
             kinds: vec![0; shadow_count as usize],
+            addrs: vec![0; if kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { shadow_count as usize } else { 0 }],
             strides: vec![0; strides_cpu_len],
             strides_gpu,
             kind,
@@ -740,7 +880,7 @@ fn width_of(r: &ID3D12Resource) -> u64 {
 }
 
 /// Makes `v` at host slot `at` (a shadow slot); false: a null view was made instead.
-fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, out_tex: &mut Option<(ID3D12Resource, bool)>) -> bool {
     // SAFETY (all): host descriptions of live resources into a slot of ours.
     unsafe {
         match *v {
@@ -802,6 +942,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                         if crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
                             if let Some(w) = depth_srv(&t, d.Format, d.ViewDimension) {
                                 device.CreateShaderResourceView(&t, Some(&raw const w), at);
+                                *out_tex = Some((t, false));
                                 return true;
                             }
                             WHY[4].fetch_add(1, Relaxed);
@@ -812,6 +953,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                             Some(w) => device.CreateShaderResourceView(&t, Some(&raw const w), at),
                             None => device.CreateShaderResourceView(&t, None, at),
                         }
+                        *out_tex = Some((t, false));
                         true
                     }
                     Behind::Nothing => {
@@ -860,6 +1002,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                             Some(w) => device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, Some(&raw const w), at),
                             None => device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, None, at),
                         }
+                        *out_tex = Some((t, true));
                         true
                     }
                     Behind::Nothing => {
@@ -974,9 +1117,17 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                     null_srv(device, at, true);
                     return false;
                 }
-                // Textures in title memory: a host copy detiled on the GPU (placed.rs); textures the host renders: a
-                // view of their host texture.
-                if crate::placed::view(device, &resource, &desc, at) || crate::placed::alias_view(device, &resource, &desc, at, false) {
+                // Prefer aliasing a host-rendered texture at `address` BEFORE detiling title memory (so placed SRVs of
+                // render targets / depth / UAV textures read the live GPU-rendered texture instead of uninitialized RAM).
+                if let Some(t) = crate::placed::alias_view(device, &resource, &desc, at, false, true) {
+                    *out_tex = Some((t, false));
+                    return true;
+                }
+                if crate::placed::view(device, &resource, &desc, at) {
+                    return true;
+                }
+                if let Some(t) = crate::placed::alias_view(device, &resource, &desc, at, false, false) {
+                    *out_tex = Some((t, false));
                     return true;
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
@@ -1001,7 +1152,10 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                         }
                     }
                 }
-                if !buffer && crate::placed::alias_view(device, &resource, &desc, at, true) {
+                if !buffer
+                    && let Some(t) = crate::placed::alias_view(device, &resource, &desc, at, true, false)
+                {
+                    *out_tex = Some((t, true));
                     return true;
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
@@ -1238,7 +1392,8 @@ pub fn written(title_handle: u64, v: &View) {
         let Some(_h) = all.get(&(heap as usize)) else {
             return;
         };
-        let made = make(&g.device, v, shadow);
+        let mut host_tex: Option<(ID3D12Resource, bool)> = None;
+        let made = make(&g.device, v, shadow, &mut host_tex);
         // The first view after which the device is gone, said once (the views of the title removed it,
         // earlier run): then no more views.
         // SAFETY: a plain query.
@@ -1269,12 +1424,20 @@ pub fn written(title_handle: u64, v: &View) {
                 Some(c) => hm.cbs.insert(index, c),
                 None => hm.cbs.remove(&index),
             };
+            match host_tex {
+                Some(t) => hm.textures.insert(index, t),
+                None => hm.textures.remove(&index),
+            };
         }
         let k = kind_of(v, made);
-        if let Some(hm) = all.get_mut(&(heap as usize))
-            && let Some(e) = hm.kinds.get_mut(index as usize)
-        {
-            *e = k;
+        let va = view_title_address(v);
+        if let Some(hm) = all.get_mut(&(heap as usize)) {
+            if let Some(e) = hm.kinds.get_mut(index as usize) {
+                *e = k;
+            }
+            if let Some(e) = hm.addrs.get_mut(index as usize) {
+                *e = va;
+            }
         }
         let Some(h) = all.get(&(heap as usize)) else {
             return;
@@ -1322,7 +1485,9 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         // The strides and kinds go with the views.
         let words: Vec<u32> = (0..n).map(|k| s.strides.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let kinds: Vec<u8> = (0..n).map(|k| s.kinds.get((si + k) as usize).copied().unwrap_or(0)).collect();
+        let addrs: Vec<u64> = (0..n).map(|k| s.addrs.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let cbs: Vec<Option<(u64, u32)>> = (0..n).map(|k| s.cbs.get(&(si + k)).copied()).collect();
+        let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| s.textures.get(&(si + k)).cloned()).collect();
         if let Some(dm) = all.get_mut(&(dh as usize)) {
             for (k, w) in words.into_iter().enumerate() {
                 dm.set_stride(di + k as u32, w);
@@ -1332,10 +1497,21 @@ pub fn copied(dst: u64, src: u64, count: u32) {
                     *e = w;
                 }
             }
+            for (k, a) in addrs.into_iter().enumerate() {
+                if let Some(e) = dm.addrs.get_mut((di + k as u32) as usize) {
+                    *e = a;
+                }
+            }
             for (k, c) in cbs.into_iter().enumerate() {
                 match c {
                     Some(c) => dm.cbs.insert(di + k as u32, c),
                     None => dm.cbs.remove(&(di + k as u32)),
+                };
+            }
+            for (k, t) in texs.into_iter().enumerate() {
+                match t {
+                    Some(t) => dm.textures.insert(di + k as u32, t),
+                    None => dm.textures.remove(&(di + k as u32)),
                 };
             }
         }

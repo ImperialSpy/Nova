@@ -392,11 +392,17 @@ pub fn resource_gone(r: usize) {
 
 /// The host texture of the title's resource at `address` whose description matches `d` (its size and dimension).
 fn rendered_at(address: u64, d: &ResourceDesc) -> Option<ID3D12Resource> {
+    let want_fam = family(nova_d3d12x::format::pc_format(d.format));
     let candidates = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&address)?.clone();
     for r in candidates {
         // SAFETY: a live resource of ours (removed from the map when it goes).
         let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
-        if rd.dimension == d.dimension && rd.width == d.width && rd.height == d.height {
+        if rd.flags & 0x7 != 0
+            && rd.dimension == d.dimension
+            && rd.width == d.width
+            && rd.height == d.height
+            && family(nova_d3d12x::format::pc_format(rd.format)) == want_fam
+        {
             return crate::present::texture_of(r as nova_d3d12x::object::This);
         }
     }
@@ -415,53 +421,59 @@ fn view_of(named: u32, host: u32) -> u32 {
     }
 }
 
-/// A placed shader view (`unordered`: unordered access view) of a texture the host renders, at `at`; false: none.
+/// A placed shader view (`unordered`: unordered access view) of a texture the host renders, at `at`; returns the host
+/// texture if one matched. When `quiet_miss` is true (probed before `placed::view`), misses do not log or count.
 pub fn alias_view(
     device: &ID3D12Device,
     resource: &[u8; 56],
     desc: &[u8; 64],
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     unordered: bool,
-) -> bool {
+    quiet_miss: bool,
+) -> Option<ID3D12Resource> {
     // SAFETY: 56 bytes in the description's layout.
     let d: ResourceDesc = unsafe { resource.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let address = u64::from_le_bytes(desc[40..48].try_into().unwrap());
     // (No memory named: the title's null view of a texture. A null view is right.)
     if address == 0 {
-        return false;
+        return None;
     }
     if !(2..=4).contains(&d.dimension) || (unordered && d.flags & 0x2 != 0) {
-        ALIASED[2].fetch_add(1, Relaxed);
-        return false;
+        if !quiet_miss {
+            ALIASED[2].fetch_add(1, Relaxed);
+        }
+        return None;
     }
     let Some(t) = rendered_at(address, &d) else {
-        // The first misses, with the nearest resource below the address (what the views name, against what exists).
-        static TOLD: AtomicU64 = AtomicU64::new(0);
-        if TOLD.fetch_add(1, Relaxed) < 12 {
-            let near = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| {
-                m.range(..=address).next_back().map(|(&a, v)| {
-                    let r = v.first().copied().unwrap_or(0);
-                    // SAFETY: a live resource of ours.
-                    let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
-                    (format!("{a:#x}"), address - a, rd.width, rd.height, rd.format, rd.flags, v.len())
-                })
-            });
-            tracing::warn!(
-                target: "nova",
-                unordered,
-                address = format_args!("{address:#x}"),
-                width = d.width,
-                height = d.height,
-                format = d.format,
-                flags = format_args!("{:#x}", d.flags),
-                layout = format_args!("{:#x}", d.layout),
-                ?near,
-                resources = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len()),
-                "nova textures: a placed view of no texture the host renders"
-            );
+        if !quiet_miss {
+            // The first misses, with the nearest resource below the address (what the views name, against what exists).
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 12 {
+                let near = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| {
+                    m.range(..=address).next_back().map(|(&a, v)| {
+                        let r = v.first().copied().unwrap_or(0);
+                        // SAFETY: a live resource of ours.
+                        let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
+                        (format!("{a:#x}"), address - a, rd.width, rd.height, rd.format, rd.flags, v.len())
+                    })
+                });
+                tracing::warn!(
+                    target: "nova",
+                    unordered,
+                    address = format_args!("{address:#x}"),
+                    width = d.width,
+                    height = d.height,
+                    format = d.format,
+                    flags = format_args!("{:#x}", d.flags),
+                    layout = format_args!("{:#x}", d.layout),
+                    ?near,
+                    resources = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len()),
+                    "nova textures: a placed view of no texture the host renders"
+                );
+            }
+            ALIASED[2].fetch_add(1, Relaxed);
         }
-        ALIASED[2].fetch_add(1, Relaxed);
-        return false;
+        return None;
     };
     // SAFETY: a live texture.
     let td = unsafe { t.GetDesc() };
@@ -479,27 +491,40 @@ pub fn alias_view(
         if unordered {
             if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
                 ALIASED[2].fetch_add(1, Relaxed);
-                return false;
+                return None;
             }
             let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC::default();
             std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40);
             v.Format = DXGI_FORMAT(nova_d3d12x::format::linear(view_of(named, host)) as i32);
+            let mips = u32::from(td.MipLevels.max(1));
             let ok = match dimension {
-                2 | 3 => fits(true, false, false),
+                2 => {
+                    v.Anonymous.Texture1D.MipSlice = v.Anonymous.Texture1D.MipSlice.min(mips - 1);
+                    fits(true, false, false)
+                }
+                3 => {
+                    v.Anonymous.Texture1DArray.MipSlice = v.Anonymous.Texture1DArray.MipSlice.min(mips - 1);
+                    fits(true, false, false)
+                }
                 4 => {
+                    v.Anonymous.Texture2D.MipSlice = v.Anonymous.Texture2D.MipSlice.min(mips - 1);
                     v.Anonymous.Texture2D.PlaneSlice = 0;
                     fits(false, true, false)
                 }
                 5 => {
+                    v.Anonymous.Texture2DArray.MipSlice = v.Anonymous.Texture2DArray.MipSlice.min(mips - 1);
                     v.Anonymous.Texture2DArray.PlaneSlice = 0;
                     fits(false, true, false)
                 }
-                8 => fits(false, false, true),
+                8 => {
+                    v.Anonymous.Texture3D.MipSlice = v.Anonymous.Texture3D.MipSlice.min(mips - 1);
+                    fits(false, false, true)
+                }
                 _ => false,
             };
             if !ok {
                 ALIASED[2].fetch_add(1, Relaxed);
-                return false;
+                return None;
             }
             device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, Some(&raw const v), at);
             ALIASED[1].fetch_add(1, Relaxed);
@@ -510,7 +535,7 @@ pub fn alias_view(
             let (fmt, plane) = if is_depth {
                 let Some(dp) = nova_d3d12x::format::depth_srv_of(host, named) else {
                     ALIASED[2].fetch_add(1, Relaxed);
-                    return false;
+                    return None;
                 };
                 dp
             } else {
@@ -518,30 +543,56 @@ pub fn alias_view(
             };
             v.Format = DXGI_FORMAT(fmt as i32);
             v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            let mips = u32::from(td.MipLevels.max(1));
+            let clamp_mips = |most: &mut u32, count: &mut u32| {
+                *most = (*most).min(mips - 1);
+                if *count != u32::MAX {
+                    *count = (*count).min(mips - *most).max(1);
+                }
+            };
             let ok = match dimension {
-                2 | 3 => fits(true, false, false),
+                2 => {
+                    clamp_mips(&mut v.Anonymous.Texture1D.MostDetailedMip, &mut v.Anonymous.Texture1D.MipLevels);
+                    fits(true, false, false)
+                }
+                3 => {
+                    clamp_mips(&mut v.Anonymous.Texture1DArray.MostDetailedMip, &mut v.Anonymous.Texture1DArray.MipLevels);
+                    fits(true, false, false)
+                }
                 4 => {
+                    clamp_mips(&mut v.Anonymous.Texture2D.MostDetailedMip, &mut v.Anonymous.Texture2D.MipLevels);
                     v.Anonymous.Texture2D.PlaneSlice = plane;
                     fits(false, true, false) && td.SampleDesc.Count <= 1
                 }
                 5 => {
+                    clamp_mips(&mut v.Anonymous.Texture2DArray.MostDetailedMip, &mut v.Anonymous.Texture2DArray.MipLevels);
                     v.Anonymous.Texture2DArray.PlaneSlice = plane;
                     fits(false, true, false) && td.SampleDesc.Count <= 1
                 }
                 6 | 7 => fits(false, true, false) && td.SampleDesc.Count > 1,
-                8 => fits(false, false, true),
-                9 | 10 => fits(false, true, false) && td.DepthOrArraySize % 6 == 0 && plane == 0,
+                8 => {
+                    clamp_mips(&mut v.Anonymous.Texture3D.MostDetailedMip, &mut v.Anonymous.Texture3D.MipLevels);
+                    fits(false, false, true)
+                }
+                9 => {
+                    clamp_mips(&mut v.Anonymous.TextureCube.MostDetailedMip, &mut v.Anonymous.TextureCube.MipLevels);
+                    fits(false, true, false) && td.DepthOrArraySize % 6 == 0 && plane == 0
+                }
+                10 => {
+                    clamp_mips(&mut v.Anonymous.TextureCubeArray.MostDetailedMip, &mut v.Anonymous.TextureCubeArray.MipLevels);
+                    fits(false, true, false) && td.DepthOrArraySize % 6 == 0 && plane == 0
+                }
                 _ => false,
             };
             if !ok {
                 ALIASED[2].fetch_add(1, Relaxed);
-                return false;
+                return None;
             }
             device.CreateShaderResourceView(&t, Some(&raw const v), at);
             ALIASED[0].fetch_add(1, Relaxed);
         }
     }
-    true
+    Some(t)
 }
 
 // ---------- detiling ----------
