@@ -1,0 +1,648 @@
+//! The title's pipelines on the host: shaders translated by victory-shader (on worker threads, as soon as the title
+//! makes a pipeline), the host root signature from what the translation reads (as VIctory's victory-gpu
+//! pipeline/host.rs: user data as root constants in USER_DATA_SPACE, root CBV/SRV/UAV in ROOT_CBV_SPACE, static
+//! samplers in SAMPLER_SPACE, the heaps indexed directly), and the host pipeline state, made on first use (on the
+//! workers too: a draw whose pipeline is not ready yet is skipped, never waited for).
+//!
+//! Kept on disk: translations (shader_cache.rs) and host pipelines (library.rs, named by `pipeline_name`); a
+//! pipeline the title used in an earlier run is made as soon as the title makes it (its recipe), before it is bound.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nova_d3d12x::object::This;
+use nova_d3d12x::pipeline::{Kind, Pipeline, Shader, pipeline};
+use victory_shader::emit::{HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::PCSTR;
+
+use crate::present::gpu;
+
+/// Counters for the log: shaders translated, shaders that do not translate, pipelines made, pipelines refused,
+/// mesh pipelines left out, ns spent translating, ns spent making pipelines.
+pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A translated shader.
+pub struct Translated {
+    pub host: HostShader,
+    /// The descriptors the console program reads (root parameter, offset in its table): the slots a draw brings in
+    /// before it runs (descriptor.rs `ensure`).
+    pub used: Vec<victory_shader::native::UsedResource>,
+}
+
+/// What the console program of a shader container reads (victory-shader native_programs, as VIctory's
+/// pipeline.rs `translate`): the vertex, pixel, mesh or compute program's.
+fn used_of(container: &[u8]) -> Vec<victory_shader::native::UsedResource> {
+    use victory_shader::{Container, FourCC, HwStage};
+    let Ok(c) = Container::parse(container) else {
+        return Vec::new();
+    };
+    let Some(part) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return Vec::new();
+    };
+    victory_shader::native_programs(part.data)
+        .ok()
+        .and_then(|ps| ps.into_iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs)))
+        .map(|p| p.used)
+        .unwrap_or_default()
+}
+
+/// Where a stage's bindings went in the host root signature.
+pub struct Stage {
+    /// Root parameter of the user data constants, and how many dwords.
+    pub user_data: Option<(u32, u32)>,
+    /// (console root slot, host root parameter) of root CBVs, SRVs and UAVs.
+    pub root_cbvs: Vec<(u8, u32)>,
+    pub root_srvs: Vec<(u8, u32)>,
+    pub root_uavs: Vec<(u8, u32)>,
+    pub shader: Arc<Shader>,
+}
+
+/// A host pipeline and its root signature.
+pub struct HostPipeline {
+    pub pso: ID3D12PipelineState,
+    pub root: ID3D12RootSignature,
+    pub compute: bool,
+    pub stages: Vec<Stage>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for HostPipeline {}
+// SAFETY: as above.
+unsafe impl Sync for HostPipeline {}
+
+/// The translation of `s`, made on the calling thread if no one made it yet.
+pub fn translated(s: &Shader) -> Option<&Translated> {
+    s.host
+        .get_or_init(|| {
+            let started = std::time::Instant::now();
+            // (A translator panic is a shader that does not translate, not a dead title.)
+            let bytes: &[u8] = &s.bytes;
+            let done = std::panic::catch_unwind(|| crate::shader_cache::host_shader(bytes));
+            COUNTS[5].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            match done {
+                Ok(Ok(host)) => {
+                    COUNTS[0].fetch_add(1, Relaxed);
+                    Some(Box::new(Translated { host, used: used_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
+                }
+                Ok(Err(e)) => {
+                    note_refused(&format!("{s:?} does not translate: {e}"));
+                    COUNTS[1].fetch_add(1, Relaxed);
+                    None
+                }
+                Err(_) => {
+                    note_refused(&format!("{s:?}: the translator panicked"));
+                    COUNTS[1].fetch_add(1, Relaxed);
+                    None
+                }
+            }
+        })
+        .as_ref()
+        .and_then(|b| b.downcast_ref::<Translated>())
+}
+
+fn note_refused(what: &str) {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, Relaxed);
+    if n < 24 || n.is_power_of_two() {
+        tracing::warn!(target: "nova", n, "nova pipelines: {what}");
+    }
+}
+
+/// The host pipeline of one of our pipelines, if made (never waits).
+pub fn ready<'a>(p: This) -> Option<&'a HostPipeline> {
+    pipeline(p)?.host.get()?.as_ref()?.downcast_ref::<HostPipeline>()
+}
+
+enum Job {
+    /// Translate a pipeline's shaders (the title just made it).
+    Translate(usize),
+    /// Make its host pipeline (the title bound it).
+    Make(usize),
+}
+
+/// The view heap the host will keep (slots, and where raw twins start, 0: none): what the translator clamps view
+/// indices to, so it is chosen before the first translation (as victory-gpu descriptor/host.rs: 2^21 views with raw
+/// twins past them if the host takes 2^22, else 2^21, else 1,000,000, NVIDIA's cap).
+pub static VIEW_HEAP: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Tells the translator about the host GPU, once, before any shader is translated: the widest wave (NVIDIA's 32 gets
+/// the console's wave64 compute programs whose cross-lane code stays in 32-lane halves translated for waves of 32;
+/// without it they ask for waves of 64 and the pipeline is refused), whether it is RDNA, and the view heap's size.
+fn configure() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: plain queries into structures of ours; heaps made and released at once.
+    unsafe {
+        if g.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32).is_ok() {
+            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let amd = g.name.contains("AMD") || g.name.contains("Radeon");
+            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+        }
+        let fits = |count: u32| {
+            g.device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .is_ok()
+        };
+        const TWINS: u32 = 1 << 21;
+        let (views, twins) = if fits(2 * TWINS) {
+            (TWINS, TWINS)
+        } else if fits(TWINS) {
+            (TWINS, 0)
+        } else {
+            (1_000_000, 0)
+        };
+        if twins != 0 {
+            victory_shader::emit::set_raw_views(twins);
+        }
+        victory_shader::emit::set_view_heap_limit(views - 1);
+        let _ = VIEW_HEAP.set((views, twins));
+        tracing::warn!(
+            target: "nova",
+            wave_min = o1.WaveLaneCountMin,
+            wave_max = o1.WaveLaneCountMax,
+            views,
+            raw_twins_at = twins,
+            "nova pipelines: translator set for the host GPU"
+        );
+    }
+}
+
+/// Pipelines the title bound, made before any translation waiting (a bound pipeline's draws wait for it).
+static URGENT: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
+
+fn urgent() -> Option<usize> {
+    URGENT.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+fn workers() -> Option<&'static Mutex<Sender<Job>>> {
+    static WORK: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    WORK.get_or_init(|| {
+        if std::env::var("NOVA_PSO").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        configure();
+        let (send, take) = channel::<Job>();
+        let take = Arc::new(Mutex::new(take));
+        // Leave the title its own threads: half the cores, at least two.
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).max(2);
+        for i in 0..n {
+            let take = take.clone();
+            let _ = std::thread::Builder::new().name(format!("nova pipelines {i}")).spawn(move || {
+                loop {
+                    if let Some(p) = urgent() {
+                        make(p as This);
+                        continue;
+                    }
+                    let job = take
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv_timeout(std::time::Duration::from_millis(5));
+                    let job = match job {
+                        Ok(j) => Ok(j),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                    };
+                    match job {
+                        Ok(Job::Translate(p)) => {
+                            if let Some(pp) = pipeline(p as This) {
+                                for s in &pp.shaders {
+                                    translated(s);
+                                }
+                                // Used in an earlier run (its recipe is on disk): made now, loaded from the library.
+                                if crate::library::known(&pipeline_name(pp)) {
+                                    make(p as This);
+                                }
+                            }
+                        }
+                        Ok(Job::Make(p)) => make(p as This),
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+        tracing::warn!(target: "nova", threads = n, "nova pipelines: workers started");
+        Some(Mutex::new(send))
+    })
+    .as_ref()
+}
+
+fn send(job: Job) {
+    if let Some(w) = workers() {
+        let _ = w.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    }
+}
+
+/// The title made a pipeline: its shaders are translated in the background.
+pub fn made(p: This) {
+    send(Job::Translate(p as usize));
+}
+
+/// The title bound a pipeline: its host pipeline is asked for once (made in the background).
+pub fn wanted(p: This) {
+    let Some(pp) = pipeline(p) else {
+        return;
+    };
+    if pp.host.get().is_some() {
+        return;
+    }
+    // Asked once: a flag in the pipeline would need the core's help; a set of asked ones does.
+    static ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    let fresh = ASKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p as usize);
+    if fresh && workers().is_some() {
+        URGENT.lock().unwrap_or_else(|e| e.into_inner()).push_back(p as usize);
+    }
+}
+
+fn make(p: This) {
+    let Some(pp) = pipeline(p) else {
+        return;
+    };
+    pp.host.get_or_init(|| {
+        let started = std::time::Instant::now();
+        let made = {
+            let _va = gpu().map(|_| crate::mem::driver_allocates());
+            build(pp)
+        };
+        COUNTS[6].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        match made {
+            Ok(h) => {
+                COUNTS[2].fetch_add(1, Relaxed);
+                Some(Box::new(h) as Box<dyn std::any::Any + Send + Sync>)
+            }
+            Err(why) => {
+                COUNTS[3].fetch_add(1, Relaxed);
+                note_refused(&format!("{:?}: {why}", pp.shaders));
+                None
+            }
+        }
+    });
+}
+
+/// What names a pipeline in the library: the translator and its settings, our code that makes host pipelines
+/// (build.rs), the console shaders and the title's fixed-function state.
+fn pipeline_name(p: &Pipeline) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&crate::shader_cache::translator_id());
+    h.update(env!("NOVA_PSO_CODE").as_bytes());
+    h.update(&[u8::from(p.kind == Kind::Compute)]);
+    for s in &p.shaders {
+        h.update(s.stage.as_bytes());
+        h.update(&(s.bytes.len() as u64).to_le_bytes());
+        h.update(&s.bytes);
+    }
+    if let Some(g) = &p.graphics {
+        h.update(format!("{g:?}").as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn code(t: &Translated) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE { pShaderBytecode: t.host.dxil.as_ptr().cast(), BytecodeLength: t.host.dxil.len() }
+}
+
+fn build(p: &Pipeline) -> Result<HostPipeline, String> {
+    let g = gpu().ok_or("no host device")?;
+    let find = |stage: &str| p.shaders.iter().find(|s| s.stage == stage);
+    let stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY)> = match p.kind {
+        Kind::Compute => vec![(find("compute").ok_or("no compute shader")?, D3D12_SHADER_VISIBILITY_ALL)],
+        Kind::Graphics => {
+            if find("amplification").is_some() {
+                COUNTS[4].fetch_add(1, Relaxed);
+                return Err("an amplification pipeline (not yet)".into());
+            }
+            let first = match find("mesh") {
+                Some(ms) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                None => (find("vertex").ok_or("no vertex or mesh shader")?, D3D12_SHADER_VISIBILITY_VERTEX),
+            };
+            let mut v = vec![first];
+            v.extend(find("pixel").map(|s| (s, D3D12_SHADER_VISIBILITY_PIXEL)));
+            v
+        }
+    };
+    for (s, _) in &stages {
+        translated(s).ok_or_else(|| format!("{s:?} does not translate"))?;
+    }
+    // The root signature the translated shaders' bindings define.
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+    let mut bound = Vec::new();
+    for &(shader, visibility) in &stages {
+        let t = &translated(shader).ok_or("translation gone")?.host;
+        let mut stage =
+            Stage { user_data: None, root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), shader: shader.clone() };
+        let dwords = t.user_data_dwords();
+        if dwords > 0 {
+            stage.user_data = Some((params.len() as u32, dwords));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: dwords },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        for (slots, kind, out) in [
+            (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
+            (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
+            (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+        ] {
+            for &slot in slots {
+                out.push((slot, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+        }
+        for (n, s) in t.static_samplers.iter().enumerate() {
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter_for_host(false) as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: visibility,
+            });
+        }
+        bound.push(stage);
+    }
+    let compute = p.kind == Kind::Compute;
+    let root = root_signature(&g.device, &params, &samplers, compute).map_err(|e| format!("root signature: {e}"))?;
+    let pso: ID3D12PipelineState = if compute {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: code(translated(stages[0].0).ok_or("gone")?),
+            ..Default::default()
+        };
+        crate::library::pipeline(
+            &pipeline_name(p),
+            // SAFETY (both): a description of live parts.
+            |l, n| unsafe { l.LoadComputePipeline(n, &desc) },
+            || unsafe { g.device.CreateComputePipelineState(&desc) },
+        )
+        .map_err(|e| format!("compute pipeline: {e}"))?
+    } else {
+        graphics(g, p, &root, &stages)?
+    };
+    Ok(HostPipeline { pso, root, compute, stages: bound })
+}
+
+fn graphics(
+    g: &crate::present::Gpu,
+    p: &Pipeline,
+    root: &ID3D12RootSignature,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+) -> Result<ID3D12PipelineState, String> {
+    let s = p.graphics.as_deref().ok_or("no graphics state")?;
+    let elements: Vec<D3D12_INPUT_ELEMENT_DESC> = s
+        .input
+        .iter()
+        .map(|e| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(e.semantic.as_ptr().cast()),
+            SemanticIndex: e.index,
+            Format: DXGI_FORMAT(nova_d3d12x::format::pc_format(e.format) as i32),
+            InputSlot: e.slot,
+            AlignedByteOffset: e.offset,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.class as i32),
+            InstanceDataStepRate: e.step,
+        })
+        .collect();
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        VS: code(translated(stages[0].0).ok_or("gone")?),
+        PS: stages.get(1).and_then(|(s, _)| translated(s)).map_or(D3D12_SHADER_BYTECODE::default(), code),
+        SampleMask: s.sample_mask,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: if elements.is_empty() { std::ptr::null() } else { elements.as_ptr() },
+            NumElements: elements.len() as u32,
+        },
+        IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(s.strip_cut as i32),
+        // The console's own topology types, rectangles (19) and quads (32), draw as triangles on the host (VIctory's
+        // pipeline/host.rs; passed on raw, D3D12 refused the pipeline with E_INVALIDARG).
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE(match s.topology_type {
+            19 | 32 => 3,
+            t => t as i32,
+        }),
+        NumRenderTargets: s.targets.min(8),
+        // (A depth format, as the depth views: a pipeline names no typeless one.)
+        DSVFormat: DXGI_FORMAT(nova_d3d12x::format::depth_of(nova_d3d12x::format::pc_format(s.depth_format)) as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: s.samples[0].max(1), Quality: s.samples[1] },
+        ..Default::default()
+    };
+    let targets = s.targets.min(8) as usize;
+    for k in 0..8 {
+        // (Formats past the count must be UNKNOWN for D3D12.)
+        let f = if k < targets { nova_d3d12x::format::target_format(s.target_formats[k]) } else { 0 };
+        desc.RTVFormats[k] = DXGI_FORMAT(f as i32);
+    }
+    // SAFETY: the kept bytes are the PC's structures (sizes checked by the core's constants).
+    unsafe {
+        std::ptr::copy_nonoverlapping(s.blend.as_ptr(), (&raw mut desc.BlendState).cast::<u8>(), size_of::<D3D12_BLEND_DESC>());
+        std::ptr::copy_nonoverlapping(
+            s.rasterizer.as_ptr(),
+            (&raw mut desc.RasterizerState).cast::<u8>(),
+            size_of::<D3D12_RASTERIZER_DESC>(),
+        );
+        std::ptr::copy_nonoverlapping(
+            s.depth_stencil.as_ptr(),
+            (&raw mut desc.DepthStencilState).cast::<u8>(),
+            size_of::<D3D12_DEPTH_STENCIL_DESC>(),
+        );
+    }
+    // Blending off on integer targets (the console ignores it there; D3D12 refuses the pipeline): each target its
+    // own copy then, so the others keep theirs.
+    let blends = |b: &D3D12_BLEND_DESC, i: usize| b.RenderTarget[if b.IndependentBlendEnable.as_bool() { i } else { 0 }].BlendEnable.as_bool();
+    if (0..targets).any(|i| nova_d3d12x::format::integer(desc.RTVFormats[i].0 as u32) && blends(&desc.BlendState, i)) {
+        if !desc.BlendState.IndependentBlendEnable.as_bool() {
+            desc.BlendState.IndependentBlendEnable = true.into();
+            desc.BlendState.RenderTarget = [desc.BlendState.RenderTarget[0]; 8];
+        }
+        for i in 0..targets {
+            if nova_d3d12x::format::integer(desc.RTVFormats[i].0 as u32) {
+                desc.BlendState.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    // The console's rectangles (topology type 19: three corners of a rectangle each): a geometry stage completes
+    // each from the three vertices (victory-shader rect_list_gs, as VIctory's pipeline/host.rs); drawn as one triangle
+    // they covered half the target (log_novar_cleartest_20261130-023103: half the interface plane written).
+    let rect_gs = if s.topology_type == 19 && stages[0].0.stage != "mesh" {
+        let vs = &translated(stages[0].0).ok_or("gone")?.host.dxil;
+        let ps = stages.get(1).and_then(|(sh, _)| translated(sh)).map(|t| &t.host.dxil[..]);
+        match victory_shader::emit::rect_list_gs(vs, ps) {
+            Ok(gs) => Some(gs),
+            Err(e) => {
+                note_refused(&format!("no rectangle geometry stage: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(gs) = &rect_gs {
+        desc.GS = D3D12_SHADER_BYTECODE { pShaderBytecode: gs.as_ptr().cast(), BytecodeLength: gs.len() };
+    }
+    let name = pipeline_name(p);
+    if stages[0].0.stage == "mesh" {
+        return mesh(g, root, &desc, s.depth_bounds, &name).map_err(|e| format!("mesh pipeline: {e}"));
+    }
+    crate::library::pipeline(
+        &name,
+        // SAFETY (both): a description of live parts (`elements` and the semantic names outlive the calls).
+        |l, n| unsafe { l.LoadGraphicsPipeline(n, &desc) },
+        || unsafe { g.device.CreateGraphicsPipelineState(&desc) },
+    )
+    .map_err(|e| {
+        format!(
+            "graphics pipeline: {e} (topology type {} as {}, targets {} {:?}, depth {} as {}, samples {:?}, inputs {}, strip cut {})",
+            s.topology_type,
+            desc.PrimitiveTopologyType.0,
+            desc.NumRenderTargets,
+            desc.RTVFormats.iter().map(|f| f.0).collect::<Vec<_>>(),
+            s.depth_format,
+            desc.DSVFormat.0,
+            s.samples,
+            elements.len(),
+            s.strip_cut
+        )
+    })
+}
+
+/// A stream subobject: its type, then its description, pointer-aligned.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+/// A mesh pipeline: the pipeline-state stream form (no input layout), from the graphics description built for it
+/// (its VS is the mesh shader). Triangle topology named (the translation makes triangle mesh shaders only; VIctory's
+/// pipeline/host.rs `mesh_pipeline`); DEPTH_STENCIL1 carries the depth bounds test.
+fn mesh(
+    g: &crate::present::Gpu,
+    root: &ID3D12RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    depth_bounds: bool,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    let ds = d.DepthStencilState;
+    let depth = D3D12_DEPTH_STENCIL_DESC1 {
+        DepthEnable: ds.DepthEnable,
+        DepthWriteMask: ds.DepthWriteMask,
+        DepthFunc: ds.DepthFunc,
+        StencilEnable: ds.StencilEnable,
+        StencilReadMask: ds.StencilReadMask,
+        StencilWriteMask: ds.StencilWriteMask,
+        FrontFace: ds.FrontFace,
+        BackFace: ds.BackFace,
+        DepthBoundsTestEnable: depth_bounds.into(),
+    };
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, d.VS),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            D3D12_RT_FORMAT_ARRAY { RTFormats: d.RTVFormats, NumRenderTargets: d.NumRenderTargets },
+        ),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<Stream>(),
+        pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+    };
+    let device = g.device.cast::<ID3D12Device2>()?;
+    crate::library::pipeline(
+        name,
+        // SAFETY (both): the stream holds whole subobjects pointing at live data.
+        |l, n| unsafe { l.LoadPipeline(n, &desc) },
+        || unsafe { device.CreatePipelineState(&desc) },
+    )
+}
+
+const _: () = assert!(size_of::<D3D12_BLEND_DESC>() == nova_d3d12x::pipeline::BLEND_BYTES);
+const _: () = assert!(size_of::<D3D12_RASTERIZER_DESC>() == nova_d3d12x::pipeline::RASTERIZER_BYTES);
+const _: () = assert!(size_of::<D3D12_DEPTH_STENCIL_DESC>() == nova_d3d12x::pipeline::DEPTH_STENCIL_BYTES);
+
+fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<ID3D12RootSignature> {
+    let input = if compute { D3D12_ROOT_SIGNATURE_FLAG_NONE } else { D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: input
+                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: the description points at live arrays; the blob is read before it goes.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
+                note_refused(&format!("root signature: {}", String::from_utf8_lossy(text)));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}

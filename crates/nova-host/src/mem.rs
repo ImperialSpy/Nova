@@ -1,0 +1,655 @@
+//! The title's graphics memory on the host (Windows): nova-gpu's XMem (tested in benches t3/t4) over the shared
+//! host device. Heaps the CPU maps (GPU upload heaps), reserved buffers with their tiles, PC memory; tile mappings
+//! on the one queue the title's lists run on. And the lookup the lists need: a title address → the host GPU address.
+//!
+//! victory-hle's xmem routes its graphics calls here under `VICTORY_RENDERER=nova` (XMemVirtualAlloc and the title's
+//! VirtualFree on these regions, physical pages, their mappings, DirectStorage's writes into pages).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use nova_gpu::memory::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::System::Memory::{
+    MEM_RELEASE as W_RELEASE, MEM_RESERVE as W_RESERVE, PAGE_NOACCESS,
+    VirtualAlloc, VirtualFree,
+};
+
+use crate::present::gpu;
+
+const TILE: u64 = 64 << 10;
+
+enum Blk {
+    /// A heap with a buffer over it; `ptr`: where the CPU maps it.
+    Heap { _heap: ID3D12Heap, buf: ID3D12Resource, ptr: Option<*mut u8> },
+    /// A reserved buffer, and the CPU reservation holding the title's addresses.
+    Reserved { res: ID3D12Resource, va: *mut c_void },
+    /// PC memory.
+    Ram { va: *mut c_void },
+    /// Address space for pages of pools (a placeholder, split into 64 KB pieces as pages are shown).
+    Placeholder { va: *mut c_void, len: u64 },
+    /// A pagefile section of pages, and the host's own view of it whole.
+    Pool { section: ws::Foundation::HANDLE, view: *mut c_void },
+}
+
+/// Raw Win32 (windows-sys) for placeholders and views: the calls VIctory's xmem makes for its physical pages.
+mod ws {
+    pub use windows_sys::Win32::Foundation;
+    pub use windows_sys::Win32::System::Memory::*;
+    pub use windows_sys::Win32::System::Threading::GetCurrentProcess;
+}
+
+/// VirtualFree's MEM_COALESCE_PLACEHOLDERS (0x1; not in windows-sys 0.61).
+const MEM_COALESCE_PLACEHOLDERS_W: u32 = 0x1;
+
+/// Where the nova puts the title's memory: from 4 GB to 40 bits, as VIctory's xmem (`address_range`, decision
+/// 0001). The console's GPU addresses have 40 bits; the title's ray-tracing builder refuses a destination above
+/// ("DestAccelerationStructureData can not have more than 40b of address set").
+const LOWEST: u64 = 1 << 32;
+const HIGHEST: u64 = (1 << 40) - 1;
+
+/// Address space of ours: at `at` if given (the title chose it), else between [`LOWEST`] and [`HIGHEST`].
+/// SAFETY: plain reservation or commit of new memory.
+unsafe fn low_alloc(at: Option<u64>, bytes: u64, kind: u32, protect: u32) -> *mut c_void {
+    unsafe {
+        let p = ws::GetCurrentProcess();
+        if let Some(a) = at {
+            let got = ws::VirtualAlloc2(p, a as *const c_void, bytes as usize, kind, protect, std::ptr::null_mut(), 0);
+            if !got.is_null() {
+                return got;
+            }
+        }
+        let mut req = ws::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: LOWEST as *mut c_void,
+            HighestEndingAddress: HIGHEST as *mut c_void,
+            Alignment: 0,
+        };
+        let mut param: ws::MEM_EXTENDED_PARAMETER = std::mem::zeroed();
+        param.Anonymous1._bitfield = ws::MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&raw mut req).cast();
+        ws::VirtualAlloc2(p, std::ptr::null(), bytes as usize, kind, protect, &mut param, 1)
+    }
+}
+
+/// Runs `f` (which makes the driver choose a CPU address: a GPU upload heap's Map) with every free hole of address
+/// space above 40 bits reserved, so the driver can only choose below; the holes are free again after.
+/// Taken for writing while [`below_40_bits`] holds the address space above 40 bits, for reading by everything else that
+/// makes the driver allocate (pipelines, textures, descriptor heaps, command lists): the driver's own allocations must
+/// not happen while that space is held (8 pipeline threads made pipelines during the loads' heap mappings from the
+/// build of 20:11 on, and the device went in the first submissions of every run since).
+static VA: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// For the driver's allocations outside [`below_40_bits`] (call after `gpu()`: the device is made inside it).
+pub(crate) fn driver_allocates() -> std::sync::RwLockReadGuard<'static, ()> {
+    VA.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn below_40_bits<T>(f: impl FnOnce() -> T) -> T {
+    let _only_us = VA.write().unwrap_or_else(|e| e.into_inner());
+    let mut held: Vec<*mut c_void> = Vec::new();
+    let mut at: u64 = 1 << 40;
+    // SAFETY: queries, and reservations of free address space of ours released below.
+    unsafe {
+        let mut info: ws::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        while at < 0x7fff_ffff_0000
+            && ws::VirtualQuery(at as *const c_void, &mut info, size_of::<ws::MEMORY_BASIC_INFORMATION>()) != 0
+        {
+            let base = info.BaseAddress as u64;
+            let end = base + info.RegionSize as u64;
+            if info.State == ws::MEM_FREE {
+                let start = base.next_multiple_of(TILE);
+                let len = end.saturating_sub(start) & !(TILE - 1);
+                if len > 0 {
+                    let r = VirtualAlloc(Some(start as *const c_void), len as usize, W_RESERVE, PAGE_NOACCESS);
+                    if !r.is_null() {
+                        held.push(r);
+                    }
+                }
+            }
+            at = end.max(at + 0x1000);
+        }
+    }
+    let r = f();
+    for h in held {
+        // SAFETY: reservations made above.
+        let _ = unsafe { VirtualFree(h, 0, W_RELEASE) };
+    }
+    r
+}
+
+/// NOVA_ALL_RAM=1 (test): memory the CPU maps lives in PC memory instead of card memory (the GPU reads none of it
+/// while the nova draws nothing): measures what CPU reads across the bus cost the title.
+fn all_ram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NOVA_ALL_RAM").is_ok_and(|v| v == "1");
+        if on {
+            tracing::warn!(target: "nova", "nova memory: NOVA_ALL_RAM=1: card memory the CPU maps is PC memory (test)");
+        }
+        on
+    })
+}
+
+fn warn_high(what: &str, at: u64) {
+    if at > HIGHEST {
+        static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(target: "nova", at = format_args!("{at:#x}"), "nova memory: {what} above 40 bits");
+        }
+    }
+}
+
+pub struct CardHost {
+    next: u32,
+    blocks: HashMap<BlockId, Blk>,
+    pub tile_calls: u64,
+    /// PC memory pools made, and views of their pages shown now.
+    pub pools: u64,
+    pub views: i64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the pointers are addresses of memory of ours. Used under the lock.
+unsafe impl Send for CardHost {}
+
+fn err(e: windows::core::Error) -> HostError {
+    HostError(format!("{e}"))
+}
+
+fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+impl CardHost {
+    fn id(&mut self) -> BlockId {
+        self.next += 1;
+        BlockId(self.next)
+    }
+
+    fn heap(&mut self, bytes: u64, kind: D3D12_HEAP_TYPE, cpu: bool) -> Result<HostBlock, HostError> {
+        self.heap_with(bytes, D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, cpu)
+    }
+
+    fn heap_with(&mut self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, cpu: bool) -> Result<HostBlock, HostError> {
+        let g = gpu().ok_or_else(|| HostError("no host device".into()))?;
+        let bytes = bytes.next_multiple_of(TILE);
+        // SAFETY: plain creation; the buffer stays mapped for good (the title's memory).
+        below_40_bits(|| unsafe {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: bytes,
+                Properties: properties,
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            g.device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut heap).map_err(err)?;
+            let heap = heap.ok_or_else(|| HostError("no heap".into()))?;
+            let mut buf: Option<ID3D12Resource> = None;
+            g.device
+                .CreatePlacedResource(&heap, 0, &buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                .map_err(err)?;
+            let buf = buf.ok_or_else(|| HostError("no buffer".into()))?;
+            let ptr = if cpu {
+                let mut data = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut data)).map_err(err)?;
+                Some(data.cast::<u8>())
+            } else {
+                None
+            };
+            let id = self.id();
+            let at = ptr.map_or(0, |p| p as u64);
+            warn_high("a heap the CPU maps", at);
+            self.blocks.insert(id, Blk::Heap { _heap: heap, buf, ptr });
+            Ok(HostBlock { id, at, bytes })
+        })
+    }
+
+    /// The host resource of a block and its GPU address.
+    fn resource(&self, id: BlockId) -> Option<(ID3D12Resource, u64)> {
+        let r = match self.blocks.get(&id)? {
+            Blk::Heap { buf, .. } => buf.clone(),
+            Blk::Reserved { res, .. } => res.clone(),
+            Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => return None,
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { r.GetGPUVirtualAddress() };
+        Some((r, gpu))
+    }
+}
+
+impl Host for CardHost {
+    fn card_mapped(&mut self, bytes: u64, low: bool) -> Result<HostBlock, HostError> {
+        if all_ram() {
+            return self.ram(None, bytes.next_multiple_of(TILE), low);
+        }
+        self.heap(bytes, D3D12_HEAP_TYPE_GPU_UPLOAD, true)
+    }
+
+    fn cpu_cached(&mut self, bytes: u64, low: bool) -> Result<HostBlock, HostError> {
+        if all_ram() {
+            return self.ram(None, bytes.next_multiple_of(TILE), low);
+        }
+        if std::env::var("NOVA_CACHED_ARENA").is_ok_and(|v| v == "0") {
+            return self.heap(bytes, D3D12_HEAP_TYPE_GPU_UPLOAD, true);
+        }
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let b = self.heap_with(bytes, properties, true);
+        tracing::warn!(target: "nova", mb = bytes >> 20, ok = b.is_ok(), "nova memory: a graphics placeholder in PC memory the GPU reads (CUSTOM, WRITE_BACK, L0)");
+        b
+    }
+
+    fn card_reserved(&mut self, at: Option<u64>, bytes: u64) -> Result<HostBlock, HostError> {
+        let g = gpu().ok_or_else(|| HostError("no host device".into()))?;
+        let bytes = bytes.next_multiple_of(TILE);
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; the reservation (no CPU access) is released in `release`.
+        unsafe {
+            g.device
+                .CreateReservedResource(&buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+                .map_err(err)?;
+            let res = res.ok_or_else(|| HostError("no reserved buffer".into()))?;
+            let va = low_alloc(at, bytes, ws::MEM_RESERVE, ws::PAGE_NOACCESS);
+            warn_high("a GPU-only reservation", va as u64);
+            if va.is_null() {
+                return Err(HostError("no address space for a GPU-only reservation".into()));
+            }
+            let id = self.id();
+            self.blocks.insert(id, Blk::Reserved { res, va });
+            Ok(HostBlock { id, at: va as u64, bytes })
+        }
+    }
+
+    fn page_heap(&mut self, tiles: u32, cpu_view: bool) -> Result<HostBlock, HostError> {
+        if cpu_view && all_ram() {
+            return self.ram(None, u64::from(tiles) * TILE, false);
+        }
+        let kind = if cpu_view { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT };
+        self.heap(u64::from(tiles) * TILE, kind, cpu_view)
+    }
+
+    fn ram(&mut self, at: Option<u64>, bytes: u64, _low: bool) -> Result<HostBlock, HostError> {
+        // SAFETY: new memory of ours, released in `release`.
+        let va = unsafe { low_alloc(at, bytes, ws::MEM_RESERVE | ws::MEM_COMMIT, ws::PAGE_READWRITE) };
+        warn_high("PC memory", va as u64);
+        if va.is_null() {
+            return Err(HostError("VirtualAlloc of PC memory refused".into()));
+        }
+        let id = self.id();
+        self.blocks.insert(id, Blk::Ram { va });
+        Ok(HostBlock { id, at: va as u64, bytes })
+    }
+
+    fn ram_reserved(&mut self, at: Option<u64>, bytes: u64, _low: bool) -> Result<HostBlock, HostError> {
+        let bytes = bytes.next_multiple_of(TILE);
+        // SAFETY: new address space of ours (no memory), released in `release`.
+        let va = unsafe { low_alloc(at, bytes, ws::MEM_RESERVE | ws::MEM_RESERVE_PLACEHOLDER, ws::PAGE_NOACCESS) };
+        warn_high("a placeholder", va as u64);
+        if va.is_null() {
+            return Err(HostError(format!("placeholder of {} MB refused: {}", bytes >> 20, std::io::Error::last_os_error())));
+        }
+        let id = self.id();
+        self.blocks.insert(id, Blk::Placeholder { va, len: bytes });
+        Ok(HostBlock { id, at: va as u64, bytes })
+    }
+
+    fn ram_pool(&mut self, pages: u32) -> Result<HostBlock, HostError> {
+        let bytes = u64::from(pages) * TILE;
+        // SAFETY: a new pagefile section and a view of it of ours, kept for good (the title's pages).
+        unsafe {
+            let section = ws::CreateFileMappingW(
+                ws::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                ws::PAGE_READWRITE | ws::SEC_COMMIT,
+                (bytes >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            if section.is_null() {
+                return Err(HostError(format!("section of {} MB refused: {}", bytes >> 20, std::io::Error::last_os_error())));
+            }
+            let view = ws::MapViewOfFile3(
+                section,
+                ws::GetCurrentProcess(),
+                std::ptr::null(),
+                0,
+                bytes as usize,
+                0,
+                ws::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            if view.Value.is_null() {
+                let e = std::io::Error::last_os_error();
+                ws::Foundation::CloseHandle(section);
+                return Err(HostError(format!("view of a section refused: {e}")));
+            }
+            let id = self.id();
+            self.blocks.insert(id, Blk::Pool { section, view: view.Value });
+            self.pools += 1;
+            Ok(HostBlock { id, at: view.Value as u64, bytes })
+        }
+    }
+
+    fn show_ram(&mut self, pool: BlockId, slot: u32, at: u64) -> Result<(), HostError> {
+        let Some(Blk::Pool { section, .. }) = self.blocks.get(&pool) else {
+            return Err(HostError("no such pool".into()));
+        };
+        let base = at as *mut c_void;
+        // SAFETY: `at` is a 64 KB piece of a placeholder of ours (the title's mappable PC memory); the section page
+        // is ours. Splitting fails harmlessly when the piece already is a placeholder of its own.
+        unsafe {
+            let p = ws::GetCurrentProcess();
+            let map = || {
+                ws::MapViewOfFile3(
+                    *section,
+                    p,
+                    base,
+                    u64::from(slot) * TILE,
+                    TILE as usize,
+                    ws::MEM_REPLACE_PLACEHOLDER,
+                    ws::PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let mut view = map();
+            if view.Value != base {
+                ws::VirtualFree(base, TILE as usize, ws::MEM_RELEASE | ws::MEM_PRESERVE_PLACEHOLDER);
+                view = map();
+            }
+            if view.Value != base {
+                return Err(HostError(format!("view at {at:#x} refused: {}", std::io::Error::last_os_error())));
+            }
+        }
+        self.views += 1;
+        Ok(())
+    }
+
+    fn hide_ram(&mut self, at: u64) {
+        // SAFETY: a view we mapped over a placeholder piece; it becomes that piece again.
+        let ok = unsafe {
+            ws::UnmapViewOfFile2(
+                ws::GetCurrentProcess(),
+                ws::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+                ws::MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if ok != 0 {
+            self.views -= 1;
+        }
+    }
+
+    fn release(&mut self, block: BlockId) {
+        match self.blocks.remove(&block) {
+            Some(Blk::Reserved { va, .. } | Blk::Ram { va }) => {
+                // SAFETY: reservations of ours.
+                let _ = unsafe { VirtualFree(va, 0, W_RELEASE) };
+            }
+            Some(Blk::Placeholder { va, len }) => {
+                // SAFETY: address space of ours whose views are gone (XMem hides them first): its pieces merged back
+                // into one placeholder, then released.
+                unsafe {
+                    ws::VirtualFree(va, len as usize, ws::MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS_W);
+                    ws::VirtualFree(va, 0, ws::MEM_RELEASE);
+                }
+            }
+            // (Pools stay: their pages keep their bytes; a page freed gives its slot again.)
+            Some(b @ Blk::Pool { .. }) => {
+                self.blocks.insert(block, b);
+            }
+            _ => {}
+        }
+    }
+
+    fn map_tiles(&mut self, reserved: BlockId, runs: &[TileRun]) {
+        let Some(g) = gpu() else {
+            return;
+        };
+        let Some(Blk::Reserved { res, .. }) = self.blocks.get(&reserved) else {
+            return;
+        };
+        // One UpdateTileMappings per source heap (D3D12 takes one heap a call); null runs go with the first.
+        let mut by_heap: Vec<(BlockId, Vec<TileRun>)> = Vec::new();
+        let mut nulls: Vec<TileRun> = Vec::new();
+        for r in runs {
+            match r.src {
+                Some((b, _)) => match by_heap.iter_mut().find(|e| e.0 == b) {
+                    Some(e) => e.1.push(*r),
+                    None => by_heap.push((b, vec![*r])),
+                },
+                None => nulls.push(*r),
+            }
+        }
+        if by_heap.is_empty() && !nulls.is_empty() {
+            match self.blocks.iter().find(|(_, v)| matches!(v, Blk::Heap { .. })) {
+                Some((&b, _)) => by_heap.push((b, Vec::new())),
+                None => return,
+            }
+        }
+        if let Some(first) = by_heap.first_mut() {
+            first.1.extend(nulls);
+        }
+        for (b, rs) in &by_heap {
+            let Some(Blk::Heap { _heap: heap, .. }) = self.blocks.get(b) else {
+                continue;
+            };
+            let (mut coords, mut sizes, mut flags, mut starts, mut counts) = (vec![], vec![], vec![], vec![], vec![]);
+            for r in rs {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: r.dest, Y: 0, Z: 0, Subresource: 0 });
+                sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: r.count, ..Default::default() });
+                match r.src {
+                    Some((_, tile)) => {
+                        flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                        starts.push(tile);
+                    }
+                    None => {
+                        flags.push(D3D12_TILE_RANGE_FLAG_NULL);
+                        starts.push(0);
+                    }
+                }
+                counts.push(r.count);
+            }
+            let n = rs.len() as u32;
+            // SAFETY: five arrays of `n`, alive for the call; regions inside the reserved buffer, ranges inside
+            // the heap. On the queue the title's lists run on: in their order.
+            unsafe {
+                g.queue.UpdateTileMappings(
+                    res,
+                    n,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    heap,
+                    n,
+                    Some(flags.as_ptr()),
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            self.tile_calls += 1;
+        }
+    }
+
+    fn copy_to_tile(&mut self, block: BlockId, tile: u32, from: u64) {
+        if let Some(Blk::Ram { va }) = self.blocks.get(&block) {
+            // SAFETY: as below, in PC memory (NOVA_ALL_RAM).
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, va.cast::<u8>().add(tile as usize * TILE as usize), TILE as usize) };
+            return;
+        }
+        if let Some(Blk::Heap { ptr: Some(p), .. }) = self.blocks.get(&block) {
+            // SAFETY: `from` is a 64 KB page of PC memory of the title's; the tile is inside the mapped heap.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, p.add(tile as usize * TILE as usize), TILE as usize) };
+        }
+    }
+}
+
+static MEM: Mutex<Option<XMem<CardHost>>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut XMem<CardHost>) -> T) -> T {
+    let mut m = MEM.lock().unwrap_or_else(|e| e.into_inner());
+    let x = m.get_or_insert_with(|| {
+        let mut x = XMem::new(CardHost { next: 0, blocks: HashMap::new(), tile_calls: 0, pools: 0, views: 0 });
+        // Pages first shown where only the GPU reads get tiles the CPU maps too: DirectStorage writes them.
+        x.page_heap_cpu_view = true;
+        x
+    });
+    f(x)
+}
+
+fn noted(what: &str, e: &MemError) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 32 || n.is_power_of_two() {
+        tracing::warn!(target: "nova", n, error = ?e, "nova memory: {what} refused");
+    }
+}
+
+// ---------- what victory-hle's xmem calls under VICTORY_RENDERER=nova ----------
+
+/// XMemVirtualAlloc: the address, or None (refused).
+pub fn virtual_alloc(at: u64, len: u64, kind: u32, flags: u64, protect: u32) -> Option<u64> {
+    let got = with(|x| {
+        let r = x.virtual_alloc(at, len, kind, flags, protect);
+        let shown = r.as_ref().ok().and_then(|&a| x.region(a).map(|g| (g.start, g.backing, g.compromise)));
+        (r, shown)
+    });
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 64 || len >= 64 << 20 {
+        tracing::warn!(
+            target: "nova",
+            n,
+            asked = format_args!("{at:#x}"),
+            mb = len >> 20,
+            len,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            got = ?got.0.as_ref().map(|a| format!("{a:#x}")),
+            region = ?got.1,
+            "nova memory: XMemVirtualAlloc"
+        );
+    }
+    got.0.map_err(|e| noted("XMemVirtualAlloc", &e)).ok()
+}
+
+/// The title's VirtualFree on nova memory.
+pub fn virtual_free(at: u64, len: u64, kind: u32) -> bool {
+    with(|x| x.virtual_free(at, len, kind)).map_err(|e| noted("VirtualFree", &e)).is_ok()
+}
+
+/// Whether `at` lies in nova memory (a region or a placeholder of the nova's).
+pub fn ours(at: u64) -> bool {
+    with(|x| x.region(at).is_some() || x.placeholder_at(at))
+}
+
+pub fn allocate_physical_pages(count: u64) -> Vec<u64> {
+    with(|x| x.allocate_physical_pages(count))
+}
+
+pub fn free_physical_pages(pages: &[u64]) {
+    with(|x| x.free_physical_pages(pages));
+}
+
+/// XMemMapPhysicalPages (None: unmap).
+pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
+    let (r, region) = with(|x| {
+        let region = x.region(at).map(|g| (g.start, g.len, g.backing));
+        (x.map_physical_pages(at, count, pages), region)
+    });
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 48 || (r.is_err() && n < 400) {
+        let first: Vec<String> = pages.map(|p| p.iter().take(6).map(|x| format!("{x:#x}")).collect()).unwrap_or_default();
+        let distinct = pages.map(|p| p.iter().collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(0);
+        tracing::warn!(
+            target: "nova",
+            n,
+            at = format_args!("{at:#x}"),
+            count,
+            distinct,
+            ?first,
+            region = ?region.map(|(s, l, b)| (format!("{s:#x}"), l >> 20, b)),
+            result = ?r.as_ref().err(),
+            "nova memory: XMemMapPhysicalPages"
+        );
+    }
+    r.map_err(|e| noted("XMemMapPhysicalPages", &e)).is_ok()
+}
+
+/// Whether the title owns all these page numbers (DirectStorage's destination lists).
+pub fn pages_known(pages: &[u64]) -> bool {
+    with(|x| x.pages_known(pages))
+}
+
+/// DirectStorage into physical pages.
+pub fn write_physical(pages: &[u64], offset: u64, data: &[u8]) -> bool {
+    let ok = with(|x| x.write_physical(pages, offset, data)).map_err(|e| noted("a DirectStorage write", &e)).is_ok();
+    // The pages written, for textures placed on them (placed.rs: detiled again at their next view).
+    if ok && !data.is_empty() {
+        let first = (offset / 0x1_0000) as usize;
+        let last = ((offset + data.len() as u64 - 1) / 0x1_0000) as usize;
+        if let Some(written) = pages.get(first..=last.min(pages.len().saturating_sub(1))) {
+            crate::placed::pages_written(written);
+        }
+    }
+    ok
+}
+
+/// The physical pages title memory `at..at + len` shows (None for a 64 KB page with none mapped).
+pub fn pages_of(at: u64, len: u64) -> Vec<Option<u64>> {
+    let first = at & !0xffff;
+    let n = (at + len - first).div_ceil(0x1_0000);
+    with(|x| (0..n).map(|k| x.page_at(first + k * 0x1_0000)).collect())
+}
+
+/// Whether the CPU can touch title memory there (deferred GPU writes and copies).
+pub fn cpu_reaches(at: u64, len: u64) -> bool {
+    with(|x| x.cpu_reaches(at, len))
+}
+
+/// A region for VirtualQuery: (start, length, protection the title asked).
+pub fn region_of(at: u64) -> Option<(u64, u64, u32)> {
+    with(|x| x.region(at).map(|r| (r.start, r.len, r.protect.0)))
+}
+
+/// The host GPU address of title address `at` (card memory), and the bytes of its region from there.
+pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
+    with(|x| {
+        let v = x.gpu_address(at).ok()?;
+        let (_, base) = x.host.resource(v.at.resource)?;
+        Some((base + v.at.offset, v.room))
+    })
+}
+
+/// The host buffer behind title address `at` (card memory, or PC memory the GPU reads), the offset there, and the
+/// bytes of its region from there.
+pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    with(|x| {
+        let v = x.gpu_address(at).ok()?;
+        let (res, _) = x.host.resource(v.at.resource)?;
+        Some((res, v.at.offset, v.room))
+    })
+}
+
+/// For the log: the memory report.
+pub fn report() -> String {
+    with(|x| format!("{:?}; tile calls {}; PC pools {}, views {}", x.report, x.host.tile_calls, x.host.pools, x.host.views))
+}

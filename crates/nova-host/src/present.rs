@@ -1,0 +1,1398 @@
+//! The host side (Windows): the host device, the host lists the title's lists record into, the host textures of the
+//! title's resources, and the window. Stage 2, step 2: render targets are host textures the lists clear; PresentX
+//! copies the title's back buffer's host texture into the window (a colour of the frame while it has none).
+//!
+//! States: a host texture rests in COMMON between uses, each use moves it there and back in the same list, so the
+//! order lists are recorded and run in does not matter (to be replaced by tracked states when lists draw).
+//! Queues: one direct queue for all; ExecuteCommandLists submits and returns (no wait): what the GPU's completion
+//! decides (the title's fence values, what its lists would write to title memory) runs on a completion thread once
+//! the host fence passes the submission (`after_gpu`); a list's allocator is reused only once its last submission ran.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{Mutex, OnceLock};
+
+use nova_d3d12x::host::{HostList, TargetRecord};
+use nova_d3d12x::object::This;
+use nova_d3d12x::resource::{Resource, ResourceDesc};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible};
+use windows::core::Interface;
+
+const BUFFERS: u32 = 3;
+/// Render target views of ours, a ring (lists run and finish before it wraps: execution waits).
+const TARGET_VIEWS: u32 = 16384;
+
+pub(crate) struct Gpu {
+    factory: IDXGIFactory4,
+    pub(crate) device: ID3D12Device,
+    pub(crate) queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    #[allow(dead_code)]
+    event: HANDLE,
+    value: Mutex<u64>,
+    pub name: String,
+    rtv: ID3D12DescriptorHeap,
+    rtv_step: u32,
+    rtv_next: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: D3D12 and DXGI objects are free-threaded; the event is only waited on under `value`'s lock.
+unsafe impl Send for Gpu {}
+// SAFETY: as above.
+unsafe impl Sync for Gpu {}
+
+static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
+
+pub(crate) fn gpu() -> Option<&'static Gpu> {
+    // (Made with the address space above 40 bits held: the driver may reserve where it maps upload heaps now.)
+    GPU.get_or_init(|| match crate::mem::below_40_bits(Gpu::new) {
+        Ok(g) => {
+            tracing::warn!(target: "nova", adapter = %g.name, "nova: host device made");
+            Some(g)
+        }
+        Err(e) => {
+            tracing::error!(target: "nova", error = %e, "nova: no host device; nothing will be drawn");
+            None
+        }
+    })
+    .as_ref()
+}
+
+impl Gpu {
+    fn new() -> windows::core::Result<Gpu> {
+        // SAFETY (all): plain creation calls with out pointers of ours.
+        unsafe {
+            // NOVA_DRED=1: DRED alone (breadcrumbs and the page fault's address when the device goes; cheap, no
+            // debug layer), to tell a GPU that faulted on an address from one that ran too long.
+            let debug_on = std::env::var("NOVA_D3D12_DEBUG").is_ok_and(|v| v == "1");
+            if !debug_on && std::env::var("NOVA_DRED").is_ok_and(|v| v == "1") {
+                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                if D3D12GetDebugInterface(&mut dred).is_ok()
+                    && let Some(d) = dred
+                {
+                    d.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    d.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    // DRED 1.2: the markers' strings with the breadcrumbs (draw.rs names each draw's and dispatch's
+                    // pipeline in a marker under NOVA_DRED=1: the one the GPU hung in).
+                    if let Ok(d1) = d.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
+                        d1.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    }
+                    tracing::warn!(target: "nova", "nova: DRED on (no debug layer)");
+                }
+            }
+            // NOVA_D3D12_DEBUG=1: the D3D12 debug layer (slow), its messages in the log (`debug_messages`).
+            if debug_on {
+                let mut debug: Option<ID3D12Debug> = None;
+                // DRED: the operations each list ran and the GPU address of a page fault, read when the device goes.
+                let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+                if D3D12GetDebugInterface(&mut dred).is_ok()
+                    && let Some(d) = dred
+                {
+                    d.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    d.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    tracing::warn!(target: "nova", "nova: DRED on");
+                }
+                match D3D12GetDebugInterface(&mut debug) {
+                    Ok(()) if debug.is_some() => {
+                        debug.unwrap().EnableDebugLayer();
+                        tracing::warn!(target: "nova", "nova: D3D12 debug layer on");
+                    }
+                    r => tracing::error!(
+                        target: "nova",
+                        error = ?r.err(),
+                        "nova: no D3D12 debug layer (Windows: Settings > System > Optional features > Graphics Tools)"
+                    ),
+                }
+            }
+            // NOVA_PIX=1: PIX's GPU capturer, loaded before the device (PIX then attaches to the process and takes GPU
+            // captures: every draw's inputs and outputs). The newest PIX under Program Files.
+            if std::env::var("NOVA_PIX").is_ok_and(|v| v == "1") {
+                let dir = std::path::Path::new(r"C:\Program Files\Microsoft PIX");
+                let newest = std::fs::read_dir(dir).ok().and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.join("WinPixGpuCapturer.dll").exists()).max());
+                match newest {
+                    Some(p) => {
+                        let path: Vec<u16> = p.join("WinPixGpuCapturer.dll").as_os_str().encode_wide().chain(Some(0)).collect();
+                        let loaded = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(path.as_ptr()));
+                        tracing::warn!(target: "nova", dir = %p.display(), loaded = loaded.is_ok(), "nova: PIX GPU capturer");
+                    }
+                    None => tracing::error!(target: "nova", "nova: NOVA_PIX=1 but no PIX under C:\\Program Files\\Microsoft PIX"),
+                }
+            }
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut best: Option<(IDXGIAdapter1, String, usize)> = None;
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                let desc = adapter.GetDesc1()?;
+                if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
+                if best.as_ref().is_none_or(|b| desc.DedicatedVideoMemory > b.2) {
+                    best = Some((adapter, name, desc.DedicatedVideoMemory));
+                }
+            }
+            let (adapter, name, _) = best.ok_or_else(windows::core::Error::empty)?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.ok_or_else(windows::core::Error::empty)?;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            let rtv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: TARGET_VIEWS + BUFFERS,
+                ..Default::default()
+            })?;
+            let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            Ok(Gpu {
+                factory,
+                device,
+                queue,
+                fence,
+                event,
+                value: Mutex::new(0),
+                name,
+                rtv,
+                rtv_step,
+                rtv_next: std::sync::atomic::AtomicU32::new(0),
+            })
+        }
+    }
+
+    /// Submits `lists` with the queue's lock held, no wait: the fence value their completion reaches.
+    fn run_in(&self, value: &mut u64, lists: &[Option<ID3D12CommandList>]) -> windows::core::Result<u64> {
+        *value += 1;
+        // SAFETY: closed lists of ours; our fence.
+        unsafe {
+            if !lists.is_empty() {
+                self.queue.ExecuteCommandLists(lists);
+            }
+            self.queue.Signal(&self.fence, *value)?;
+            self.device.GetDeviceRemovedReason()?;
+        }
+        Ok(*value)
+    }
+
+    /// The last fence value submitted.
+    pub(crate) fn submitted(&self) -> u64 {
+        *self.value.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The fence value the GPU has reached (all of them once the device is gone).
+    pub(crate) fn done(&self) -> u64 {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Blocks until the GPU reached `v` (a null event: D3D12 returns when it is there).
+    pub(crate) fn wait_for(&self, v: u64) {
+        if self.done() < v {
+            // SAFETY: our fence.
+            let _ = unsafe { self.fence.SetEventOnCompletion(v, HANDLE::default()) };
+        }
+    }
+
+    /// Runs `lists` with their textures' preludes (states.rs, VIctory's): in submission order, each list preceded by
+    /// a list of ours that brings its textures to the states it starts with.
+    fn run_tracked(&self, lists: &[(ID3D12CommandList, &crate::states::ListStates)]) -> windows::core::Result<u64> {
+        self.run_tracked_after(None, lists)
+    }
+
+    /// [`Gpu::run_tracked`], with `first` (the textures' detiles, placed.rs) submitted on its own before the lists
+    /// (its own ExecuteCommandLists: the title memory it reads and the textures it fills are back in COMMON after it).
+    fn run_tracked_after(
+        &self,
+        first: Option<&ID3D12CommandList>,
+        lists: &[(ID3D12CommandList, &crate::states::ListStates)],
+    ) -> windows::core::Result<u64> {
+        // Prelude lists and the fence value of their last submission (reused once the GPU passed it).
+        static PRELUDES: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>> = Mutex::new(Vec::new());
+        // (The queue's own order: preludes worked out and submitted under the queue's lock.)
+        let order = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        let next = *order + 1;
+        let done = self.done();
+        let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Vec<Option<ID3D12CommandList>> = Vec::new();
+        for (list, states) in lists {
+            let barriers = crate::states::prelude(states);
+            if !barriers.is_empty() {
+                let free = match pool.iter().position(|p| p.2 <= done) {
+                    Some(i) => i,
+                    None => {
+                        let _va = crate::mem::driver_allocates();
+                        // SAFETY: plain creation.
+                        unsafe {
+                            let a: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                            let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)?;
+                            l.Close()?;
+                            pool.push((a, l, 0));
+                        }
+                        pool.len() - 1
+                    }
+                };
+                pool[free].2 = next;
+                let (a, l, _) = &pool[free];
+                // SAFETY: a prelude list of ours whose last submission the GPU passed.
+                unsafe {
+                    a.Reset()?;
+                    l.Reset(a, None)?;
+                    l.ResourceBarrier(&barriers);
+                    l.Close()?;
+                }
+                all.push(Some(l.cast()?));
+            }
+            all.push(Some(list.clone()));
+        }
+        let mut order = order;
+        if let Some(f) = first {
+            // SAFETY: a closed list of ours.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(f.clone())]) };
+        }
+        let r = self.run_in(&mut order, &all);
+        drop(pool);
+        r
+    }
+
+
+    /// A render target view slot of ours (ring; index `TARGET_VIEWS..` are the window's buffers).
+    fn target_slot(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let i = self.rtv_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % TARGET_VIEWS;
+        self.slot(i)
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a live heap.
+        let mut h = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() };
+        h.ptr += (i * self.rtv_step) as usize;
+        h
+    }
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Work for after the GPU, in order: (the fence value submitted when it was asked for, the work).
+fn completions() -> Option<&'static Mutex<std::sync::mpsc::Sender<(u64, Work)>>> {
+    static C: OnceLock<Option<Mutex<std::sync::mpsc::Sender<(u64, Work)>>>> = OnceLock::new();
+    C.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Work)>();
+        std::thread::Builder::new()
+            .name("nova completion".into())
+            .spawn(move || {
+                for (v, work) in rx {
+                    if let Some(g) = gpu() {
+                        g.wait_for(v);
+                        // SAFETY: a plain query.
+                        if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
+                            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                tracing::error!(target: "nova", error = %e, "nova: the host device failed running the title's lists");
+                                debug_messages();
+                                dred_report();
+                            }
+                        }
+                    }
+                    work();
+                }
+            })
+            .ok()?;
+        Some(Mutex::new(tx))
+    })
+    .as_ref()
+}
+
+/// Runs `work` once the GPU ran everything submitted so far, after the work asked for before (at once without a
+/// host device).
+pub fn after_gpu(work: Work) {
+    let (Some(g), Some(c)) = (gpu(), completions()) else {
+        work();
+        return;
+    };
+    let v = g.submitted();
+    if let Err(std::sync::mpsc::SendError((_, work))) = c.lock().unwrap_or_else(|e| e.into_inner()).send((v, work)) {
+        work();
+    }
+}
+
+pub(crate) fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a copy of the pointer without AddRef; ManuallyDrop keeps it from a Release; `r` outlives it.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+        ..Default::default()
+    }
+}
+
+// ---------- host textures of the title's resources ----------
+
+#[derive(Clone)]
+struct HostTexture {
+    texture: ID3D12Resource,
+    /// The host texture's format (typeless for an sRGB one written with unordered access), and the format the
+    /// title gave it (its views' when they name none).
+    format: u32,
+    view: u32,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for HostTexture {}
+
+static TEXTURES: Mutex<Option<HashMap<usize, HostTexture>>> = Mutex::new(None);
+static TEXTURES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host texture of a title texture (made on first use), as the title described it.
+fn host_texture(resource: This) -> Option<HostTexture> {
+    let g = gpu()?;
+    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(t) = all.get(&(resource as usize)) {
+        return Some(t.clone());
+    }
+    // SAFETY: one of our resource objects (target records and present planes name only those).
+    let d: ResourceDesc = unsafe { (*resource.cast::<Resource>()).desc };
+    if d.dimension < 2 {
+        return None;
+    }
+    // An sRGB texture the title writes with unordered access: typeless, so its unordered access views can be the
+    // linear format (D3D12 has none in sRGB; the title names the linear one: a view of format 28 on a texture of 29
+    // removed the device, log_novar_step3_20261129-221504) and its other views sRGB.
+    let wanted = if d.flags & 0x5 != 0 { nova_d3d12x::format::target_format(d.format) } else { nova_d3d12x::format::pc_format(d.format) };
+    let host_format = if d.flags & 4 != 0 { nova_d3d12x::format::typeless_of(wanted).unwrap_or(wanted) } else { wanted };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: 0,
+        Width: d.width,
+        Height: d.height,
+        DepthOrArraySize: d.depth_or_array_size.max(1),
+        MipLevels: d.mip_levels,
+        // Render targets and unordered access in a format the host does those in (stand-ins, nova_d3d12x::format).
+        Format: DXGI_FORMAT(host_format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: d.sample_count.max(1), Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        // The title's flags are the PC's: render target 1, depth 2, unordered access 4.
+        // (Depth textures: D3D12 takes neither render target nor unordered access with depth.) No simultaneous access:
+        // with it and no barriers before clears, the first lists hung the GPU (log_novar_desc0_20261129-205619).
+        // As the build of 20:08 (the last that kept the device): the title's flags as they are; a texture asking for
+        // depth with render target or unordered access is refused by D3D12 and gets no host texture (made depth-only
+        // from 20:54 on, it was in every run that lost the device since).
+        Flags: D3D12_RESOURCE_FLAGS((d.flags & 0x7) as i32),
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    let _va = crate::mem::driver_allocates();
+    let made = unsafe {
+        g.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut texture,
+        )
+    };
+    match (made, texture) {
+        (Ok(()), Some(texture)) => {
+            let n = TEXTURES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(target: "nova", n, width = d.width, height = d.height, format = d.format, flags = d.flags, "nova: host texture made");
+            }
+            let t = HostTexture { texture, format: desc.Format.0 as u32, view: wanted };
+            all.insert(resource as usize, t.clone());
+            Some(t)
+        }
+        (r, _) => {
+            static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(target: "nova", ?d, result = ?r.err(), "nova: no host texture for a title texture");
+            }
+            None
+        }
+    }
+}
+
+/// A render target view of ours for the title's view record (its words are the PC's: format, dimension, then the
+/// dimension's), and the texture it names.
+pub(crate) fn rtv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    let g = gpu()?;
+    let t = host_texture(view.resource())?;
+    // A view D3D12 would refuse removes the device: only textures made for it.
+    if !has_flag(&t.texture, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let slot = g.target_slot();
+    let mut desc = D3D12_RENDER_TARGET_VIEW_DESC::default();
+    let typeless = t.format != t.view;
+    if view.described != 0 {
+        // SAFETY: both 24 bytes, the same layout.
+        unsafe { std::ptr::copy_nonoverlapping(view.desc.as_ptr().cast::<u8>(), (&raw mut desc).cast::<u8>(), 24) };
+        desc.Format = if desc.Format.0 == 0 {
+            DXGI_FORMAT(t.view as i32)
+        } else {
+            DXGI_FORMAT(nova_d3d12x::format::target_format(desc.Format.0 as u32) as i32)
+        };
+    } else if typeless {
+        // (A typeless texture's view must name a format: the title's own, mip 0.)
+        desc.Format = DXGI_FORMAT(t.view as i32);
+        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    }
+    let described = view.described != 0 || typeless;
+    // SAFETY: a live texture; a slot of ours.
+    unsafe { g.device.CreateRenderTargetView(&t.texture, described.then_some(&raw const desc), slot) };
+    gone_after("render target view", &t.texture, &format!("format={} dimension={} described={} record={:?}", desc.Format.0, desc.ViewDimension.0, view.described, view.desc));
+    Some((slot, t.texture))
+}
+
+/// The first render target or depth view after which the device is gone, said once (the views' kind of fault,
+/// log_novar_step7_20261129-222641).
+pub(crate) fn gone_after(what: &str, texture: &ID3D12Resource, view: &str) {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(g) = gpu() else {
+        return;
+    };
+    // SAFETY: plain queries.
+    if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() }
+        && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        let d = unsafe { texture.GetDesc() };
+        tracing::error!(target: "nova", error = %e, what, view, texture = ?d, "nova: the device went right after this view");
+    }
+}
+
+/// Render target and depth views not made: their texture is not one D3D12 makes such views of.
+pub static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn has_flag(r: &ID3D12Resource, f: D3D12_RESOURCE_FLAGS) -> bool {
+    // SAFETY: a live resource.
+    unsafe { r.GetDesc() }.Flags.0 & f.0 != 0
+}
+
+/// The host texture of a title texture (made on first use).
+pub(crate) fn texture_of(resource: This) -> Option<ID3D12Resource> {
+    host_texture(resource).map(|t| t.texture)
+}
+
+pub fn forget(resource: usize) {
+    if let Some(all) = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && let Some(t) = all.remove(&resource)
+    {
+        crate::states::forget(&t.texture);
+    }
+}
+
+// ---------- host lists ----------
+
+pub struct NovaList {
+    alloc: ID3D12CommandAllocator,
+    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) open: bool,
+    /// Whether the list recorded anything for the GPU since its reset (lists with nothing are not run).
+    pub(crate) work: bool,
+    /// What the list names, kept alive until it is reset.
+    pub(crate) held: Vec<ID3D12Resource>,
+    /// The title's state as the list records it (draw.rs).
+    pub(crate) draw: crate::draw::State,
+    /// The states its textures start in and are left in (states.rs).
+    pub(crate) states: crate::states::ListStates,
+    /// The fence value of the allocator's last submission (0: none).
+    pub(crate) last: u64,
+    /// Allocators a submission may still be on, with that submission's fence value and what it names.
+    retired: Vec<(ID3D12CommandAllocator, u64, Vec<ID3D12Resource>)>,
+    /// NOVA_DRED=1: the pipeline of each draw and dispatch recorded, in order (draw.rs `mark`).
+    pub(crate) marks: Vec<String>,
+}
+
+/// NOVA_DRED=1: the marks of the lists submitted lately (list, its marks), for `dred_report`.
+static SUBMITTED: Mutex<std::collections::VecDeque<(usize, Vec<String>)>> = Mutex::new(std::collections::VecDeque::new());
+
+// SAFETY: one thread records a list at a time (the title's rule); D3D12 objects are free-threaded.
+unsafe impl Send for NovaList {}
+
+pub fn new_list() -> Option<Box<dyn HostList>> {
+    let g = gpu()?;
+    let _va = crate::mem::driver_allocates();
+    // SAFETY: plain creation; the list begins open, as the title's does.
+    unsafe {
+        let alloc: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
+        Some(Box::new(NovaList {
+            alloc,
+            list,
+            open: true,
+            work: false,
+            held: Vec::new(),
+            draw: Default::default(),
+            states: Default::default(),
+            last: 0,
+            retired: Vec::new(),
+            marks: Vec::new(),
+        }))
+    }
+}
+
+impl HostList for NovaList {
+    fn reset(&mut self) {
+        if self.open {
+            // SAFETY: an open list of ours.
+            let _ = unsafe { self.list.Close() };
+        }
+        self.work = false;
+        self.draw = Default::default();
+        self.marks.clear();
+        let done = gpu().map_or(u64::MAX, |g| g.done());
+        let mut held = std::mem::take(&mut self.held);
+        held.extend(self.states.take_textures());
+        for r in self.retired.iter_mut().filter(|r| r.1 <= done) {
+            r.2.clear();
+        }
+        if self.last > done {
+            // The GPU may still be on this allocator (D3D12 lets the list be reset, not its allocator): it waits with
+            // what it names, and the list records into one the GPU is done with, or a new one.
+            let free = match self.retired.iter().position(|r| r.1 <= done) {
+                Some(i) => Some(self.retired.swap_remove(i).0),
+                None => gpu().and_then(|g| {
+                    let _va = crate::mem::driver_allocates();
+                    // SAFETY: plain creation.
+                    unsafe { g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()
+                }),
+            };
+            let Some(free) = free else {
+                // (No allocator to be had: wait for this one.)
+                if let Some(g) = gpu() {
+                    g.wait_for(self.last);
+                }
+                drop(held);
+                self.last = 0;
+                // SAFETY: the GPU passed its last submission.
+                unsafe {
+                    let _ = self.alloc.Reset();
+                    self.open = self.list.Reset(&self.alloc, None).is_ok();
+                }
+                return;
+            };
+            let old = std::mem::replace(&mut self.alloc, free);
+            self.retired.push((old, self.last, held));
+        } else {
+            drop(held);
+        }
+        self.last = 0;
+        // SAFETY: an allocator the GPU is done with.
+        unsafe {
+            let _ = self.alloc.Reset();
+            self.open = self.list.Reset(&self.alloc, None).is_ok();
+        }
+    }
+
+    fn close(&mut self) {
+        crate::draw::closing(self);
+        if self.open {
+            // SAFETY: an open list of ours.
+            if let Err(e) = unsafe { self.list.Close() } {
+                // A list D3D12 refused is never run (running it removes the device).
+                self.work = false;
+                static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::error!(target: "nova", error = %e, "nova: a host list was refused at Close; not run");
+                }
+                debug_messages();
+            }
+            self.open = false;
+        }
+    }
+
+    fn clear_target(&mut self, view: &TargetRecord, color: [f32; 4]) {
+        if !self.open {
+            return;
+        }
+        let Some((slot, texture)) = rtv_of(view) else {
+            return;
+        };
+        self.states.want(&self.list, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // NOVA_CLEAR_TEST=1: the title's clears in magenta (whether a cleared target reaches the screen at all).
+        static TEST: OnceLock<bool> = OnceLock::new();
+        let color = if *TEST.get_or_init(|| std::env::var("NOVA_CLEAR_TEST").is_ok_and(|v| v == "1")) { [1.0, 0.0, 1.0, 1.0] } else { color };
+        // SAFETY: an open list; the texture in RENDER_TARGET from here on (states.rs); our slot.
+        unsafe { self.list.ClearRenderTargetView(slot, &color, None) };
+        self.held.push(texture);
+        self.work = true;
+    }
+
+    fn clear_depth(&mut self, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
+        crate::draw::clear_depth(self, view, flags, depth, stencil);
+    }
+
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn command(&mut self, c: &nova_d3d12x::host::Command<'_>) {
+        crate::draw::command(self, c);
+    }
+}
+
+/// Time spent in [`execute`] (ns), executions that ran on the GPU, and those with nothing for it.
+pub static EXEC: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// ExecuteCommandLists: the host sides with work, run and waited for (none: nothing to wait for).
+pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(g) = gpu() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut run: Vec<(ID3D12CommandList, &crate::states::ListStates)> = Vec::new();
+    for l in lists.iter_mut() {
+        if let Some(n) = l.as_any().downcast_mut::<NovaList>() {
+            n.close();
+            if n.work
+                && let Ok(c) = n.list.cast::<ID3D12CommandList>()
+            {
+                run.push((c, &n.states));
+            }
+        }
+    }
+    // Textures to detile before these lists read them (placed.rs).
+    let detiles = crate::placed::record();
+    if run.is_empty() && detiles.is_none() {
+        EXEC[2].fetch_add(1, Relaxed);
+        EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        return;
+    }
+    EXEC[1].fetch_add(1, Relaxed);
+    let result = g.run_tracked_after(detiles.as_ref().map(|d| &d.list), &run);
+    if let Some(d) = detiles {
+        crate::placed::submitted(d, result.as_ref().ok().copied());
+    }
+    drop(run);
+    if let Ok(v) = result {
+        for l in lists.iter_mut() {
+            if let Some(n) = l.as_any().downcast_mut::<NovaList>()
+                && n.work
+            {
+                n.last = v;
+                if crate::draw::dred_on() {
+                    let mut s = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+                    s.push_back((n.list.as_raw() as usize, n.marks.clone()));
+                    while s.len() > 1024 {
+                        s.pop_front();
+                    }
+                }
+            }
+        }
+    }
+    debug_messages();
+    EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    if result.is_err() {
+        dred_report();
+    }
+    if let Err(e) = result {
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(target: "nova", error = %e, "nova: the host device failed running the title's lists");
+        }
+    }
+}
+
+/// After the device went: what DRED saw (NOVA_D3D12_DEBUG=1), once: the page fault's address and the operations of
+/// the lists that had not finished, with the last one done.
+pub(crate) fn dred_report() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(g) = gpu() else {
+            return;
+        };
+        let Ok(d) = windows::core::Interface::cast::<ID3D12DeviceRemovedExtendedData>(&g.device) else {
+            tracing::warn!(target: "nova", "nova: DRED: no data (NOVA_D3D12_DEBUG=1 turns it on)");
+            return;
+        };
+        // SAFETY: DRED's own outputs, read while the device object lives.
+        unsafe {
+            if let Ok(pf) = d.GetPageFaultAllocationOutput() {
+                let name = |mut n: *const D3D12_DRED_ALLOCATION_NODE| {
+                    let mut v = Vec::new();
+                    while !n.is_null() && v.len() < 8 {
+                        let node = &*n;
+                        let text = if node.ObjectNameA.is_null() { String::new() } else { std::ffi::CStr::from_ptr(node.ObjectNameA.cast()).to_string_lossy().into_owned() };
+                        v.push(format!("{}:{}", node.AllocationType.0, text));
+                        n = node.pNext;
+                    }
+                    v
+                };
+                tracing::error!(
+                    target: "nova",
+                    page_fault_va = format_args!("{:#x}", pf.PageFaultVA),
+                    existing = ?name(pf.pHeadExistingAllocationNode),
+                    freed = ?name(pf.pHeadRecentFreedAllocationNode),
+                    "nova: DRED page fault"
+                );
+            }
+            // DRED 1.2: the unfinished lists' markers (the pipeline of each draw and dispatch, draw.rs), around the
+            // operation the GPU was on.
+            if let Ok(d1) = d.cast::<ID3D12DeviceRemovedExtendedData1>()
+                && let Ok(b) = d1.GetAutoBreadcrumbsOutput1()
+            {
+                let mut node = b.pHeadAutoBreadcrumbNode;
+                let mut k = 0;
+                while !node.is_null() && k < 1_000_000 {
+                    let n = &*node;
+                    let done = if n.pLastBreadcrumbValue.is_null() { 0 } else { *n.pLastBreadcrumbValue };
+                    if done < n.BreadcrumbCount && n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                        let contexts = std::slice::from_raw_parts(n.pBreadcrumbContexts, n.BreadcrumbContextsCount as usize);
+                        let near: Vec<String> = contexts
+                            .iter()
+                            .filter(|c| c.BreadcrumbIndex + 3 >= done && c.BreadcrumbIndex <= done + 1)
+                            .map(|c| format!("{}: {}", c.BreadcrumbIndex, c.pContextString.to_string().unwrap_or_default()))
+                            .collect();
+                        tracing::error!(target: "nova", done, count = n.BreadcrumbCount, ?near, "nova: DRED markers around the operation the GPU was on");
+                    }
+                    node = n.pNext;
+                    k += 1;
+                }
+            }
+            if let Ok(b) = d.GetAutoBreadcrumbsOutput() {
+                // Every list DRED kept (the first 16 were all finished, log_novar_dred_20261130-011904): the
+                // unfinished ones, with the operations around the last one done.
+                let mut node = b.pHeadAutoBreadcrumbNode;
+                let (mut lists, mut unfinished) = (0u32, 0u32);
+                while !node.is_null() && lists < 1_000_000 {
+                    let n = &*node;
+                    let done = if n.pLastBreadcrumbValue.is_null() { 0 } else { *n.pLastBreadcrumbValue };
+                    let count = n.BreadcrumbCount;
+                    if done < count {
+                        unfinished += 1;
+                        // The pipeline it was on: the list's marks (NOVA_DRED=1), the n-th for the n-th marker before
+                        // the operation.
+                        if done > 0 && !n.pCommandHistory.is_null() {
+                            let markers = (0..done.min(count)).filter(|&i| (*n.pCommandHistory.add(i as usize)).0 == 0).count();
+                            let raw = n.pCommandList.as_ref().map_or(0, |l| l.as_raw() as usize);
+                            let name = SUBMITTED
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .rev()
+                                .find(|(l, _)| *l == raw)
+                                .and_then(|(_, m)| markers.checked_sub(1).and_then(|k| m.get(k)).cloned());
+                            tracing::error!(target: "nova", done, markers, pipeline = ?name, "nova: DRED the pipeline the GPU was on");
+                        }
+                        if unfinished <= 8 {
+                            let from = done.saturating_sub(8);
+                            let to = (done + 8).min(count);
+                            let ops: Vec<i32> = (from..to).map(|i| (*n.pCommandHistory.add(i as usize)).0).collect();
+                            tracing::error!(
+                                target: "nova",
+                                done,
+                                count,
+                                ops_from = from,
+                                ?ops,
+                                "nova: DRED list not finished (ops: D3D12_AUTO_BREADCRUMB_OP; op `done` is the one the GPU was on)"
+                            );
+                        }
+                    }
+                    node = n.pNext;
+                    lists += 1;
+                }
+                tracing::error!(target: "nova", lists, unfinished, "nova: DRED breadcrumbs");
+            }
+        }
+    });
+}
+
+/// The debug layer's messages since the last call (NOVA_D3D12_DEBUG=1), into the log (the first 200).
+pub(crate) fn debug_messages() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(q) = windows::core::Interface::cast::<ID3D12InfoQueue>(&g.device) else {
+        return;
+    };
+    // SAFETY: the info queue's own calls; each message read into a buffer of its size.
+    unsafe {
+        let n = q.GetNumStoredMessages();
+        for i in 0..n {
+            let mut len = 0usize;
+            if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if q.GetMessage(i, Some(m), &mut len).is_ok() && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
+                tracing::warn!(target: "nova", id = (*m).ID.0, severity = (*m).Severity.0, "nova: D3D12 says: {text}");
+            }
+        }
+        q.ClearStoredMessages();
+    }
+}
+
+// ---------- the window ----------
+
+struct Presenter {
+    swap: IDXGISwapChain3,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    /// The fence value of the present list's last submission.
+    last: u64,
+}
+
+// SAFETY: used under its lock only.
+unsafe impl Send for Presenter {}
+
+static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
+static PRESENT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn title_window() -> Option<HWND> {
+    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+        let mut process = 0;
+        // SAFETY: plain queries of a window handle EnumWindows gives.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            if process == GetCurrentProcessId() && IsWindowVisible(hwnd).as_bool() {
+                let mut area = RECT::default();
+                if GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top {
+                    (*(found.0 as *mut Vec<usize>)).push(hwnd.0 as usize);
+                }
+            }
+        }
+        true.into()
+    }
+    let mut found: Vec<usize> = Vec::new();
+    // SAFETY: the callback writes into `found`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
+    found.first().map(|&h| HWND(h as *mut c_void))
+}
+
+/// A swap-chain format for the back buffer's (flip swap chains take these four).
+fn swap_format(format: u32) -> DXGI_FORMAT {
+    match format {
+        9..=10 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        23..=26 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        87..=93 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+    }
+}
+
+/// Whether a texture of `format` copies into a swap chain of `swap` (the same typeless family).
+fn copies_into(format: u32, swap: DXGI_FORMAT) -> bool {
+    let family = |f: u32| match f {
+        9..=14 => 1,
+        23..=26 => 2,
+        27..=32 => 3,
+        87..=93 => 4,
+        _ => 0,
+    };
+    let f = family(format);
+    f != 0 && f == family(swap.0 as u32)
+}
+
+fn make_presenter(g: &Gpu, width: u32, height: u32, format: DXGI_FORMAT) -> windows::core::Result<Presenter> {
+    let hwnd = title_window().ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: plain creation calls.
+    unsafe {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BUFFERS,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        let swap: IDXGISwapChain3 = g.factory.CreateSwapChainForHwnd(&g.queue, hwnd, &desc, None, None)?.cast()?;
+        let _ = g.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        let alloc: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+        list.Close()?;
+        tracing::warn!(target: "nova", width, height, format = format.0, adapter = %g.name, "nova: presenting to the title's window");
+        Ok(Presenter { swap, width, height, format, alloc, list, last: 0 })
+    }
+}
+
+/// One frame: the title's back buffer's host texture copied into the next buffer, or a colour of the frame while it
+/// has none.
+/// The console's second present plane (the interface, drawn at 3840x2160 with alpha over the 1920x1080 scene plane:
+/// log_novar_show_20261130-020053, the menu's draws all went there): its image, noted each frame (lib.rs
+/// `planes_seen`). The display hardware puts it over the first; here a pass of ours does (`overlay`).
+static PLANE1: Mutex<usize> = Mutex::new(0);
+
+pub(crate) fn note_planes(planes: &[nova_d3d12x::queue::PlaneSeen]) {
+    *PLANE1.lock().unwrap_or_else(|e| e.into_inner()) = planes.get(1).map_or(0, |p| p.0 as usize);
+}
+
+/// The interface plane's pass: a full-window triangle sampling it, blended over the scene (premultiplied alpha).
+struct Overlay {
+    root: ID3D12RootSignature,
+    heap: ID3D12DescriptorHeap,
+    step: u32,
+    ps: ID3DBlob,
+    vs: ID3DBlob,
+    psos: Mutex<HashMap<i32, ID3D12PipelineState>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Overlay {}
+// SAFETY: as above.
+unsafe impl Sync for Overlay {}
+
+const OVERLAY_HLSL: &str = r#"
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    V o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+Texture2D t : register(t0);
+SamplerState s : register(s0);
+float4 ps(V i) : SV_Target { return t.Sample(s, i.uv); }
+"#;
+
+fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Option<ID3DBlob> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: our source; out pointers of ours.
+    let r = unsafe {
+        D3DCompile(
+            OVERLAY_HLSL.as_ptr().cast(),
+            OVERLAY_HLSL.len(),
+            windows::core::s!("nova overlay"),
+            None,
+            None::<&windows::Win32::Graphics::Direct3D::ID3DInclude>,
+            entry,
+            target,
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = r {
+        let text = errors.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned()
+        });
+        tracing::error!(target: "nova", error = %e, ?text, "nova present: the overlay shader does not compile");
+    }
+    code
+}
+
+fn overlay(g: &Gpu) -> Option<&'static Overlay> {
+    static O: OnceLock<Option<Overlay>> = OnceLock::new();
+    O.get_or_init(|| {
+        let vs = compile(windows::core::s!("vs"), windows::core::s!("vs_5_0"))?;
+        let ps = compile(windows::core::s!("ps"), windows::core::s!("ps_5_0"))?;
+        // SAFETY (all): plain creation from data of ours.
+        unsafe {
+            let range = D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            };
+            let param = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            };
+            let sampler = D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MaxLOD: f32::MAX,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ..Default::default()
+            };
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                NumStaticSamplers: 1,
+                pStaticSamplers: &sampler,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None).ok()?;
+            let blob = blob?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = g.device.CreateRootSignature(0, bytes).ok()?;
+            let heap: ID3D12DescriptorHeap = g
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 64,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            let step = g.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            tracing::warn!(target: "nova", "nova present: interface plane pass ready");
+            Some(Overlay { root, heap, step, ps, vs, psos: Mutex::new(HashMap::new()) })
+        }
+    })
+    .as_ref()
+}
+
+fn overlay_pso(g: &Gpu, o: &Overlay, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    let mut psos = o.psos.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = psos.get(&format.0) {
+        return Some(p.clone());
+    }
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        LogicOpEnable: false.into(),
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(&o.root) },
+        // SAFETY: live blobs.
+        VS: unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: o.vs.GetBufferPointer(), BytecodeLength: o.vs.GetBufferSize() } },
+        PS: unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: o.ps.GetBufferPointer(), BytecodeLength: o.ps.GetBufferSize() } },
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    desc.RTVFormats[0] = format;
+    // SAFETY: a description of live parts.
+    let pso: ID3D12PipelineState = unsafe { g.device.CreateGraphicsPipelineState(&desc) }.ok()?;
+    psos.insert(format.0, pso.clone());
+    Some(pso)
+}
+
+fn planes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NOVA_PLANES").is_ok_and(|v| v == "0"))
+}
+
+/// The target drawn into most in the frame (present), probed with the planes.
+static BUSIEST: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+
+struct Probe {
+    name: &'static str,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    row_bytes: u64,
+    width: u32,
+    format: i32,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Probe {}
+
+/// Records a copy of `t`'s first level into a readback buffer (`list` open; `t` in COPY_SOURCE by then).
+fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: &'static str, t: &ID3D12Resource) -> Option<Probe> {
+    // SAFETY (all): plain queries and creation; a copy into a buffer of ours.
+    unsafe {
+        let d = t.GetDesc();
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+        g.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total.max(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut b: Option<ID3D12Resource> = None;
+        g.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut b,
+            )
+            .ok()?;
+        let b = b?;
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&b),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(t),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        Some(Probe { name, buffer: b, footprint: fp, rows, row_bytes, width: d.Width as u32, format: d.Format.0 })
+    }
+}
+
+/// What a probe saw: pixels with any byte not zero, and for 4-byte pixels those with alpha, and the mean colour.
+fn probe_report(p: Probe, frame: u64) {
+    // SAFETY: a readback buffer the GPU finished writing; read within its size.
+    unsafe {
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        if p.buffer.Map(0, None, Some(&mut at)).is_err() || at.is_null() {
+            return;
+        }
+        let base = at.cast::<u8>().add(p.footprint.Offset as usize);
+        let pitch = p.footprint.Footprint.RowPitch as usize;
+        let bpp = (p.row_bytes as usize / p.width.max(1) as usize).max(1);
+        let (mut seen, mut lit, mut alpha) = (0u64, 0u64, 0u64);
+        let mut sum = [0u64; 3];
+        for y in (0..p.rows as usize).step_by(4) {
+            let row = base.add(y * pitch);
+            for x in (0..p.width as usize).step_by(4) {
+                let px = std::slice::from_raw_parts(row.add(x * bpp), bpp);
+                seen += 1;
+                if px.iter().any(|&b| b != 0) {
+                    lit += 1;
+                }
+                if bpp == 4 {
+                    if px[3] != 0 {
+                        alpha += 1;
+                    }
+                    for c in 0..3 {
+                        sum[c] += u64::from(px[c]);
+                    }
+                }
+            }
+        }
+        p.buffer.Unmap(0, None);
+        let mean: Vec<u64> = sum.iter().map(|s| s / seen.max(1)).collect();
+        tracing::warn!(
+            target: "nova",
+            frame,
+            what = p.name,
+            width = p.width,
+            format = p.format,
+            pixels_seen = seen,
+            not_zero = lit,
+            with_alpha = alpha,
+            ?mean,
+            "nova probe: a target's pixels"
+        );
+    }
+}
+
+fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
+    // Every 150 frames: what the planes and the busiest target hold (black screen: whether anything is drawn at all).
+    let probing = frame % 150 == 1;
+    let probe_back = back.as_ref().map(|b| b.texture.clone()).filter(|_| probing);
+    let probe_ui = ui.as_ref().map(|u| u.texture.clone()).filter(|_| probing);
+    let probe_busy = if probing { BUSIEST.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    let t = (frame % 180) as f32 / 180.0 * std::f32::consts::TAU;
+    let color = [0.15 + 0.15 * t.sin(), 0.25 + 0.2 * (t + 2.1).sin(), 0.35 + 0.2 * (t + 4.2).sin(), 1.0];
+    // (The present list is reset once its last submission ran: the frame before's.)
+    g.wait_for(p.last);
+    // SAFETY: our device, list and swap chain; the list's last submission ran.
+    unsafe {
+        let i = p.swap.GetCurrentBackBufferIndex();
+        let buffer: ID3D12Resource = p.swap.GetBuffer(i)?;
+        p.alloc.Reset()?;
+        p.list.Reset(&p.alloc, None)?;
+        let mut states = crate::states::ListStates::default();
+        let handle = g.slot(TARGET_VIEWS + i);
+        g.device.CreateRenderTargetView(&buffer, None, handle);
+        let mut now = match back.filter(|b| copies_into(b.format, p.format)) {
+            Some(b) => {
+                // (The title's texture from wherever its last list left it: the prelude, states.rs.)
+                states.want(&p.list, &b.texture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                p.list.CopyResource(&buffer, &b.texture);
+                D3D12_RESOURCE_STATE_COPY_DEST
+            }
+            None => {
+                p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                p.list.ClearRenderTargetView(handle, &color, None);
+                D3D12_RESOURCE_STATE_RENDER_TARGET
+            }
+        };
+        // The interface plane over it, as the console's display does.
+        if let Some(u) = ui
+            && let Some(o) = overlay(g)
+            && let Some(pso) = overlay_pso(g, o, p.format)
+        {
+            if now != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                now = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            states.want(&p.list, &u.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            let k = (frame % 64) as usize * o.step as usize;
+            let mut cpu = o.heap.GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += k;
+            let mut gpu_at = o.heap.GetGPUDescriptorHandleForHeapStart();
+            gpu_at.ptr += k as u64;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(nova_d3d12x::format::typed_of(u.format) as i32),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            g.device.CreateShaderResourceView(&u.texture, Some(&raw const srv), cpu);
+            p.list.SetDescriptorHeaps(&[Some(o.heap.clone())]);
+            p.list.SetGraphicsRootSignature(&o.root);
+            p.list.SetPipelineState(&pso);
+            p.list.SetGraphicsRootDescriptorTable(0, gpu_at);
+            p.list.RSSetViewports(&[D3D12_VIEWPORT { Width: p.width as f32, Height: p.height as f32, MaxDepth: 1.0, ..Default::default() }]);
+            p.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: p.width as i32, bottom: p.height as i32 }]);
+            p.list.OMSetRenderTargets(1, Some(&raw const handle), false, None);
+            p.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            p.list.DrawInstanced(3, 1, 0, 0);
+        }
+        p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_PRESENT)]);
+        let mut probes = Vec::new();
+        for (name, t) in [("scene plane", probe_back), ("interface plane", probe_ui), ("busiest target", probe_busy)] {
+            if let Some(t) = t {
+                states.want(&p.list, &t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                probes.extend(probe(g, &p.list, name, &t));
+            }
+        }
+        p.list.Close()?;
+        p.last = g.run_tracked(&[(p.list.cast()?, &states)])?;
+        if !probes.is_empty() {
+            after_gpu(Box::new(move || {
+                for pr in probes {
+                    probe_report(pr, frame);
+                }
+            }));
+        }
+        p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+    }
+    Ok(())
+}
+
+/// PresentX's host side.
+/// Draws into each render target since the last present (draw.rs), to say in the log where the frame's drawing went
+/// and, with NOVA_SHOW=busiest, to show the target drawn into most instead of the title's back buffer (the screen
+/// stayed black with draws running: log_novar_temporal_20261130-014956).
+static DRAWN: Mutex<Option<HashMap<usize, (ID3D12Resource, u64)>>> = Mutex::new(None);
+
+pub(crate) fn drawn_into(t: &ID3D12Resource) {
+    let mut m = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    m.get_or_insert_with(HashMap::new).entry(t.as_raw() as usize).or_insert_with(|| (t.clone(), 0)).1 += 1;
+}
+
+fn show_busiest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_SHOW").is_ok_and(|v| v == "busiest"))
+}
+
+pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
+    if PRESENT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(g) = gpu() else {
+        return;
+    };
+    let (mut width, mut height, mut format) = match back {
+        Some((_, d)) if d.width > 0 && d.height > 0 => (d.width as u32, d.height, swap_format(d.format)),
+        _ => (1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM),
+    };
+    let known = back.is_some_and(|(r, _)| {
+        TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(r as usize)))
+    });
+    let mut texture = back.and_then(|(r, _)| known.then(|| host_texture(r)).flatten());
+    // Where the frame's drawing went (the targets drawn into since the last present).
+    let drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let back_draws = texture.as_ref().and_then(|t| drawn.get(&(t.texture.as_raw() as usize))).map_or(0, |e| e.1);
+    let busiest = drawn
+        .values()
+        .filter_map(|(t, n)| {
+            // SAFETY: a live texture.
+            let d = unsafe { t.GetDesc() };
+            let f = d.Format.0 as u32;
+            let swap = swap_format(nova_d3d12x::format::typed_of(f));
+            (d.Width >= 640 && d.Height >= 360 && d.DepthOrArraySize == 1 && copies_into(f, swap)).then(|| (t, *n, d, swap))
+        })
+        .max_by_key(|e| e.1);
+    if frame % 150 == 1 {
+        tracing::warn!(
+            target: "nova",
+            frame,
+            back_known = known,
+            back_draws,
+            targets_drawn = drawn.len(),
+            busiest = ?busiest.as_ref().map(|(_, n, d, _)| (d.Width, d.Height, d.Format.0, *n)),
+            "nova present: where the frame's draws went"
+        );
+    }
+    if frame % 150 == 1 {
+        *BUSIEST.lock().unwrap_or_else(|e| e.into_inner()) = busiest.as_ref().map(|(t, ..)| (*t).clone());
+    }
+    if show_busiest()
+        && let Some((t, _, d, swap)) = busiest
+    {
+        width = d.Width as u32;
+        height = d.Height;
+        format = swap;
+        texture = Some(HostTexture { texture: t.clone(), format: d.Format.0 as u32, view: d.Format.0 as u32 });
+    }
+    let mut lock = PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
+    if lock.as_ref().is_none_or(|p| p.width != width || p.height != height || p.format != format) {
+        // (Its list and buffers may still be on the GPU.)
+        g.wait_for(g.submitted());
+        *lock = None;
+        match make_presenter(g, width, height, format) {
+            Ok(p) => *lock = Some(p),
+            Err(e) => {
+                if frame.is_power_of_two() {
+                    tracing::warn!(target: "nova", frame, error = %e, "nova: no swap chain yet");
+                }
+                return;
+            }
+        }
+    }
+    // The interface plane (the second), when the scene plane is what is shown.
+    let ui = if planes_on() && !show_busiest() {
+        let r = *PLANE1.lock().unwrap_or_else(|e| e.into_inner());
+        let known = r != 0 && TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&r));
+        known.then(|| host_texture(r as This)).flatten()
+    } else {
+        None
+    };
+    let p = lock.as_mut().expect("made above");
+    if let Err(e) = show(g, p, texture, ui, frame) {
+        tracing::error!(target: "nova", error = %e, "nova: a present failed; nothing more will be shown");
+        PRESENT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}

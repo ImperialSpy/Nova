@@ -1,0 +1,52 @@
+[package]
+name = "nova-bench"
+version = "0.0.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Bancadas T1 (GPU upload heap) e T2 (UpdateTileMappings) do nova; rodam sem o jogo."
+
+# Fora do workspace do nova (Cargo.toml da raiz: exclude = ["bench"]): só compila no Windows e baixa o crate
+# windows; o nova-mem continua testável com `cargo test --offline` em qualquer máquina.
+[workspace]
+
+[dependencies]
+nova-gpu = { path = "../crates/nova-gpu" }
+nova-mem = { path = "../crates/nova-mem" }
+
+[[bin]]
+name = "t1"
+path = "src/bin/t1.rs"
+
+[[bin]]
+name = "t2"
+path = "src/bin/t2.rs"
+
+[target.'cfg(windows)'.dependencies]
+# A mesma versão usada pelo VIctory.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "t3"
+path = "src/bin/t3.rs"
+
+[[bin]]
+name = "t4"
+path = "src/bin/t4.rs"
+
+[[bin]]
+name = "t5"
+path = "src/bin/t5.rs"

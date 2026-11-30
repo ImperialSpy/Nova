@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/nova-mem", "crates/nova-gpu", "crates/nova-d3d12x"]
+# As bancadas T1/T2 têm workspace próprio (só Windows; baixam o crate windows).
+exclude = ["bench", "crates/nova-host"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false

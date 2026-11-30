@@ -1,0 +1,925 @@
+//! Textures the title places in its own memory (CreatePlacedShaderResourceViewX: a resource description, a view
+//! description and the GPU address of the memory): a host texture per address, filled by detiling the title's memory
+//! ON THE GPU (never the CPU reading card memory):
+//! - the layout is the console's (victory-formats, addrlib's algorithm): the description's layout field is
+//!   0x100 | swizzle mode, 1 linear, 0 the layout library's pick (VIctory's victory-gpu resource.rs `texture_layout`);
+//! - an element's address is separable (base + row(y, z) + column(x)): per subresource the CPU builds the tables of
+//!   row and column offsets with `Layout::offset`, and a compute shader (HLSL compiled at run time, D3DCompile: no
+//!   DXC needed) reads the title's memory by its GPU address and writes linear rows into a staging buffer, which
+//!   CopyTextureRegion puts into the host texture (block-compressed formats too: they cannot be unordered access
+//!   views, but they can be copy destinations);
+//! - when: at the first view of a texture, and at the next view after DirectStorage wrote pages it sits on
+//!   (mem.rs `write_physical`, the one place streamed data enters title memory under the nova), from the view's most
+//!   detailed level on (the smaller levels are the ones a streamed texture has first);
+//! - the detiles of a submission run on the GPU in a list of their own, submitted before the title's lists
+//!   (present.rs `execute`), with the textures back in COMMON after it (the title's reads promote them).
+//!
+//! shortcut: only textures the host does not render to (no render target, depth or unordered access flag), single
+//! sampled, one plane, in a mode addressable without the GPU's pipe and bank XOR (render targets and depth use those;
+//! the host renders them itself); other placed views stay null. Placed unordered access views stay null. Writes by
+//! the CPU outside DirectStorage and by the GPU (copies into texture memory) do not detile again yet.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use nova_d3d12x::resource::ResourceDesc;
+use victory_formats::texture::{Dimension, Layout, Swizzle, Texture, TextureDesc};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{Interface, s};
+
+use crate::present::gpu;
+
+/// Host textures made, placed views made, placed views left null (not a texture this handles), detiles queued,
+/// detiles run on the GPU, bytes detiled, detiles left out (memory the GPU cannot read, or past it), textures
+/// replaced by another at their address.
+pub static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+// ---------- writes into title memory ----------
+
+/// Every DirectStorage write numbered, and the last one into each physical page.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+static PAGE_WRITE: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// DirectStorage wrote `pages` (mem.rs).
+pub fn pages_written(pages: &[u64]) {
+    let n = WRITES.fetch_add(1, Relaxed) + 1;
+    let mut m = PAGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(HashMap::new);
+    for &p in pages {
+        m.insert(p, n);
+    }
+}
+
+/// The last write into any of `pages`.
+fn last_write(pages: &[u64]) -> u64 {
+    let m = PAGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    m.as_ref().map_or(0, |m| pages.iter().filter_map(|p| m.get(p)).copied().max().unwrap_or(0))
+}
+
+// ---------- the textures ----------
+
+struct Placed {
+    desc: [u8; 56],
+    texture: ID3D12Resource,
+    /// The host texture's format (a typeless family's, when it has one).
+    format: u32,
+    mips: u32,
+    /// Array slices (1 for 3D).
+    slices: u32,
+    three_d: bool,
+    layout: Layout,
+    /// The title's memory, its physical pages (those mapped when the texture was made).
+    address: u64,
+    pages: Vec<u64>,
+    /// The write it was last detiled after, and from which level (u32::MAX: never).
+    detiled_after: u64,
+    detiled_from: u32,
+}
+
+// SAFETY: D3D12 objects are free-threaded; used under the map's lock.
+unsafe impl Send for Placed {}
+
+static TEXTURES: Mutex<Option<HashMap<u64, Placed>>> = Mutex::new(None);
+
+/// What the GPU must not lose before it is done with it (dropped after the GPU passed the submission).
+struct Keep(#[allow(dead_code)] Vec<ID3D12Resource>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Keep {}
+
+/// The console's layout of a texture description (VIctory's `texture_layout`).
+fn layout_of(d: &ResourceDesc) -> Option<Texture> {
+    const RENDER_TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    let dimension = match d.dimension {
+        2 => Dimension::Tex1d,
+        3 => Dimension::Tex2d,
+        4 => Dimension::Tex3d,
+        _ => return None,
+    };
+    let swizzle = match d.layout {
+        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+        0 if d.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
+        0 if d.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        0 => Swizzle::SW_4KB_S,
+        1 => Swizzle::LINEAR,
+        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
+        _ => return None,
+    };
+    Texture::new(&TextureDesc {
+        dimension,
+        width: u32::try_from(d.width).ok()?,
+        height: d.height,
+        depth_or_array: u32::from(d.depth_or_array_size).max(1),
+        mips: u32::from(d.mip_levels),
+        format: nova_d3d12x::format::pc_format(d.format),
+        samples: d.sample_count.max(1),
+        swizzle,
+    })
+    .ok()
+}
+
+/// The typeless format of a format's family (the host texture's, so views may name any of the family), and the
+/// family's plain typed format (a view that names none of the family).
+fn family(f: u32) -> u32 {
+    match f {
+        1..=4 => 1,
+        5..=8 => 5,
+        9..=14 => 9,
+        15..=18 => 15,
+        23..=26 => 23,
+        27..=32 => 27,
+        33..=38 => 33,
+        39 | 41..=43 => 39,
+        48..=52 => 48,
+        53 | 54 | 56..=59 => 53,
+        60..=64 => 60,
+        70..=72 => 70,
+        73..=75 => 73,
+        76..=78 => 76,
+        79..=81 => 79,
+        82..=84 => 82,
+        87 | 90 | 91 => 90,
+        88 | 92 | 93 => 92,
+        94..=96 => 94,
+        97..=99 => 97,
+        other => other,
+    }
+}
+
+fn typed(family: u32) -> u32 {
+    match family {
+        1 => 2,
+        5 => 6,
+        9 => 10,
+        15 => 16,
+        23 => 24,
+        27 => 28,
+        33 => 34,
+        39 => 41,
+        48 => 49,
+        53 => 54,
+        60 => 61,
+        70 => 71,
+        73 => 74,
+        76 => 77,
+        79 => 80,
+        82 => 83,
+        90 => 87,
+        92 => 88,
+        94 => 95,
+        97 => 98,
+        other => other,
+    }
+}
+
+fn make_texture(d: &ResourceDesc, mips: u32) -> Option<(ID3D12Resource, u32)> {
+    let g = gpu()?;
+    let format = family(nova_d3d12x::format::pc_format(d.format));
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: 0,
+        Width: d.width,
+        Height: d.height.max(1),
+        DepthOrArraySize: d.depth_or_array_size.max(1),
+        MipLevels: mips as u16,
+        Format: DXGI_FORMAT(format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut t: Option<ID3D12Resource> = None;
+    let _va = crate::mem::driver_allocates();
+    // SAFETY: plain creation.
+    unsafe {
+        g.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut t,
+            )
+            .ok()?;
+    }
+    Some((t?, format))
+}
+
+/// The view's most detailed level (word 4 of a texture view's description, after format, dimension, mapping and a
+/// pad), by its dimension: 1D, 1D array, 2D, 2D array, 3D, cube, cube array.
+fn first_level(desc: &[u8; 64]) -> u32 {
+    let word = |i: usize| u32::from_le_bytes(desc[4 * i..4 * i + 4].try_into().unwrap());
+    match word(1) {
+        2 | 3 | 4 | 5 | 8 | 9 | 10 => word(4),
+        _ => 0,
+    }
+}
+
+/// The title made a placed shader resource view at host slot `at`: a view of the texture's host copy (queued to be
+/// detiled when it must be); false: not a texture handled here (the caller makes a null view).
+pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d: ResourceDesc = unsafe { resource.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let address = u64::from_le_bytes(desc[40..48].try_into().unwrap());
+    if address == 0 || !(2..=4).contains(&d.dimension) || d.sample_count > 1 || d.flags & 0x7 != 0 {
+        return false;
+    }
+    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if all.get(&address).is_some_and(|p| p.desc != *resource) {
+        // Another texture at this memory now (streaming reuses it): the old one goes once the GPU is done with it.
+        if let Some(old) = all.remove(&address) {
+            COUNTS[7].fetch_add(1, Relaxed);
+            let keep = Keep(vec![old.texture]);
+            crate::present::after_gpu(Box::new(move || drop(keep)));
+        }
+    }
+    if !all.contains_key(&address) {
+        let Some(t) = layout_of(&d).filter(|t| t.planes.len() == 1 && t.planes[0].layout.addressable()) else {
+            return false;
+        };
+        let layout = t.planes[0].layout.clone();
+        let mips = layout.desc.mips;
+        let Some((texture, format)) = make_texture(&d, mips) else {
+            return false;
+        };
+        COUNTS[0].fetch_add(1, Relaxed);
+        let three_d = d.dimension == 4;
+        let pages = crate::mem::pages_of(address, layout.size).into_iter().flatten().collect();
+        all.insert(
+            address,
+            Placed {
+                desc: *resource,
+                texture,
+                format,
+                mips,
+                slices: if three_d { 1 } else { u32::from(d.depth_or_array_size).max(1) },
+                three_d,
+                layout,
+                address,
+                pages,
+                detiled_after: 0,
+                detiled_from: u32::MAX,
+            },
+        );
+    }
+    let p = all.get_mut(&address).expect("made above");
+    let first = first_level(desc);
+    if first >= p.mips {
+        return false;
+    }
+    // Detiled again if the view wants levels not detiled yet, or DirectStorage wrote its pages since.
+    let writes = WRITES.load(Relaxed);
+    let written = writes > p.detiled_after && last_write(&p.pages) > p.detiled_after;
+    if first < p.detiled_from || written {
+        let from = first.min(if p.detiled_from == u32::MAX { first } else { p.detiled_from });
+        if queue(p, from) {
+            p.detiled_from = from;
+            p.detiled_after = writes;
+        }
+    }
+    // The view: the title's description in the host's terms.
+    let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
+    // SAFETY: the first 40 bytes are the PC's description.
+    unsafe { std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40) };
+    let named = nova_d3d12x::format::pc_format(v.Format.0 as u32);
+    v.Format = DXGI_FORMAT(if named != 0 && family(named) == p.format { named } else { typed(p.format) } as i32);
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    let fits = match v.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE1DARRAY => d.dimension == 2,
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the 2D member.
+            v.Anonymous.Texture2D.PlaneSlice = 0;
+            d.dimension == 3
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the 2D array member.
+            unsafe {
+                v.Anonymous.Texture2DArray.PlaneSlice = 0;
+                let a = &mut v.Anonymous.Texture2DArray;
+                a.FirstArraySlice = a.FirstArraySlice.min(p.slices - 1);
+                a.ArraySize = a.ArraySize.min(p.slices - a.FirstArraySlice).max(1);
+            }
+            d.dimension == 3
+        }
+        D3D12_SRV_DIMENSION_TEXTURE3D => d.dimension == 4,
+        D3D12_SRV_DIMENSION_TEXTURECUBE | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => d.dimension == 3 && p.slices % 6 == 0,
+        _ => false,
+    };
+    if !fits {
+        return false;
+    }
+    // SAFETY: a live texture, a slot of ours, a description of its own family and dimension.
+    unsafe { device.CreateShaderResourceView(&p.texture, Some(&raw const v), at) };
+    COUNTS[1].fetch_add(1, Relaxed);
+    true
+}
+
+// ---------- placed views of textures the host renders ----------
+
+/// The title's texture resources by the address of their memory (resource objects; render targets, depth, unordered
+/// access textures are host textures of those, present.rs): a placed view of such memory is a view of that host
+/// texture (the frame's passes read and write their render targets through placed views: the scene plane stayed as
+/// cleared, log_novar_cleartest_20261130-023103).
+static BY_ADDRESS: Mutex<Option<std::collections::BTreeMap<u64, Vec<usize>>>> = Mutex::new(None);
+static BY_RESOURCE: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+/// Placed views made of host-rendered textures (shader, unordered), and left null for want of one.
+pub static ALIASED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn resource_made(r: nova_d3d12x::object::This) {
+    // SAFETY: one of our resources.
+    let res = unsafe { &*r.cast::<nova_d3d12x::resource::Resource>() };
+    if res.desc.dimension < 2 {
+        return;
+    }
+    let at = res.address();
+    if at == 0 {
+        return;
+    }
+    BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(at).or_default().push(r as usize);
+    BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r as usize, at);
+}
+
+pub fn resource_gone(r: usize) {
+    let at = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&r));
+    if let Some(at) = at
+        && let Some(m) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && let Some(v) = m.get_mut(&at)
+    {
+        v.retain(|&x| x != r);
+        if v.is_empty() {
+            m.remove(&at);
+        }
+    }
+}
+
+/// The host texture of the title's resource at `address` whose description matches `d` (its size and dimension).
+fn rendered_at(address: u64, d: &ResourceDesc) -> Option<ID3D12Resource> {
+    let candidates = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&address)?.clone();
+    for r in candidates {
+        // SAFETY: a live resource of ours (removed from the map when it goes).
+        let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
+        if rd.dimension == d.dimension && rd.width == d.width && rd.height == d.height {
+            return crate::present::texture_of(r as nova_d3d12x::object::This);
+        }
+    }
+    None
+}
+
+/// The format a view of host texture `host` (its format) takes for the title's `named`: a typeless texture takes the
+/// title's if of its family, else the family's typed one; a typed texture only its own.
+fn view_of(named: u32, host: u32) -> u32 {
+    let named = nova_d3d12x::format::target_format(nova_d3d12x::format::pc_format(named));
+    if typed(host) != host || family(host) == host && typed(host) != host {
+        // typeless
+        if named != 0 && family(named) == host { named } else { typed(host) }
+    } else {
+        host
+    }
+}
+
+/// A placed shader view (`unordered`: unordered access view) of a texture the host renders, at `at`; false: none.
+pub fn alias_view(
+    device: &ID3D12Device,
+    resource: &[u8; 56],
+    desc: &[u8; 64],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    unordered: bool,
+) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d: ResourceDesc = unsafe { resource.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let address = u64::from_le_bytes(desc[40..48].try_into().unwrap());
+    // (No memory named: the title's null view of a texture. A null view is right.)
+    if address == 0 {
+        return false;
+    }
+    if !(2..=4).contains(&d.dimension) || d.flags & 0x2 != 0 {
+        // (Depth textures: a view of them needs a typeless host texture; not yet.)
+        ALIASED[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    let Some(t) = rendered_at(address, &d) else {
+        // The first misses, with the nearest resource below the address (what the views name, against what exists).
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Relaxed) < 12 {
+            let near = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| {
+                m.range(..=address).next_back().map(|(&a, v)| {
+                    let r = v.first().copied().unwrap_or(0);
+                    // SAFETY: a live resource of ours.
+                    let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
+                    (format!("{a:#x}"), address - a, rd.width, rd.height, rd.format, rd.flags, v.len())
+                })
+            });
+            tracing::warn!(
+                target: "nova",
+                unordered,
+                address = format_args!("{address:#x}"),
+                width = d.width,
+                height = d.height,
+                format = d.format,
+                flags = format_args!("{:#x}", d.flags),
+                layout = format_args!("{:#x}", d.layout),
+                ?near,
+                resources = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len()),
+                "nova textures: a placed view of no texture the host renders"
+            );
+        }
+        ALIASED[2].fetch_add(1, Relaxed);
+        return false;
+    };
+    // SAFETY: a live texture.
+    let td = unsafe { t.GetDesc() };
+    let host = td.Format.0 as u32;
+    let named = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+    let dimension = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+    let fits = |dim_1d: bool, dim_2d: bool, dim_3d: bool| match td.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => dim_1d,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => dim_2d,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => dim_3d,
+        _ => false,
+    };
+    // SAFETY (both): the first 40 bytes are the PC's description; a live texture and a slot of ours.
+    unsafe {
+        if unordered {
+            if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                ALIASED[2].fetch_add(1, Relaxed);
+                return false;
+            }
+            let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC::default();
+            std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40);
+            v.Format = DXGI_FORMAT(nova_d3d12x::format::linear(view_of(named, host)) as i32);
+            let ok = match dimension {
+                2 | 3 => fits(true, false, false),
+                4 => {
+                    v.Anonymous.Texture2D.PlaneSlice = 0;
+                    fits(false, true, false)
+                }
+                5 => {
+                    v.Anonymous.Texture2DArray.PlaneSlice = 0;
+                    fits(false, true, false)
+                }
+                8 => fits(false, false, true),
+                _ => false,
+            };
+            if !ok {
+                ALIASED[2].fetch_add(1, Relaxed);
+                return false;
+            }
+            device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, Some(&raw const v), at);
+            ALIASED[1].fetch_add(1, Relaxed);
+        } else {
+            let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
+            std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40);
+            v.Format = DXGI_FORMAT(view_of(named, host) as i32);
+            v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            let ok = match dimension {
+                2 | 3 => fits(true, false, false),
+                4 => {
+                    v.Anonymous.Texture2D.PlaneSlice = 0;
+                    fits(false, true, false)
+                }
+                5 => {
+                    v.Anonymous.Texture2DArray.PlaneSlice = 0;
+                    fits(false, true, false)
+                }
+                8 => fits(false, false, true),
+                9 | 10 => fits(false, true, false) && td.DepthOrArraySize % 6 == 0,
+                _ => false,
+            };
+            if !ok {
+                ALIASED[2].fetch_add(1, Relaxed);
+                return false;
+            }
+            device.CreateShaderResourceView(&t, Some(&raw const v), at);
+            ALIASED[0].fetch_add(1, Relaxed);
+        }
+    }
+    true
+}
+
+// ---------- detiling ----------
+
+/// One subresource's detile: where in the staging buffer, its size in elements, and its tables.
+struct Sub {
+    index: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Constants of the shader: width, height, depth (elements), element bytes, column table, row table (bytes into
+    /// the tables), row pitch, slice pitch, staging offset.
+    k: [u32; 9],
+}
+
+struct Job {
+    texture: ID3D12Resource,
+    /// The GPU address of the texture's memory.
+    source: u64,
+    tables: Vec<u32>,
+    subs: Vec<Sub>,
+    staging: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Job {}
+
+static PENDING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+// ---------- constant buffers the host would refuse ----------
+
+/// A ring of ours (256 MB) for 256-aligned copies of the title's constant buffers that are not (the console takes
+/// 16-byte aligned ones; D3D12 wants 256: 77,778 of them were left zero in log_novar_temporal_20261130-021452), and the
+/// copies queued for the next submission (source buffer, offset in it, offset in the ring, bytes).
+const RING: u64 = 256 << 20;
+static RING_NEXT: AtomicU64 = AtomicU64::new(0);
+struct CbCopy(ID3D12Resource, u64, u64, u64);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for CbCopy {}
+static CB_COPIES: Mutex<Vec<CbCopy>> = Mutex::new(Vec::new());
+/// Constant buffers copied.
+pub static CB_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn ring() -> Option<&'static (ID3D12Resource, u64)> {
+    static R: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
+    R.get_or_init(|| {
+        let b = buffer(D3D12_HEAP_TYPE_DEFAULT, RING, false)?;
+        // SAFETY: a live buffer.
+        let va = unsafe { b.GetGPUVirtualAddress() };
+        Some((b, va))
+    })
+    .as_ref()
+}
+
+/// The GPU address of a 256-aligned copy of the title's constant buffer at `address` (`size` bytes, a multiple of
+/// 256), copied when the next submission runs (the title has written it by then); None: memory the GPU cannot read.
+/// shortcut: a constant buffer the GPU itself writes earlier in the same submission is copied before it does.
+pub fn constant_copy(address: u64, size: u32) -> Option<u64> {
+    let (res, offset, room) = crate::mem::buffer_at(address)?;
+    let (_, base) = ring()?;
+    let size = u64::from(size);
+    let at = loop {
+        let now = RING_NEXT.load(Relaxed);
+        let start = if now + size > RING { 0 } else { now };
+        if RING_NEXT.compare_exchange(now, start + size, Relaxed, Relaxed).is_ok() {
+            break start;
+        }
+    };
+    let len = size.min(room);
+    if len == 0 {
+        return None;
+    }
+    CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(CbCopy(res, offset, at, len));
+    CB_COUNT.fetch_add(1, Relaxed);
+    Some(base + at)
+}
+
+/// Queues the detile of `p` from level `from` on; false: the GPU cannot read its memory (or the layout runs past
+/// it).
+fn queue(p: &Placed, from: u32) -> bool {
+    let Some(g) = gpu() else {
+        return false;
+    };
+    let Some((source, room)) = crate::mem::gpu_address(p.address) else {
+        COUNTS[6].fetch_add(1, Relaxed);
+        return false;
+    };
+    // SAFETY: a live texture.
+    let desc = unsafe { p.texture.GetDesc() };
+    let l = &p.layout;
+    let block = l.desc.block.max(1);
+    let eb = l.desc.element_bytes;
+    let mut tables: Vec<u32> = Vec::new();
+    let mut subs = Vec::new();
+    let mut staging = 0u64;
+    let mut reach = 0u64;
+    for slice in 0..p.slices {
+        for mip in from..p.mips {
+            let index = mip + slice * p.mips;
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut rows = 0u32;
+            let mut total = 0u64;
+            let base = staging.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+            // SAFETY: out pointers of ours for one subresource.
+            unsafe {
+                g.device.GetCopyableFootprints(&desc, index, 1, base, Some(&mut fp), Some(&mut rows), None, Some(&mut total))
+            };
+            let Some(m) = l.mips.get(mip as usize) else {
+                return false;
+            };
+            let w = fp.Footprint.Width.div_ceil(block).min(m.width);
+            let h = rows.min(m.height);
+            let d = if p.three_d { fp.Footprint.Depth.min(m.depth) } else { 1 };
+            let col = tables.len() as u32 * 4;
+            let z0 = if p.three_d { 0 } else { slice };
+            let Ok(origin) = l.offset(mip, 0, 0, z0) else {
+                return false;
+            };
+            let mut widest = 0u64;
+            for x in 0..w {
+                let Ok(o) = l.offset(mip, x, 0, z0) else {
+                    return false;
+                };
+                widest = widest.max(o - origin);
+                tables.push((o - origin) as u32);
+            }
+            let row = tables.len() as u32 * 4;
+            for z in 0..d {
+                for y in 0..h {
+                    let Ok(o) = l.offset(mip, 0, y, if p.three_d { z } else { slice }) else {
+                        return false;
+                    };
+                    reach = reach.max(o + widest + u64::from(eb));
+                    tables.push(o as u32);
+                }
+            }
+            let pitch = fp.Footprint.RowPitch;
+            subs.push(Sub { index, footprint: fp, k: [w, h, d, eb, col, row, pitch, pitch * rows, fp.Offset as u32] });
+            staging = base + total;
+        }
+    }
+    if reach > room || staging > u64::from(u32::MAX) {
+        COUNTS[6].fetch_add(1, Relaxed);
+        return false;
+    }
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(Job { texture: p.texture.clone(), source, tables, subs, staging });
+    COUNTS[3].fetch_add(1, Relaxed);
+    true
+}
+
+const SHADER: &str = r#"
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer tab : register(t1);
+RWByteAddressBuffer dst : register(u0);
+cbuffer K : register(b0) { uint W; uint H; uint D; uint EB; uint COL; uint ROW; uint PITCH; uint SLICE; uint DST; };
+uint byte_at(uint a) { return src.Load(a & ~3u) >> ((a & 3u) * 8u); }
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint y = id.y, z = id.z;
+    if (y >= H || z >= D) return;
+    uint row = tab.Load(ROW + (z * H + y) * 4);
+    uint outrow = DST + z * SLICE + y * PITCH;
+    if (EB >= 4) {
+        uint x = id.x;
+        if (x >= W) return;
+        uint at = row + tab.Load(COL + x * 4);
+        for (uint k = 0; k < EB; k += 4) dst.Store(outrow + x * EB + k, src.Load(at + k));
+    } else {
+        uint per = 4 / EB;
+        uint x0 = id.x * per;
+        if (x0 >= W) return;
+        uint mask = EB == 1 ? 0xffu : 0xffffu;
+        uint v = 0;
+        for (uint k = 0; k < per; k++) {
+            uint x = x0 + k;
+            if (x < W) v |= (byte_at(row + tab.Load(COL + x * 4)) & mask) << (k * EB * 8);
+        }
+        dst.Store(outrow + x0 * EB, v);
+    }
+}
+"#;
+
+struct Pass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass() -> Option<&'static Pass> {
+    static P: OnceLock<Option<Pass>> = OnceLock::new();
+    P.get_or_init(|| {
+        let g = gpu()?;
+        // SAFETY (all): plain creation from data of ours.
+        unsafe {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            if let Err(e) = D3DCompile(
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                s!("nova detile"),
+                None,
+                None::<&windows::Win32::Graphics::Direct3D::ID3DInclude>,
+                s!("main"),
+                s!("cs_5_0"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            ) {
+                let text = errors.map(|b| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()))
+                        .into_owned()
+                });
+                tracing::error!(target: "nova", error = %e, ?text, "nova textures: the detile shader does not compile");
+                return None;
+            }
+            let code = code?;
+            let constants = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 9 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let view = |kind, register| D3D12_ROOT_PARAMETER {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let params = [
+                constants,
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                ..Default::default()
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None).ok()?;
+            let blob = blob?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = g.device.CreateRootSignature(0, bytes).ok()?;
+            let pso: ID3D12PipelineState = g
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                })
+                .ok()?;
+            tracing::warn!(target: "nova", "nova textures: detile pass ready");
+            Some(Pass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+fn buffer(heap: D3D12_HEAP_TYPE, bytes: u64, unordered: bool) -> Option<ID3D12Resource> {
+    let g = gpu()?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(256),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if unordered { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let state = if heap == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
+    let mut r: Option<ID3D12Resource> = None;
+    let _va = crate::mem::driver_allocates();
+    // SAFETY: plain creation.
+    unsafe {
+        g.device
+            .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
+            .ok()?;
+    }
+    r
+}
+
+/// Lists of ours for detiles and the fence value of their last submission.
+static LISTS: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>> = Mutex::new(Vec::new());
+
+/// A recorded detile list: which of ours (to note its submission) and what it names.
+pub struct Detiles {
+    pub list: ID3D12CommandList,
+    slot: usize,
+    keep: Keep,
+}
+
+/// The detiles queued since the last submission, recorded in a list of ours (None: none). At most 256 MB of staging
+/// a submission; the rest waits for the next.
+pub fn record() -> Option<Detiles> {
+    let copies = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut jobs = {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if p.is_empty() && copies.is_empty() {
+            return None;
+        }
+        let mut bytes = 0u64;
+        let n = p.iter().take_while(|j| {
+            bytes += j.staging;
+            bytes <= 256 << 20
+        })
+        .count()
+        .max(1);
+        let n = n.min(p.len());
+        p.drain(..n).collect::<Vec<_>>()
+    };
+    let g = gpu()?;
+    let pass = pass()?;
+    let done = g.done();
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = match lists.iter().position(|l| l.2 <= done) {
+        Some(i) => i,
+        None => {
+            let _va = crate::mem::driver_allocates();
+            // SAFETY: plain creation.
+            unsafe {
+                let a: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let l: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).ok()?;
+                l.Close().ok()?;
+                lists.push((a, l, 0));
+            }
+            lists.len() - 1
+        }
+    };
+    // (Not reused before the submission notes its fence value.)
+    lists[slot].2 = u64::MAX;
+    let (a, l) = (lists[slot].0.clone(), lists[slot].1.clone());
+    drop(lists);
+    let unused = |slot: usize| {
+        if let Some(e) = LISTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot) {
+            e.2 = 0;
+        }
+    };
+    let mut keep = Vec::new();
+    // SAFETY (all): a list of ours the GPU is done with; resources kept until the GPU passes this submission.
+    unsafe {
+        let _ = a.Reset();
+        if l.Reset(&a, None).is_err() {
+            unused(slot);
+            return None;
+        }
+        // The constant buffers first (buffers: promoted to copy states here, back to COMMON after this submission).
+        if let Some((r, _)) = ring() {
+            for c in &copies {
+                l.CopyBufferRegion(r, c.2, &c.0, c.1, c.3);
+            }
+        }
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pso);
+        for job in jobs.drain(..) {
+            let (Some(tables), Some(staging)) =
+                (buffer(D3D12_HEAP_TYPE_UPLOAD, job.tables.len() as u64 * 4, false), buffer(D3D12_HEAP_TYPE_DEFAULT, job.staging, true))
+            else {
+                continue;
+            };
+            let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+            if tables.Map(0, None, Some(&mut at)).is_err() || at.is_null() {
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(job.tables.as_ptr(), at.cast::<u32>(), job.tables.len());
+            tables.Unmap(0, None);
+            l.SetComputeRootShaderResourceView(1, job.source);
+            l.SetComputeRootShaderResourceView(2, tables.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(3, staging.GetGPUVirtualAddress());
+            for sub in &job.subs {
+                let [w, h, d, eb, ..] = sub.k;
+                l.SetComputeRoot32BitConstants(0, 9, sub.k.as_ptr().cast(), 0);
+                let across = if eb >= 4 { w } else { w.div_ceil(4 / eb) };
+                l.Dispatch(across.div_ceil(8), h.div_ceil(8), d.max(1));
+            }
+            l.ResourceBarrier(&[
+                crate::present::transition(&staging, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            for sub in &job.subs {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&job.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.index },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&staging),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub.footprint },
+                };
+                l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                COUNTS[5].fetch_add(u64::from(sub.k[7]) * u64::from(sub.k[2].max(1)), Relaxed);
+            }
+            l.ResourceBarrier(&[crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            COUNTS[4].fetch_add(1, Relaxed);
+            keep.push(tables);
+            keep.push(staging);
+            keep.push(job.texture);
+        }
+        if l.Close().is_err() {
+            unused(slot);
+            return None;
+        }
+        Some(Detiles { list: l.cast().ok()?, slot, keep: Keep(keep) })
+    }
+}
+
+/// The detile list was submitted at fence value `v` (None: it was not): its resources go once the GPU passes it.
+pub fn submitted(d: Detiles, v: Option<u64>) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = lists.get_mut(d.slot) {
+        l.2 = v.unwrap_or(0);
+    }
+    drop(lists);
+    let keep = d.keep;
+    crate::present::after_gpu(Box::new(move || drop(keep)));
+}

@@ -1,0 +1,807 @@
+//! The title's draws and dispatches on the host list (NOVA_DRAW=1; off, the list records nothing but the clears).
+//!
+//! The list keeps the state as the title sets it (root tables, constants and views per root parameter, targets,
+//! viewports...) and, at each draw or dispatch, sets on the host list what the translated shaders read (the binding
+//! model of victory-shader emit/mod.rs, as VIctory's victory-gpu draw.rs fills it):
+//! - the user-data dwords as root constants: a table is the byte offset of its first descriptor in its heap (the
+//!   console's units, 32 bytes a view, 16 a sampler); a constant is the value; host values (USER_*) computed;
+//! - root CBV/SRV/UAV as root descriptors at the host address of the title's (ours: the table of strides, the
+//!   directory of memory by address, the faults buffer: a zeroed buffer for now);
+//! - the host heaps mirroring the title's (descriptor.rs), indexed directly.
+//!
+//! Texture states: states.rs (VIctory's model): each list asks for the state it needs, a prelude at submission
+//! brings the texture from where the last list left it; targets to RENDER_TARGET, depth to DEPTH_WRITE or, for a
+//! read-only view, DEPTH_READ.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use nova_d3d12x::host::{Command, IndexView, Rect, RootView, TargetRecord, VertexView, Viewport};
+use nova_d3d12x::object::This;
+use victory_shader::RootType;
+use victory_shader::emit::{
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use crate::present::{NovaList, gpu};
+
+/// Draws run, draws left out (no host pipeline yet), dispatches run, dispatches left out, mesh dispatches run, draws
+/// left out for missing state (viewport, a mesh pipeline drawn as vertices...), root views at no host address.
+pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NOVA_DRAW").is_ok_and(|v| v == "1");
+        tracing::warn!(target: "nova", on, "nova draws: NOVA_DRAW");
+        on
+    })
+}
+
+/// NOVA_DRAW_SKIP: letters of what not to set on the host list (to isolate a fault): t targets, v viewports and
+/// scissors, i topology and index/vertex buffers, o blend factor, stencil reference and depth bounds, b barriers.
+fn skips(c: char) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        let s = std::env::var("NOVA_DRAW_SKIP").unwrap_or_default();
+        tracing::warn!(target: "nova", skip = %s, "nova draws: NOVA_DRAW_SKIP");
+        s
+    })
+    .contains(c)
+}
+
+const SLOTS: usize = 64;
+
+/// One root (graphics or compute) as the title set it, by root parameter.
+pub struct Root {
+    tables: [u64; SLOTS],
+    views: [u64; SLOTS],
+    constants: Box<[[u32; 64]; SLOTS]>,
+}
+
+impl Default for Root {
+    fn default() -> Self {
+        Root { tables: [0; SLOTS], views: [0; SLOTS], constants: Box::new([[0; 64]; SLOTS]) }
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    roots: [Root; 2],
+    pipeline: usize,
+    /// The title's view and sampler heaps (SetDescriptorHeaps).
+    heaps: [usize; 2],
+    /// What was last set on the host list (to set it again only when it changed).
+    set_pipeline: usize,
+    set_heaps: [usize; 2],
+    topology: u32,
+    index: Option<IndexView>,
+    /// The bound depth texture (in DEPTH_WRITE until unbound) and colour targets (RENDER_TARGET until unbound).
+    depth: Option<ID3D12Resource>,
+    colour: Vec<ID3D12Resource>,
+    viewports: bool,
+    /// The last viewport and scissor set (for the log of the first draws, `told`).
+    last_viewport: Option<Viewport>,
+    last_scissor: Option<Rect>,
+}
+
+fn root_of(c: bool) -> usize {
+    usize::from(c)
+}
+
+/// A zeroed buffer of ours for root views the title did not set and the tables of ours (16 MB: the directory of
+/// memory by address has 2^21 entries of 8 bytes).
+fn zeros() -> Option<(&'static ID3D12Resource, u64)> {
+    static Z: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
+    Z.get_or_init(|| {
+        let g = gpu()?;
+        let mut r: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 16 << 20,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        // SAFETY: plain creation (a committed buffer is zeroed).
+        unsafe {
+            g.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .ok()?;
+        }
+        let r = r?;
+        // SAFETY: a live buffer.
+        let va = unsafe { r.GetGPUVirtualAddress() };
+        Some((r, va))
+    })
+    .as_ref()
+    .map(|(r, va)| (r, *va))
+}
+
+/// The GPU address of our zeroed buffer (null views that need a real one).
+pub fn zeros_va() -> Option<u64> {
+    zeros().map(|z| z.1)
+}
+
+/// A depth view ring of ours.
+fn dsv_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static RING: OnceLock<Option<(ID3D12DescriptorHeap, usize, u32)>> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const N: u32 = 4096;
+    let (_, start, step) = RING
+        .get_or_init(|| {
+            let g = gpu()?;
+            // SAFETY: plain creation.
+            unsafe {
+                let h: ID3D12DescriptorHeap = g
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                        NumDescriptors: N,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let start = h.GetCPUDescriptorHandleForHeapStart().ptr;
+                let step = g.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+                Some((h, start, step))
+            }
+        })
+        .as_ref()?;
+    let i = (NEXT.fetch_add(1, Relaxed) % u64::from(N)) as usize;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * *step as usize })
+}
+
+/// A depth view of ours for the title's record, its texture, and the state the view needs the texture in.
+///
+/// The view always names a depth format: a texture in a depth format's typeless family (the title's 1x1 depth
+/// target is R32G8X24 typeless, format 19, log_novar_step7_20261129-223742) takes no view without one, and a view
+/// D3D12 refuses is not refused without the debug layer: the slot is left with junk and the GPU hangs when it is
+/// bound or cleared (the hang of every run with draws or depth clears on). The read-only flags ask for DEPTH_READ
+/// (VIctory's victory-gpu draw.rs `depth_state`).
+fn dsv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource, D3D12_RESOURCE_STATES)> {
+    use nova_d3d12x::format::{depth_of, pc_format};
+    let g = gpu()?;
+    let t = crate::present::texture_of(view.resource())?;
+    if !crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        crate::present::REFUSED_VIEWS.fetch_add(1, Relaxed);
+        return None;
+    }
+    // SAFETY: a live texture.
+    let td = unsafe { t.GetDesc() };
+    let own = depth_of(td.Format.0 as u32);
+    let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC::default();
+    if view.described != 0 {
+        // SAFETY: both 24 bytes, the same layout (console ABI: format, dimension, flags, the dimension's).
+        unsafe { std::ptr::copy_nonoverlapping(view.desc.as_ptr().cast::<u8>(), (&raw mut desc).cast::<u8>(), 24) };
+        let named = desc.Format.0 as u32;
+        desc.Format = DXGI_FORMAT(if named == 0 { own } else { depth_of(pc_format(named)) } as i32);
+    } else {
+        // The whole texture, mip 0, as D3D12 would take it with no desc (which a typeless texture cannot have).
+        desc.Format = DXGI_FORMAT(own as i32);
+        let layers = u32::from(td.DepthOrArraySize.max(1));
+        let samples = td.SampleDesc.Count > 1;
+        if td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+        } else if samples && layers > 1 {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: layers };
+        } else if samples {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        } else if layers > 1 {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers };
+        } else {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        }
+    }
+    // D16_UNORM and D32_FLOAT have no stencil plane: their read-only view needs only the depth flag.
+    let mut needed = D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
+    if !matches!(desc.Format.0, 40 | 55) {
+        needed |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+    }
+    let state = if desc.Flags.0 & needed == needed { D3D12_RESOURCE_STATE_DEPTH_READ } else { D3D12_RESOURCE_STATE_DEPTH_WRITE };
+    let slot = dsv_slot()?;
+    // SAFETY: a live texture, a slot of ours, a desc naming a depth format.
+    unsafe { g.device.CreateDepthStencilView(&t, Some(&raw const desc), slot) };
+    crate::present::gone_after("depth view", &t, &format!("format={} dimension={} flags={} described={} texture_format={} record={:?}", desc.Format.0, desc.ViewDimension.0, desc.Flags.0, view.described, td.Format.0, view.desc));
+    Some((slot, t, state))
+}
+
+/// The list closes: nothing to put back (states.rs: the next list's prelude starts from where this one leaves
+/// its textures).
+pub fn closing(_l: &mut NovaList) {}
+
+pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
+    // Off (as in the build of 20:08, which ran 18k GPU submissions): the device went 0.17 s after the draws' first
+    // commands in every run with it, whatever else was left out (log_novar_draw_20261129-213022). NOVA_DEPTH_CLEAR=1.
+    if !l.open || !on() || !std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "1") {
+        return;
+    }
+    // (A clear writes: DEPTH_WRITE whatever the view's flags.)
+    let Some((slot, t, _)) = dsv_of(view) else {
+        return;
+    };
+    l.states.want(&l.list, &t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    // SAFETY: an open list, the texture in DEPTH_WRITE from here on (states.rs), our slot.
+    unsafe { l.list.ClearDepthStencilView(slot, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, None) };
+    l.held.push(t);
+    l.work = true;
+}
+
+pub fn command(l: &mut NovaList, c: &Command<'_>) {
+    if let Command::Pipeline(p) = c {
+        crate::pso::wanted(*p);
+    }
+    if !on() || !l.open {
+        return;
+    }
+    match *c {
+        Command::Pipeline(p) => l.draw.pipeline = p as usize,
+        Command::Heaps(h) => {
+            for &heap in h {
+                // SAFETY: one of our heaps.
+                let kind = unsafe { (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind };
+                if kind < 2 {
+                    l.draw.heaps[kind as usize] = heap as usize;
+                }
+            }
+        }
+        Command::Table { compute, slot, handle } => {
+            if let Some(t) = l.draw.roots[root_of(compute)].tables.get_mut(slot as usize) {
+                *t = handle;
+            }
+        }
+        Command::Constants { compute, slot, offset, values } => {
+            if let Some(c) = l.draw.roots[root_of(compute)].constants.get_mut(slot as usize) {
+                for (k, &v) in values.iter().enumerate() {
+                    if let Some(d) = c.get_mut(offset as usize + k) {
+                        *d = v;
+                    }
+                }
+            }
+        }
+        Command::View { compute, slot, address, .. } => {
+            if let Some(v) = l.draw.roots[root_of(compute)].views.get_mut(slot as usize) {
+                *v = address;
+            }
+        }
+        Command::Topology(_) | Command::IndexBuffer(_) | Command::VertexBuffers { .. } if skips('i') => {}
+        Command::Viewports(_) | Command::Scissors(_) if skips('v') => {
+            l.draw.viewports = true;
+        }
+        Command::BlendFactor(_) | Command::StencilRef(_) | Command::DepthBounds(..) if skips('o') => {}
+        Command::Targets { .. } if skips('t') => {}
+        Command::Barrier if skips('b') => {}
+        Command::Topology(t) => {
+            l.draw.topology = t;
+            // SAFETY: an open list; a topology the PC has.
+            unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(t) as i32)) };
+        }
+        Command::Viewports(v) => {
+            l.draw.last_viewport = v.first().copied();
+            viewports(l, v)
+        }
+        Command::Scissors(r) => {
+            l.draw.last_scissor = r.first().copied();
+            scissors(l, r)
+        }
+        Command::BlendFactor(f) => unsafe { l.list.OMSetBlendFactor(Some(&f)) },
+        Command::StencilRef(r) => unsafe { l.list.OMSetStencilRef(r) },
+        Command::DepthBounds(min, max) => {
+            if let Ok(l1) = l.list.cast::<ID3D12GraphicsCommandList1>() {
+                // SAFETY: an open list.
+                unsafe { l1.OMSetDepthBounds(min, max) };
+            }
+        }
+        Command::IndexBuffer(v) => {
+            l.draw.index = v;
+            index_buffer(l, v);
+        }
+        Command::VertexBuffers { start, count, views } => vertex_buffers(l, start, count, views),
+        Command::Targets { targets, depth } => set_targets(l, targets, depth),
+        Command::Draw { vertices, instances, first, first_instance } => {
+            if bind(l, false) {
+                // SAFETY: an open list with its state set.
+                mark(l);
+                unsafe { l.list.DrawInstanced(vertices, instances.max(1), first, first_instance) };
+                COUNTS[0].fetch_add(1, Relaxed);
+                told(l, vertices, instances);
+                for t in &l.draw.colour {
+                    crate::present::drawn_into(t);
+                }
+                l.work = true;
+            }
+        }
+        Command::DrawIndexed { indices, instances, first, base, first_instance } => {
+            if bind(l, false) {
+                // SAFETY: as above.
+                mark(l);
+                unsafe { l.list.DrawIndexedInstanced(indices, instances.max(1), first, base, first_instance) };
+                COUNTS[0].fetch_add(1, Relaxed);
+                told(l, indices, instances);
+                for t in &l.draw.colour {
+                    crate::present::drawn_into(t);
+                }
+                l.work = true;
+            }
+        }
+        Command::Dispatch { x, y, z } => {
+            if skipped(l) {
+                COUNTS[3].fetch_add(1, Relaxed);
+            } else if bind(l, true) {
+                // SAFETY: as above.
+                mark(l);
+                unsafe { l.list.Dispatch(x, y, z) };
+                COUNTS[2].fetch_add(1, Relaxed);
+                l.work = true;
+            } else {
+                COUNTS[3].fetch_add(1, Relaxed);
+            }
+        }
+        Command::DispatchMesh { x } => {
+            if bind_mesh(l)
+                && let Ok(l6) = l.list.cast::<ID3D12GraphicsCommandList6>()
+            {
+                // SAFETY: as above; the console numbers mesh groups in x only.
+                mark(l);
+                unsafe { l6.DispatchMesh(x, 1, 1) };
+                COUNTS[4].fetch_add(1, Relaxed);
+                for t in &l.draw.colour {
+                    crate::present::drawn_into(t);
+                }
+                l.work = true;
+            }
+        }
+        Command::Barrier => {
+            let b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+                ..Default::default()
+            };
+            // SAFETY: an open list; a barrier on every unordered access.
+            unsafe { l.list.ResourceBarrier(&[b]) };
+        }
+        Command::RootSignature { .. } => {}
+    }
+}
+
+/// The console's own topologies (console ABI: triangle fan 6, rectangles 17, line loop 18,
+/// quads 19, quad strip 20) are not the PC's: passed on raw they hung the GPU before the first draw (every run with
+/// draws on; NOVA_DRAW_SKIP=vio ran 5103 draws, log_novar_skipB_20261130-003753). As VIctory (victory-gpu draw.rs
+/// `set_topology`): triangle lists for now.
+/// shortcut: rectangles and quads drawn as triangle lists lose their last corner (VIctory's primitive.rs expands them).
+fn host_topology(t: u32) -> u32 {
+    match t {
+        6 | 17 | 18 | 19 | 20 => {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 4 {
+                tracing::warn!(target: "nova", topology = t, "nova draws: a console topology drawn as a triangle list");
+            }
+            4
+        }
+        t => t,
+    }
+}
+
+/// NOVA_SKIP=hash,hash: dispatches and draws of pipelines with these shader hashes are left out (the one the GPU hung
+/// in, found by NOVA_DRED: compute 339ca8f420103222, log_novar_dred_20261130-030217), the first time said with what
+/// its translation reads.
+fn skipped(l: &NovaList) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("NOVA_SKIP").unwrap_or_default().split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let Some(p) = nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This) else {
+        return false;
+    };
+    let name = format!("{:?}", p.shaders);
+    let hit = list.iter().any(|h| name.contains(h.as_str()));
+    if hit {
+        static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if !told.contains(&name) {
+            told.push(name.clone());
+            let what: Vec<String> = p
+                .shaders
+                .iter()
+                .filter_map(|s| crate::pso::translated(s).map(|t| (s, t)))
+                .map(|(s, t)| {
+                    format!(
+                        "{} {:016x}: {} bytes of DXIL, user data {:?}, root srv {:?} uav {:?} cbv {:?}, indexed views {}, used {}",
+                        s.stage,
+                        s.hash,
+                        t.host.dxil.len(),
+                        t.host.user_data.iter().map(|u| format!("{:?}{}", u.root, u.slot)).collect::<Vec<_>>(),
+                        t.host.root_srvs,
+                        t.host.root_uavs,
+                        t.host.root_cbvs,
+                        t.host.root_indexed_views.len(),
+                        t.used.len()
+                    )
+                })
+                .collect();
+            tracing::warn!(target: "nova", pipeline = %name, ?what, "nova draws: a pipeline left out (NOVA_SKIP)");
+        }
+    }
+    hit
+}
+
+/// NOVA_DRED=1: a marker naming the pipeline before each draw and dispatch (DRED 1.2 keeps the strings with its
+/// breadcrumbs: the pipeline the GPU hung in, present.rs `dred_report`).
+pub(crate) fn dred_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_DRED").is_ok_and(|v| v == "1"))
+}
+
+fn mark(l: &mut NovaList) {
+    if !dred_on() {
+        return;
+    }
+    let name = nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This).map_or_else(|| "?".to_string(), |p| format!("{:?}", p.shaders));
+    // (Kept per list too: the n-th marker of a list names the n-th draw or dispatch, present.rs `dred_report`.)
+    l.marks.push(name.clone());
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: an open list; a NUL-terminated UTF-16 string (metadata 0: unicode, as PIX's).
+    unsafe { l.list.SetMarker(0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32) };
+}
+
+/// The first 40 draws into a target, in the log: what could keep them from writing a pixel (the probes saw every
+/// target all zero, log_novar_temporal_20261130-022407).
+fn told(l: &NovaList, count: u32, instances: u32) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if l.draw.colour.is_empty() || N.fetch_add(1, Relaxed) >= 40 {
+        return;
+    }
+    let target = l.draw.colour.first().map(|t| {
+        // SAFETY: a live texture.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height, d.Format.0)
+    });
+    let word = |b: &[u8], i: usize| b.get(i..i + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()));
+    let state = nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This).and_then(|p| p.graphics.as_deref().cloned()).map(|g| {
+        format!(
+            "blend rt0 on {} write mask {:#x} src {} dst {}, depth on {} write {} func {}, cull {} fill {}, topology type {}, targets {} {:?}, depth format {}",
+            word(&g.blend, 8),
+            g.blend.get(8 + 36).copied().unwrap_or(0),
+            word(&g.blend, 16),
+            word(&g.blend, 20),
+            word(&g.depth_stencil, 0),
+            word(&g.depth_stencil, 4),
+            word(&g.depth_stencil, 8),
+            word(&g.rasterizer, 4),
+            word(&g.rasterizer, 0),
+            g.topology_type,
+            g.targets,
+            &g.target_formats[..g.targets.min(8) as usize],
+            g.depth_format
+        )
+    });
+    // What the draw's shaders read: each table's first slots in the bound heap (descriptor.rs `kinds_of`: C constants,
+    // c zero constants, B buffer, T texture, n null, X/x placed texture made/null, P/p placed buffer, U/u unordered,
+    // `.` never written), and the root views' addresses.
+    let mut tables: Vec<String> = Vec::new();
+    if let Some(hp) = crate::pso::ready(l.draw.pipeline as This) {
+        for stage in &hp.stages {
+            let Some(t) = crate::pso::translated(&stage.shader) else {
+                continue;
+            };
+            let mut seen: Vec<u8> = Vec::new();
+            for u in &t.host.user_data {
+                if !matches!(u.root, RootType::Table) || seen.contains(&u.slot) {
+                    continue;
+                }
+                seen.push(u.slot);
+                let handle = l.draw.roots[0].tables.get(usize::from(u.slot)).copied().unwrap_or(0);
+                let what = match nova_d3d12x::heap::locate(handle) {
+                    Some((heap, index)) => format!("@{index} {}", crate::descriptor::kinds_of(heap, index, 16)),
+                    None if handle == 0 => "unset".into(),
+                    None => format!("{handle:#x} in no heap"),
+                };
+                tables.push(format!("{} t{}: {what}", stage.shader.stage, u.slot));
+            }
+            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+                let a = l.draw.roots[0].views.get(usize::from(slot)).copied().unwrap_or(0);
+                tables.push(format!("{} root {slot}: {a:#x}", stage.shader.stage));
+            }
+        }
+    }
+    tracing::warn!(
+        target: "nova",
+        ?tables,
+        count,
+        instances,
+        topology = l.draw.topology,
+        viewport = ?l.draw.last_viewport,
+        scissor = ?l.draw.last_scissor,
+        ?target,
+        depth_bound = l.draw.depth.is_some(),
+        state = ?state,
+        "nova draws: a draw into a target"
+    );
+}
+
+fn viewports(l: &mut NovaList, v: &[Viewport]) {
+    let host: Vec<D3D12_VIEWPORT> = v
+        .iter()
+        .map(|v| D3D12_VIEWPORT {
+            TopLeftX: v.x,
+            TopLeftY: v.y,
+            Width: v.width,
+            Height: v.height,
+            MinDepth: v.min_depth,
+            MaxDepth: v.max_depth,
+        })
+        .collect();
+    l.draw.viewports = !host.is_empty();
+    // SAFETY: an open list.
+    unsafe { l.list.RSSetViewports(&host) };
+}
+
+fn scissors(l: &mut NovaList, r: &[Rect]) {
+    let host: Vec<windows::Win32::Foundation::RECT> = r
+        .iter()
+        .map(|r| windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+        .collect();
+    // SAFETY: an open list.
+    unsafe { l.list.RSSetScissorRects(&host) };
+}
+
+fn index_buffer(l: &mut NovaList, v: Option<IndexView>) {
+    let Some(v) = v else {
+        // SAFETY: an open list.
+        unsafe { l.list.IASetIndexBuffer(None) };
+        return;
+    };
+    let Some((va, room)) = crate::mem::gpu_address(v.address) else {
+        COUNTS[6].fetch_add(1, Relaxed);
+        return;
+    };
+    let view = D3D12_INDEX_BUFFER_VIEW {
+        BufferLocation: va,
+        SizeInBytes: (u64::from(v.size)).min(room) as u32,
+        Format: DXGI_FORMAT(v.format as i32),
+    };
+    // SAFETY: an open list.
+    unsafe { l.list.IASetIndexBuffer(Some(&raw const view)) };
+}
+
+fn vertex_buffers(l: &mut NovaList, start: u32, count: u32, views: Option<&[VertexView]>) {
+    let host: Vec<D3D12_VERTEX_BUFFER_VIEW> = match views {
+        Some(v) => v
+            .iter()
+            .map(|v| match crate::mem::gpu_address(v.address) {
+                Some((va, room)) => D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: va,
+                    SizeInBytes: u64::from(v.size).min(room) as u32,
+                    StrideInBytes: v.stride,
+                },
+                None => D3D12_VERTEX_BUFFER_VIEW::default(),
+            })
+            .collect(),
+        None => vec![D3D12_VERTEX_BUFFER_VIEW::default(); count as usize],
+    };
+    // SAFETY: an open list.
+    unsafe { l.list.IASetVertexBuffers(start, Some(&host)) };
+}
+
+fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option<TargetRecord>) {
+    // (VIctory binds targets with no barrier of their own: the textures are moved where the list wants them,
+    // states.rs.)
+    let mut handles: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::new();
+    l.draw.colour.clear();
+    for t in targets.iter().filter_map(|t| t.as_ref()) {
+        let Some((h, tex)) = crate::present::rtv_of(t) else {
+            continue;
+        };
+        handles.push(h);
+        l.states.want(&l.list, &tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        l.draw.colour.push(tex);
+    }
+    let new_depth = depth.as_ref().and_then(dsv_of);
+    if let Some((_, t, state)) = &new_depth {
+        l.states.want(&l.list, t, *state);
+    }
+    l.draw.depth = new_depth.as_ref().map(|(_, t, _)| t.clone());
+    let dsv = new_depth.as_ref().map(|(h, _, _)| *h);
+    // SAFETY: an open list; our slots.
+    unsafe {
+        l.list.OMSetRenderTargets(
+            handles.len() as u32,
+            (!handles.is_empty()).then_some(handles.as_ptr()),
+            false,
+            dsv.as_ref().map(|h| h as *const _),
+        )
+    };
+}
+
+/// The host value of a user-data dword the host computes.
+fn host_word(root: &Root, kind: u32, slot: u8, dword: u32) -> u32 {
+    let view = root.views.get(usize::from(slot)).copied().unwrap_or(0);
+    let _ = dword;
+    match kind {
+        USER_MEMORY_BASE => crate::pso::VIEW_HEAP.get().map_or(999_999, |v| v.0 - 1),
+        USER_DISPATCH_THREADS_X => 0,
+        USER_ROOT_ADDRESS => view as u32,
+        k if k == USER_ROOT_ADDRESS + 1 => (view >> 32) as u32,
+        // Root views are root descriptors at the title's address exactly: no bias.
+        USER_VIEW_BIAS => 0,
+        // shortcut: the address of a buffer view in a table is not looked up yet.
+        k if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => 0,
+        _ => 0,
+    }
+}
+
+/// The byte offset of a table's first descriptor in its heap, in the console's units.
+fn table_offset(handle: u64) -> u32 {
+    let Some((heap, index)) = nova_d3d12x::heap::locate(handle) else {
+        return 0;
+    };
+    // SAFETY: one of our heaps.
+    let kind = unsafe { (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind };
+    index.wrapping_mul(nova_d3d12x::heap::increment(kind).unwrap_or(32))
+}
+
+/// Sets the pipeline, root signature, heaps, user data and root views for a draw (`compute`: a dispatch); false:
+/// the draw is left out.
+fn bind(l: &mut NovaList, compute: bool) -> bool {
+    let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
+        COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
+        return false;
+    };
+    if hp.compute != compute || (!compute && hp.stages.first().is_some_and(|s| s.shader.stage == "mesh")) || (!compute && !l.draw.viewports)
+    {
+        COUNTS[5].fetch_add(1, Relaxed);
+        return false;
+    }
+    set_common(l, hp, compute)
+}
+
+fn bind_mesh(l: &mut NovaList) -> bool {
+    let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
+        COUNTS[1].fetch_add(1, Relaxed);
+        return false;
+    };
+    if hp.compute || !hp.stages.first().is_some_and(|s| s.shader.stage == "mesh") || !l.draw.viewports {
+        COUNTS[5].fetch_add(1, Relaxed);
+        return false;
+    }
+    set_common(l, hp, false)
+}
+
+fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) -> bool {
+    let Some((_, zero)) = zeros() else {
+        return false;
+    };
+    // SAFETY (all): an open list; live host objects.
+    unsafe {
+        if l.draw.set_pipeline != l.draw.pipeline {
+            l.list.SetPipelineState(&hp.pso);
+            if compute {
+                l.list.SetComputeRootSignature(&hp.root);
+            } else {
+                l.list.SetGraphicsRootSignature(&hp.root);
+            }
+            l.draw.set_pipeline = l.draw.pipeline;
+        }
+        if l.draw.set_heaps != l.draw.heaps {
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = l
+                .draw
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .filter_map(|&h| crate::descriptor::visible_of(h as This))
+                .map(Some)
+                .collect();
+            if !heaps.is_empty() {
+                l.list.SetDescriptorHeaps(&heaps);
+            }
+            l.draw.set_heaps = l.draw.heaps;
+            // (SetDescriptorHeaps after the root signature: the root must be set again on the next draw.)
+            l.draw.set_pipeline = 0;
+            if compute {
+                l.list.SetComputeRootSignature(&hp.root);
+            } else {
+                l.list.SetGraphicsRootSignature(&hp.root);
+            }
+            l.list.SetPipelineState(&hp.pso);
+            l.draw.set_pipeline = l.draw.pipeline;
+        }
+        let root = &l.draw.roots[root_of(compute)];
+        for stage in &hp.stages {
+            let Some(t) = crate::pso::translated(&stage.shader) else {
+                continue;
+            };
+            // The slots the program reads, brought in from where their views were made (the title fills its tables
+            // by copying descriptors itself: descriptor.rs `ensure`).
+            for u in &t.used {
+                if !matches!(u.root, RootType::Table) {
+                    continue;
+                }
+                let Some(&handle) = root.tables.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
+                    // SAFETY: one of our heaps.
+                    let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
+                    let dwords = if kind == 1 { 4 } else { 8 };
+                    let n = if u.stride > 0 { 8 } else { 1 };
+                    crate::descriptor::ensure(heap, index + u.table_offset_dwords / dwords, n);
+                }
+            }
+            if let Some((param, n)) = stage.user_data {
+                let mut words = vec![0u32; n as usize];
+                for u in &t.host.user_data {
+                    let s = usize::from(u.slot);
+                    let value = match u.root {
+                        RootType::Constants => root.constants.get(s).and_then(|c| c.get(u.dword as usize)).copied().unwrap_or(0),
+                        RootType::Table => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                        RootType::Descriptor => {
+                            let a = root.views.get(s).copied().unwrap_or(0);
+                            if u.dword == 0 { a as u32 } else { (a >> 32) as u32 }
+                        }
+                        RootType::Other(kind) => host_word(root, kind, u.slot, u.dword),
+                        _ => 0,
+                    };
+                    if let Some(w) = words.get_mut(u.index as usize) {
+                        *w = value;
+                    }
+                }
+                if compute {
+                    l.list.SetComputeRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
+                } else {
+                    l.list.SetGraphicsRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
+                }
+            }
+            for (list, kind) in [(&stage.root_cbvs, RootView::Constants), (&stage.root_srvs, RootView::Resource), (&stage.root_uavs, RootView::Unordered)] {
+                for &(slot, param) in list {
+                    let ours = matches!(slot, SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY | SLOT_FAULTS);
+                    let strides = matches!(slot, SLOT_STRIDES | SLOT_TABLE_STRIDES);
+                    let va = if strides {
+                        // The bound view heap's table of buffer strides (descriptor.rs): without it every buffer the
+                        // shader picks from the heap by index read its element 0 (stride 0).
+                        crate::descriptor::strides_of(l.draw.heaps[0] as This).unwrap_or(zero)
+                    } else if ours {
+                        zero
+                    } else {
+                        let a = root.views.get(usize::from(slot)).copied().unwrap_or(0);
+                        match crate::mem::gpu_address(a) {
+                            Some((va, _)) if a != 0 => va,
+                            _ => {
+                                COUNTS[6].fetch_add(1, Relaxed);
+                                zero
+                            }
+                        }
+                    };
+                    match (kind, compute) {
+                        (RootView::Constants, false) => l.list.SetGraphicsRootConstantBufferView(param, va),
+                        (RootView::Constants, true) => l.list.SetComputeRootConstantBufferView(param, va),
+                        (RootView::Resource, false) => l.list.SetGraphicsRootShaderResourceView(param, va),
+                        (RootView::Resource, true) => l.list.SetComputeRootShaderResourceView(param, va),
+                        (RootView::Unordered, false) => l.list.SetGraphicsRootUnorderedAccessView(param, va),
+                        (RootView::Unordered, true) => l.list.SetComputeRootUnorderedAccessView(param, va),
+                    }
+                }
+            }
+        }
+    }
+    true
+}

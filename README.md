@@ -1,0 +1,152 @@
+# Nova
+
+Nova is an experimental Direct3D 12.X layer for running Xbox Series (GDK) titles on Windows PCs with Direct3D 12. It
+is a personal research project: it is incomplete, it does not render a correct image yet, and it is not meant for
+general use.
+
+It is not a fork. The memory model and the D3D12.X layer (devices, queues, command lists, descriptors, pipelines,
+textures, presentation) are written from scratch around a different architecture. Several parts are reused from, or
+were inspired by, [VIctory](https://github.com/Marvisak/VIctory) and [xcl](https://github.com/xcl-dev/xcl) (see
+Credits).
+
+## Why a third approach
+
+Every PC layer for these titles has to bridge the console's unified memory and the PC's split CPU/GPU memory.
+VIctory bridges it with copies (shadows) plus change detection; xcl lets the GPU read system RAM. Nova chooses where
+each allocation lives when it is reserved, from the class the title itself declares (page protection, coherence,
+write-combining):
+
+| Declared class | Where it lives in Nova | CPU to GPU |
+|---|---|---|
+| Write-combined, GPU read-only or read-write | CPU-mapped video memory (GPU upload heap, ReBAR) | direct writes, no copy, no detection |
+| GPU-only | reserved resource plus tile mappings | CopyPageMappings becomes UpdateTileMappings on the queue |
+| Physical page pools | video memory heaps (plus a CPU view if the title writes them) | direct |
+| CPU-cached, read by the CPU | system memory the GPU reads (custom write-back heap) | direct |
+| CPU only | ordinary memory | none |
+
+Physical pages are numbered as the console does (4 KB frames, 64 KB pages), and the CPU window that aliases the
+graphics window is built from pagefile sections with per-page views.
+
+## What this buys compared to VIctory and xcl
+
+The two existing approaches each pay a cost that grows with what the title does every frame:
+
+- **VIctory (copies plus change detection)**: before each submission it has to find out what the title wrote (write
+  watching, hashing physical-page views) and copy it to the GPU's copies. In our profiling of VIctory on this title,
+  that machinery, not the GPU, was what its submission thread spent most of each frame on, tens of milliseconds.
+- **xcl (the GPU reads system RAM)**: no detection, but the GPU reads hot data across PCIe. xcl's own README reports
+  about 5 fps in the 3D world of a newer retail title.
+
+Nova removes both costs by placing memory where its declared use says it belongs:
+
+- **No change detection and no per-frame copies** for graphics memory: the CPU writes where the GPU reads, as on the
+  console. Measured: with draws, dispatches and mesh shaders running in gameplay, Nova's submission costs about 1 ms
+  of CPU per frame (asynchronous, fence-based; it was about 14 ms while it still waited for the GPU).
+- **No CPU reads of video memory**: memory the title reads back with the CPU lives in cached system memory the GPU
+  can read. Measured: moving those regions out of video memory took gameplay from about 12 to 30 fps (the frame cap).
+- **Descriptors slot for slot**: each title heap has a host heap with the same indices, so translated shaders index it
+  directly; per draw, only the slots its shaders read that the title filled by copying are looked at.
+- **Textures detiled on the GPU** from the title's memory, triggered by the writes that fill them (DirectStorage),
+  instead of being watched and re-uploaded.
+- **Warm starts**: translated shaders and compiled pipelines are kept on disk; on a second run 718 pipelines came from
+  the library and compile time dropped from about 1,400 to 280 CPU seconds.
+
+What this does not prove yet: these are CPU-side and memory-side gains, measured on one machine (an NVIDIA GPU on Windows;
+nothing has been tested on AMD or Intel yet) with a 30 fps cap and an incomplete frame. How the whole frame performs on the GPU can only be measured once Nova renders it correctly.
+(For Linux and AMD, the VIctory-xmem fork maps the title's memory straight into the GPU through a patched RADV driver
+and reports about 44 fps at 1080p; Nova aims at the same effect on Windows with stock drivers.)
+
+## Status
+
+Tested only on Windows with an NVIDIA GPU. AMD and Intel GPUs are untested.
+
+Working: memory (aliasing, 40-bit address limit, CPU-read placement), DirectStorage writes, asynchronous submission
+with fences, descriptor heaps mirrored on the host (including descriptors the title copies itself, found by a tag left
+in each slot), shader translation through victory-shader with a disk cache, pipelines with a D3D12 pipeline library on
+disk, draws, dispatches and mesh dispatches, 256-byte-aligned copies of the title's constant buffers, placed textures
+detiled on the GPU, two-plane presentation.
+
+Not yet: a correct image, ExecuteIndirect, depth views, textures written by the CPU or by GPU copies, raytracing,
+GDS. See `docs/`.
+
+## Where it stands (2026-11-30)
+
+The whole path from the title's command lists to the screen runs on the GPU without device losses as long as one
+compute pipeline is left out (see below). A forced clear color (`NOVA_CLEAR_TEST=1`) reaches the window, and the first
+title content appeared: whole frames of the interface plane drawn by the title's own pass (solid green frames in the
+menu). The screen is still black otherwise. In order of what was found last:
+
+1. **Descriptors the title copies itself.** The title fills its per-frame descriptor tables by copying the 32-byte
+   slots with its own memory copies. Every view made through the API now leaves a tag in its slot, and before each
+   draw or dispatch the slots its shaders read (from the console program's used-resource list) are brought into the
+   host heap from where the view was made. This is what made the first pixels appear.
+2. **A compute pipeline that never finishes** (`339ca8f420103222`): found with DRED plus a marker naming the pipeline
+   before every draw and dispatch (`NOVA_DRED=1`). It is a small shader (one table, four constants, the strides
+   table); skipped with `NOVA_SKIP=339ca8f420103222`, nothing else hangs. FSR4's network also hangs the GPU; the
+   title's own temporal pass (`VICTORY_RENDERER_TEMPORAL=1`, a VIctory option) replaces it.
+3. **Loading is very slow** (down to 1 fps): tens of thousands of detiles, each making its own staging and table
+   buffers.
+
+Diagnostics built in: per-target pixel probes every 150 frames (`nova probe` in the log), where each frame's draws
+went and the two present planes, why views were left null, what each slot of a draw's tables holds, and the first
+draws' state.
+
+## Possible next steps
+
+1. Loading speed: pooled staging and table buffers, batched detiles, no detile of levels no view uses.
+2. Depth views: placed views of depth textures are still null (about 200,000 in a run); lighting, shadows and the
+   final composition read depth. They need typeless host depth textures.
+3. ExecuteIndirect: about 2,300 per frame in gameplay are dropped; much of the world's geometry.
+4. Textures written by the CPU (video frames) or by GPU copies: today they are detiled once, then only after
+   DirectStorage writes.
+5. The hanging compute pipeline: why its loop does not end (data it reads that is still wrong or missing).
+6. Shaders that index the whole heap by a computed index (`root_indexed_views`, the memory directory `SLOT_MEMORY`):
+   VIctory sweeps the heap for those.
+7. Texture states beyond render targets and depth (shader resource and unordered access uses), FSR4 translation,
+   raytracing, GDS.
+
+## Layout
+
+- `crates/nova-mem`: memory classes and regions.
+- `crates/nova-gpu`: the console's memory and queue model over an abstract host.
+- `crates/nova-d3d12x`: the D3D12.X objects the title calls (method tables, lists, descriptors, pipelines).
+- `crates/nova-host`: the Windows back end (D3D12 device, host lists, descriptors, pipelines, textures, present).
+- `bench`: stand-alone Windows benchmarks of the memory hypotheses.
+- `docs`: design notes (in Portuguese).
+
+## Building
+
+Nova is not a stand-alone program. It is used as the renderer of a VIctory build, which provides the loader and the
+HLE runtime. `nova-host` and `nova-d3d12x` expect a VIctory checkout next to this repository (`../VIctory`), for
+`victory-shader` and `victory-formats`. You need your own legally obtained game files; none are included here.
+
+## Copyright and license
+
+Copyright (C) 2026 ImperialSpy (https://github.com/ImperialSpy).
+
+Nova is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+It is distributed WITHOUT ANY WARRANTY; see `LICENSE`.
+
+Additional term under section 7(b) of the GPL: redistributions and modified versions must preserve this copyright
+notice and the attribution "Nova by ImperialSpy (https://github.com/ImperialSpy/Nova)" in their documentation or
+about notices.
+
+## Credits
+
+Nova is licensed under the GNU General Public License v3.0 or later (see `LICENSE`), as are the projects it builds on.
+
+- **VIctory** (https://github.com/Marvisak/VIctory), GPL-3.0-or-later, and its NVIDIA fork
+  **VIctory-NVIDIA** (https://github.com/trustno1-coder/VIctory-NVIDIA). Nova depends on VIctory's `victory-shader`
+  (RDNA2 to DXIL shader translator) and `victory-formats` (console texture layouts, after AMD's addrlib, MIT) and runs
+  inside VIctory's loader and HLE runtime. Ported or adapted from VIctory's `victory-gpu`: the shader cache entry
+  encoding and translator fingerprint, the console texture layout selection, the normalization of placed view
+  descriptions, the read-only depth view state, the console topology mapping, the rectangle-list geometry stage, the
+  descriptor tag idea for descriptors titles copy themselves, and the root signature and binding model of translated
+  shaders.
+- **xcl** (https://github.com/xcl-dev/xcl), GPL-3.0-or-later, including the fork at https://github.com/dudenudem/xcl:
+  the idea of keeping compiled pipelines on disk and preparing the pipelines a title used in earlier runs.
+- AMD's address library (addrlib, MIT), through `victory-formats`.
+
+Xbox, DirectX and Direct3D are trademarks of Microsoft. This project is not affiliated with or endorsed by Microsoft
+or any game publisher, and it contains no SDK code, keys or game data.
