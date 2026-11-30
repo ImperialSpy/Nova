@@ -82,6 +82,8 @@ pub trait Backend: Sync + Send {
     fn forget_resource(&self, _resource: usize) {}
     /// A resource was made (the backend may note where its memory is).
     fn resource_made(&self, _resource: This) {}
+    /// CopyPageMappingsBatchX: maps 64 KiB page ranges from `pool` into GPU-only reserved regions (`(dest, &[(kind, start, count)])`).
+    fn copy_page_mappings(&self, _pool: u64, _batches: &[(u64, &[(u32, u32, u32)])]) {}
     /// SetEvent of a Win32 event handle (fences).
     fn set_event(&self, _event: usize) {}
     /// Runs `work` once the GPU has run everything submitted so far, in the order asked (fence values the title

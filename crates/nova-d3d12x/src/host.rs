@@ -68,6 +68,22 @@ pub enum RootView {
     Unordered,
 }
 
+/// D3D12_TEXTURE_COPY_LOCATION (48 bytes on both PC and console): `kind` 0 = SUBRESOURCE_INDEX (low 32 bits of
+/// `offset`), 1 = PLACED_FOOTPRINT (`offset`, `format`, `width`, `height`, `depth`, `row_pitch`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyLocation {
+    pub resource: This,
+    pub kind: u32,
+    pub offset: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+const _: () = assert!(size_of::<CopyLocation>() == 48);
+
 /// One recorded command. `compute`: the compute root (else graphics).
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
@@ -103,6 +119,10 @@ pub enum Command<'a> {
     /// A copy of title memory `len` bytes from `src` to `dst` (title addresses), done by the GPU at this point of the
     /// list, as on the console (CopyMemoryX, CopyBufferRegion, CopyResource of buffers).
     Copy { dst: u64, src: u64, len: u64 },
+    /// CopyTextureRegion / CopyTextureRegionX (buffer-to-texture or texture-to-texture).
+    CopyTexture { dst: CopyLocation, x: u32, y: u32, z: u32, src: CopyLocation, src_box: Option<[u32; 6]> },
+    /// CopyResource / CopyResourceX between textures (buffers use [`Command::Copy`]).
+    CopyResourceTex { dst: This, src: This },
     /// A barrier the nova does not decode further: every earlier write is done before what follows.
     Barrier,
 }

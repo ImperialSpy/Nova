@@ -78,6 +78,32 @@ struct Placed {
     /// The write it was last detiled after, and from which level (u32::MAX: never).
     detiled_after: u64,
     detiled_from: u32,
+    /// Sampled content hash of CPU-writable placed textures (video Y/UV, UI/fonts) so CPU updates re-detile.
+    cpu_hash: u64,
+}
+
+/// Fast sampled hash (~64 qwords spread across `len` bytes) of CPU-readable title memory to detect CPU texture writes
+/// (decoded video frames, UI/menu atlases) without scanning megabytes every view.
+fn sample_hash(address: u64, len: u64) -> Option<u64> {
+    if len == 0 || len > (16 << 20) || !nova_d3d12x::device::backend().cpu_reaches(address, len) {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (len / 64).max(8);
+    let mut off = 0u64;
+    // SAFETY: `cpu_reaches(address, len)` checked above.
+    unsafe {
+        while off + 8 <= len {
+            let w = (address.wrapping_add(off) as *const u64).read_unaligned();
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+            off += step;
+        }
+        if len >= 8 {
+            let last = (address.wrapping_add(len - 8) as *const u64).read_unaligned();
+            h = (h ^ last).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(h)
 }
 
 // SAFETY: D3D12 objects are free-threaded; used under the map's lock.
@@ -264,6 +290,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
                 pages,
                 detiled_after: 0,
                 detiled_from: u32::MAX,
+                cpu_hash: 0,
             },
         );
     }
@@ -272,14 +299,20 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     if first >= p.mips {
         return false;
     }
-    // Detiled again if the view wants levels not detiled yet, or DirectStorage wrote its pages since.
+    // Detiled again if the view wants levels not detiled yet, DirectStorage wrote its pages since, or (for CPU-updated
+    // textures like video frames / UI) the sampled content hash changed.
     let writes = WRITES.load(Relaxed);
-    let written = writes > p.detiled_after && last_write(&p.pages) > p.detiled_after;
-    if first < p.detiled_from || written {
+    let ds_written = writes > p.detiled_after && last_write(&p.pages) > p.detiled_after;
+    let cpu_now = if p.pages.is_empty() { sample_hash(address, p.layout.size) } else { None };
+    let cpu_written = cpu_now.is_some_and(|h| h != p.cpu_hash);
+    if first < p.detiled_from || ds_written || cpu_written {
         let from = first.min(if p.detiled_from == u32::MAX { first } else { p.detiled_from });
         if queue(p, from) {
             p.detiled_from = from;
             p.detiled_after = writes;
+            if let Some(h) = cpu_now {
+                p.cpu_hash = h;
+            }
         }
     }
     // The view: the title's description in the host's terms.
@@ -397,8 +430,7 @@ pub fn alias_view(
     if address == 0 {
         return false;
     }
-    if !(2..=4).contains(&d.dimension) || d.flags & 0x2 != 0 {
-        // (Depth textures: a view of them needs a typeless host texture; not yet.)
+    if !(2..=4).contains(&d.dimension) || (unordered && d.flags & 0x2 != 0) {
         ALIASED[2].fetch_add(1, Relaxed);
         return false;
     }
@@ -474,20 +506,31 @@ pub fn alias_view(
         } else {
             let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
             std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40);
-            v.Format = DXGI_FORMAT(view_of(named, host) as i32);
+            let is_depth = td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+            let (fmt, plane) = if is_depth {
+                let Some(dp) = nova_d3d12x::format::depth_srv_of(host, named) else {
+                    ALIASED[2].fetch_add(1, Relaxed);
+                    return false;
+                };
+                dp
+            } else {
+                (view_of(named, host), 0)
+            };
+            v.Format = DXGI_FORMAT(fmt as i32);
             v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             let ok = match dimension {
                 2 | 3 => fits(true, false, false),
                 4 => {
-                    v.Anonymous.Texture2D.PlaneSlice = 0;
-                    fits(false, true, false)
+                    v.Anonymous.Texture2D.PlaneSlice = plane;
+                    fits(false, true, false) && td.SampleDesc.Count <= 1
                 }
                 5 => {
-                    v.Anonymous.Texture2DArray.PlaneSlice = 0;
-                    fits(false, true, false)
+                    v.Anonymous.Texture2DArray.PlaneSlice = plane;
+                    fits(false, true, false) && td.SampleDesc.Count <= 1
                 }
+                6 | 7 => fits(false, true, false) && td.SampleDesc.Count > 1,
                 8 => fits(false, false, true),
-                9 | 10 => fits(false, true, false) && td.DepthOrArraySize % 6 == 0,
+                9 | 10 => fits(false, true, false) && td.DepthOrArraySize % 6 == 0 && plane == 0,
                 _ => false,
             };
             if !ok {
@@ -568,16 +611,29 @@ pub static CB_RESTARTS: AtomicU64 = AtomicU64::new(0);
 /// constant data of a table at each submission too (victory-gpu draw.rs `tables`). None: memory the GPU cannot read.
 /// shortcut: a constant buffer the GPU itself writes earlier in the same submission is copied before it does.
 pub fn constant_copy(address: u64, size: u32) -> Option<u64> {
-    constant_slice(address, size, true)
+    constant_slice(address, size, true, 256)
 }
 
 /// As [`constant_copy`] for a root constant buffer whose host address is not 256-aligned (D3D12 reads root CBVs from
 /// the address rounded down: every constant shifted): a slice for this draw.
 pub fn root_constant_copy(address: u64, size: u32) -> Option<u64> {
-    constant_slice(address, size, false)
+    constant_slice(address, size, false, 256)
 }
 
-fn constant_slice(address: u64, size: u32, persistent: bool) -> Option<u64> {
+/// An aligned copy in our ring for an unaligned structured or typed buffer SRV (e.g. R32G32B32_FLOAT 12-byte elements
+/// needing `align = 768 = lcm(256, 12)`): returns (ring resource, byte offset in ring).
+pub fn aligned_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64)> {
+    let align = align.max(256);
+    let aligned = u32::try_from(u64::from(size).next_multiple_of(align)).ok()?;
+    if aligned == 0 || u64::from(aligned) > (16 << 20) {
+        return None;
+    }
+    let gpu = constant_slice(address, aligned, true, align)?;
+    let (res, base) = ring()?;
+    Some((res.clone(), gpu - base))
+}
+
+fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Option<u64> {
     let (res, offset, room) = crate::mem::buffer_at(address)?;
     let (_, base) = ring()?;
     let size = u64::from(size);
@@ -588,10 +644,12 @@ fn constant_slice(address: u64, size: u32, persistent: bool) -> Option<u64> {
     let at = if persistent {
         let mut s = SLICES.lock().unwrap_or_else(|e| e.into_inner());
         let map = s.get_or_insert_with(HashMap::new);
-        if let Some(&at) = map.get(&(address, size)) {
+        if let Some(&at) = map.get(&(address, size))
+            && at % align == 0
+        {
             at
         } else {
-            let mut next = RING_NEXT.load(Relaxed);
+            let mut next = RING_NEXT.load(Relaxed).next_multiple_of(align);
             if next + size > PERSISTENT {
                 map.clear();
                 next = 0;
@@ -603,9 +661,12 @@ fn constant_slice(address: u64, size: u32, persistent: bool) -> Option<u64> {
         }
     } else {
         loop {
-            let now = TRANSIENT_NEXT.load(Relaxed);
-            let start = if now + size > RING { PERSISTENT } else { now };
-            if TRANSIENT_NEXT.compare_exchange(now, start + size, Relaxed, Relaxed).is_ok() {
+            let now = RING_NEXT.load(Relaxed);
+            let _ = now;
+            let cur = TRANSIENT_NEXT.load(Relaxed);
+            let aligned = cur.next_multiple_of(align);
+            let start = if aligned + size > RING { PERSISTENT.next_multiple_of(align) } else { aligned };
+            if TRANSIENT_NEXT.compare_exchange(cur, start + size, Relaxed, Relaxed).is_ok() {
                 break start;
             }
         }

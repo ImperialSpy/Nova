@@ -16,7 +16,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use nova_d3d12x::host::{Command, IndexView, Rect, RootView, TargetRecord, VertexView, Viewport};
+use nova_d3d12x::host::{Command, CopyLocation, IndexView, Rect, RootView, TargetRecord, VertexView, Viewport};
 use nova_d3d12x::object::This;
 use victory_shader::RootType;
 use victory_shader::emit::{
@@ -418,6 +418,8 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::Copy { dst, src, len } => copy(l, dst, src, len),
+        Command::CopyTexture { dst, x, y, z, src, src_box } => copy_texture(l, dst, x, y, z, src, src_box),
+        Command::CopyResourceTex { dst, src } => copy_resource_tex(l, dst, src),
         Command::Barrier => {
             let b = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -429,6 +431,256 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         }
         Command::RootSignature { .. } => {}
     }
+}
+
+/// Texture copies run on the GPU: buffer-to-texture (uploads, video, UI), texture-to-texture, and dropped.
+pub static TEX_COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+const UPLOAD_RING: u64 = 64 << 20;
+static UPLOAD_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn upload_ring() -> Option<(&'static ID3D12Resource, usize)> {
+    static U: OnceLock<Option<(ID3D12Resource, usize)>> = OnceLock::new();
+    U.get_or_init(|| {
+        let g = gpu()?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: UPLOAD_RING,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        let _va = crate::mem::driver_allocates();
+        // SAFETY: plain upload buffer creation, mapped for the process's life.
+        unsafe {
+            g.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut r,
+                )
+                .ok()?;
+            let r = r?;
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut ptr)).ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            Some((r, ptr as usize))
+        }
+    })
+    .as_ref()
+    .map(|(r, p)| (r, *p))
+}
+
+fn subresource_count(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let mips = u32::from(d.MipLevels.max(1));
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
+    mips.saturating_mul(slices)
+}
+
+fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src: CopyLocation, src_box: Option<[u32; 6]>) {
+    let b = src_box.map(|v| D3D12_BOX { left: v[0], top: v[1], front: v[2], right: v[3], bottom: v[4], back: v[5] });
+    let box_ptr = b.as_ref().map(|v| v as *const D3D12_BOX);
+    // Buffer (PLACED_FOOTPRINT = 1) -> Texture (SUBRESOURCE_INDEX = 0): video frames, UI/fonts, CPU uploads.
+    if src.kind == 1 && dst.kind == 0 {
+        let Some(dst_tex) = crate::present::texture_of(dst.resource) else {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        };
+        // SAFETY: a live host texture.
+        let td = unsafe { dst_tex.GetDesc() };
+        let dst_sub = dst.offset as u32;
+        if dst_sub >= subresource_count(&td) || src.resource.is_null() || src.width == 0 || src.height == 0 {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        }
+        // SAFETY: one of our resource objects.
+        let sr = unsafe { &*src.resource.cast::<nova_d3d12x::resource::Resource>() };
+        if sr.desc.dimension != 1 {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        }
+        let Some(src_addr) = sr.address().checked_add(src.offset) else {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let fmt = if src.format != 0 { nova_d3d12x::format::pc_format(src.format) } else { td.Format.0 as u32 };
+        let Some((eb, block)) = nova_d3d12x::resource::element(fmt) else {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let block = block.max(1) as u32;
+        let depth = src.depth.max(1);
+        let rows = u64::from(src.height.div_ceil(block));
+        let row_bytes = u64::from(src.width.div_ceil(block)) * eb;
+        let src_pitch = u64::from(src.row_pitch);
+        let src_total = src_pitch.saturating_mul(rows).saturating_mul(u64::from(depth));
+        if src_pitch < row_bytes || src_total == 0 {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        }
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(&dst_tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
+        };
+        // Repack through our 512/256-aligned upload ring when the CPU can read the source (handles console pitches).
+        let m = nova_d3d12x::device::backend();
+        if m.cpu_reaches(src_addr, src_total)
+            && let Some((up_buf, up_base)) = upload_ring()
+        {
+            let dst_pitch = src_pitch.max(row_bytes).next_multiple_of(256);
+            let total = dst_pitch.saturating_mul(rows).saturating_mul(u64::from(depth)).next_multiple_of(512);
+            if total <= UPLOAD_RING / 2 && let Ok(dst_pitch_u32) = u32::try_from(dst_pitch) {
+                let at = loop {
+                    let now = UPLOAD_NEXT.load(Relaxed);
+                    let start = if now + total > UPLOAD_RING { 0 } else { now };
+                    if UPLOAD_NEXT.compare_exchange(now, start + total, Relaxed, Relaxed).is_ok() {
+                        break start;
+                    }
+                };
+                // SAFETY: `cpu_reaches` checked `src_total` bytes at `src_addr`; `at + total <= UPLOAD_RING`.
+                unsafe {
+                    let dst_ptr = (up_base as *mut u8).add(at as usize);
+                    let src_ptr = src_addr as *const u8;
+                    for r in 0..(rows * u64::from(depth)) {
+                        std::ptr::copy_nonoverlapping(src_ptr.add((r * src_pitch) as usize), dst_ptr.add((r * dst_pitch) as usize), row_bytes as usize);
+                    }
+                }
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(up_buf) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: at,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT(fmt as i32),
+                                Width: src.width,
+                                Height: src.height,
+                                Depth: depth,
+                                RowPitch: dst_pitch_u32,
+                            },
+                        },
+                    },
+                };
+                l.states.want(&l.list, &dst_tex, D3D12_RESOURCE_STATE_COPY_DEST);
+                // SAFETY: an open list; live host resources; 512/256-aligned footprint inside upload ring.
+                unsafe { l.list.CopyTextureRegion(&dst_loc, x, y, z, &src_loc, box_ptr) };
+                l.held.push(dst_tex);
+                l.work = true;
+                TEX_COPIES[0].fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        // Fallback: direct from GPU buffer if already 512/256 aligned.
+        if let Some((buf, off, room)) = crate::mem::buffer_at(src_addr)
+            && off % 512 == 0
+            && src_pitch % 256 == 0
+            && src_total <= room
+        {
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&buf) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: off,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT(fmt as i32),
+                            Width: src.width,
+                            Height: src.height,
+                            Depth: depth,
+                            RowPitch: src.row_pitch,
+                        },
+                    },
+                },
+            };
+            l.states.want(&l.list, &dst_tex, D3D12_RESOURCE_STATE_COPY_DEST);
+            // SAFETY: an open list; aligned GPU buffer and live host texture.
+            unsafe { l.list.CopyTextureRegion(&dst_loc, x, y, z, &src_loc, box_ptr) };
+            l.held.push(dst_tex);
+            l.work = true;
+            TEX_COPIES[0].fetch_add(1, Relaxed);
+            return;
+        }
+        TEX_COPIES[2].fetch_add(1, Relaxed);
+        return;
+    }
+    // Texture (SUBRESOURCE_INDEX = 0) -> Texture (SUBRESOURCE_INDEX = 0).
+    if src.kind == 0 && dst.kind == 0 {
+        let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst.resource), crate::present::texture_of(src.resource)) else {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let (dst_sub, src_sub) = (dst.offset as u32, src.offset as u32);
+        if dst_tex == src_tex && dst_sub == src_sub {
+            return;
+        }
+        // SAFETY: live host textures.
+        let (dd, sd) = unsafe { (dst_tex.GetDesc(), src_tex.GetDesc()) };
+        if dst_sub >= subresource_count(&dd) || src_sub >= subresource_count(&sd) || dd.SampleDesc.Count != sd.SampleDesc.Count {
+            TEX_COPIES[2].fetch_add(1, Relaxed);
+            return;
+        }
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&dst_tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&src_tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+        };
+        l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        l.states.want(&l.list, &dst_tex, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an open list; live host textures in COPY_SOURCE/COPY_DEST.
+        unsafe { l.list.CopyTextureRegion(&dst_loc, x, y, z, &src_loc, box_ptr) };
+        l.held.push(src_tex);
+        l.held.push(dst_tex);
+        l.work = true;
+        TEX_COPIES[1].fetch_add(1, Relaxed);
+        return;
+    }
+    TEX_COPIES[2].fetch_add(1, Relaxed);
+}
+
+fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
+    let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst), crate::present::texture_of(src)) else {
+        TEX_COPIES[2].fetch_add(1, Relaxed);
+        return;
+    };
+    if dst_tex == src_tex {
+        return;
+    }
+    // SAFETY: live host textures.
+    let (dd, sd) = unsafe { (dst_tex.GetDesc(), src_tex.GetDesc()) };
+    if dd.Dimension != sd.Dimension
+        || dd.Width != sd.Width
+        || dd.Height != sd.Height
+        || dd.DepthOrArraySize != sd.DepthOrArraySize
+        || dd.MipLevels != sd.MipLevels
+        || dd.SampleDesc.Count != sd.SampleDesc.Count
+    {
+        TEX_COPIES[2].fetch_add(1, Relaxed);
+        return;
+    }
+    l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l.states.want(&l.list, &dst_tex, D3D12_RESOURCE_STATE_COPY_DEST);
+    // SAFETY: an open list; matching host textures in COPY_SOURCE/COPY_DEST.
+    unsafe { l.list.CopyResource(&dst_tex, &src_tex) };
+    l.held.push(src_tex);
+    l.held.push(dst_tex);
+    l.work = true;
+    TEX_COPIES[1].fetch_add(1, Relaxed);
 }
 
 /// Title memory copies done by the GPU, those it could not (nothing the GPU reads, overlap in one buffer) done on the
@@ -935,13 +1187,49 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             let Some(t) = crate::pso::translated(&stage.shader) else {
                 continue;
             };
+            // Check whether any descriptor table used by this stage lies past the 1M visible heap cap and needs
+            // relocation into the dynamic ring (fixes hangs like compute 2cd36caebbbb63b7).
+            let mut relocated = [None::<u32>; SLOTS];
+            let mut table_spans = [0u32; SLOTS];
+            for u in &t.used {
+                if !matches!(u.root, RootType::Table) {
+                    continue;
+                }
+                let s = usize::from(u.slot);
+                let Some(&handle) = root.tables.get(s) else {
+                    continue;
+                };
+                if let Some((heap, _)) = nova_d3d12x::heap::locate(handle) {
+                    // SAFETY: one of our heaps.
+                    let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
+                    let dwords = if kind == 1 { 4 } else { 8 };
+                    let n = if u.stride > 0 { 8 } else { 1 };
+                    let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
+                    table_spans[s] = table_spans[s].max(end);
+                }
+            }
+            for s in 0..SLOTS {
+                let span = table_spans[s];
+                if span == 0 {
+                    continue;
+                }
+                if let Some((heap, index)) = nova_d3d12x::heap::locate(root.tables[s]) {
+                    if let Some(new_idx) = crate::descriptor::relocate_table(heap, index, span) {
+                        relocated[s] = Some(new_idx);
+                    }
+                }
+            }
             // The slots the program reads, brought in from where their views were made (the title fills its tables
             // by copying descriptors itself: descriptor.rs `ensure`).
             for u in &t.used {
                 if !matches!(u.root, RootType::Table) {
                     continue;
                 }
-                let Some(&handle) = root.tables.get(usize::from(u.slot)) else {
+                let s = usize::from(u.slot);
+                if relocated[s].is_some() {
+                    continue;
+                }
+                let Some(&handle) = root.tables.get(s) else {
                     continue;
                 };
                 if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
@@ -985,7 +1273,10 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     let s = usize::from(u.slot);
                     let value = match u.root {
                         RootType::Constants => root.constants.get(s).and_then(|c| c.get(u.dword as usize)).copied().unwrap_or(0),
-                        RootType::Table => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                        RootType::Table => match relocated.get(s).copied().flatten() {
+                            Some(new_idx) => new_idx.wrapping_mul(32),
+                            None => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                        },
                         RootType::Descriptor => {
                             let a = root.views.get(s).copied().unwrap_or(0);
                             if u.dword == 0 { a as u32 } else { (a >> 32) as u32 }

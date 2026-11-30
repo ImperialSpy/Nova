@@ -273,7 +273,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 
 // ---------- state and work ----------
 
-use crate::host::{Command, IndexView, Rect, RootView, VertexView, Viewport};
+use crate::host::{Command, CopyLocation, IndexView, Rect, RootView, VertexView, Viewport};
 
 fn record(this: This, c: Command<'_>) {
     if let Some(h) = host_of(this).as_mut() {
@@ -468,17 +468,48 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_off: u64, src: 
         _ => count(6),
     }
 }
-/// CopyResource(dst, src) (and CopyResourceX with flags): buffers here; textures not yet.
+/// CopyResource(dst, src) (and CopyResourceX with flags): buffers via Copy, textures via CopyResourceTex.
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (buffer_at(dst), buffer_at(src)) {
         (Some((d, dl)), Some((s, sl))) => gpu_copy(this, d, s, dl.min(sl)),
+        (None, None) if !dst.is_null() && !src.is_null() => record(this, Command::CopyResourceTex { dst, src }),
         _ => count(6),
     }
 }
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
     copy_resource(this, dst, src);
 }
-/// Texture copies (CopyTextureRegion, its X form, ResolveSubresource, CopyTiles): not yet (counted).
+/// CopyTextureRegion(dst, x, y, z, src, src_box) (and CopyTextureRegionX with flags).
+extern "system" fn copy_texture_region(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    src_box: *const [u32; 6],
+) {
+    // SAFETY: the title passes both locations and an optional box (null tolerated).
+    let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+        count(6);
+        return;
+    };
+    let src_box = unsafe { src_box.as_ref() }.copied();
+    record(this, Command::CopyTexture { dst, x, y, z, src, src_box });
+}
+extern "system" fn copy_texture_region_x(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    src_box: *const [u32; 6],
+    _flags: u32,
+) {
+    copy_texture_region(this, dst, x, y, z, src, src_box);
+}
+/// Other texture copies (ResolveSubresource, CopyTiles): not yet (counted).
 extern "system" fn copy_not_yet(_: This) {
     count(6);
 }
@@ -540,9 +571,9 @@ const METHODS: [(usize, *const ()); 68] = [
     (12, draw as *const ()),              // 0x60
     (13, draw_indexed as *const ()),      // 0x68
     (14, dispatch as *const ()),          // 0x70
-    (15, copy_buffer_region as *const ()), // 0x78
-    (16, copy_not_yet as *const ()),      // 0x80 CopyTextureRegion
-    (17, copy_resource as *const ()),     // 0x88
+    (15, copy_buffer_region as *const ()),  // 0x78
+    (16, copy_texture_region as *const ()), // 0x80 CopyTextureRegion
+    (17, copy_resource as *const ()),       // 0x88
     (18, copy_not_yet as *const ()),      // 0x90 CopyTiles
     (19, copy_not_yet as *const ()),      // 0x98 ResolveSubresource
     (20, topology as *const ()),          // 0xa0
@@ -593,8 +624,8 @@ const METHODS: [(usize, *const ()); 68] = [
     (72, ignored as *const ()),           // 0x240 wait value, 64 bits
     (73, ignored as *const ()),           // 0x248 pixel shader depth order
     (78, dispatch_x as *const ()),        // 0x270
-    (83, copy_not_yet as *const ()),      // 0x298 CopyTextureRegionX
-    (84, copy_resource_x as *const ()),   // 0x2a0
+    (83, copy_texture_region_x as *const ()), // 0x298 CopyTextureRegionX
+    (84, copy_resource_x as *const ()),       // 0x2a0
     (98, dispatch_mesh_x as *const ()),   // 0x310 DispatchMeshX
     (99, ignored as *const ()),           // 0x318 driver hint
     (124, ignored as *const ()),          // 0x3e0 shading rate

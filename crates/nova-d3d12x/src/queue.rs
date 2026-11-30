@@ -135,12 +135,52 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
-/// CopyPageMappingsBatchX (stage 1: the GPU's page tables are not there yet).
-extern "system" fn copy_page_mappings() -> HRESULT {
+#[repr(C)]
+struct PageRange {
+    kind: u32,
+    start: u32,
+    count: u32,
+}
+
+#[repr(C)]
+struct PageBatch {
+    dest: u64,
+    count: u32,
+    ranges: *const PageRange,
+}
+
+/// CopyPageMappingsBatchX(count, batches, pool, pool_pages, flags): updates the GPU's page tables (UpdateTileMappings).
+extern "system" fn copy_page_mappings(
+    _: This,
+    count: u32,
+    batches: *const PageBatch,
+    pool: u64,
+    _pool_pages: u32,
+    _flags: u32,
+) -> HRESULT {
+    if count == 0 {
+        return S_OK;
+    }
+    if batches.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passes `count` batches, each pointing to `b.count` ranges.
+    let raw_batches = unsafe { std::slice::from_raw_parts(batches, count as usize) };
+    let mut owned: Vec<(u64, Vec<(u32, u32, u32)>)> = Vec::with_capacity(raw_batches.len());
+    for b in raw_batches {
+        if b.count == 0 || b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: as above.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        owned.push((b.dest, ranges.iter().map(|r| (r.kind, r.start, r.count)).collect()));
+    }
+    let refs: Vec<(u64, &[(u32, u32, u32)])> = owned.iter().map(|(d, r)| (*d, r.as_slice())).collect();
+    crate::device::backend().copy_page_mappings(pool, &refs);
     S_OK
 }
 
-/// What PresentX names for each plane (console ABI, 72 bytes): a token,
+/// What PresentX names for each plane (GDKX d3d12_xs.h D3D12XBOX_PRESENT_PLANE_PARAMETERS, 72 bytes): a token,
 /// `count` resources (the first is the image), the source rectangle of each, where it goes on the screen, colour
 /// space, the scaler's filter, extended descriptions, flags. Up to two planes (D3D12XBOX_PRESENT_PLANES_MAX).
 #[repr(C)]

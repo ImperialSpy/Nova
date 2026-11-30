@@ -20,12 +20,16 @@ use windows::Win32::System::Memory::{
 use crate::present::gpu;
 
 const TILE: u64 = 64 << 10;
+/// Maximum bytes per host reserved buffer slice (2 GiB, safely below D3D12's 4 GiB per-resource buffer view limit so
+/// views anywhere in the 16 GiB GPU-only reservation succeed).
+const RESERVED_SLICE: u64 = 2 << 30;
+const RESERVED_SLICE_TILES: u32 = (RESERVED_SLICE / TILE) as u32;
 
 enum Blk {
     /// A heap with a buffer over it; `ptr`: where the CPU maps it.
     Heap { _heap: ID3D12Heap, buf: ID3D12Resource, ptr: Option<*mut u8> },
-    /// A reserved buffer, and the CPU reservation holding the title's addresses.
-    Reserved { res: ID3D12Resource, va: *mut c_void },
+    /// Reserved buffer slices (each <= 2 GiB), and the CPU reservation holding the title's addresses.
+    Reserved { slices: Vec<ID3D12Resource>, va: *mut c_void },
     /// PC memory.
     Ram { va: *mut c_void },
     /// Address space for pages of pools (a placeholder, split into 64 KB pieces as pages are shown).
@@ -215,16 +219,25 @@ impl CardHost {
         })
     }
 
-    /// The host resource of a block and its GPU address.
-    fn resource(&self, id: BlockId) -> Option<(ID3D12Resource, u64)> {
-        let r = match self.blocks.get(&id)? {
-            Blk::Heap { buf, .. } => buf.clone(),
-            Blk::Reserved { res, .. } => res.clone(),
-            Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => return None,
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { r.GetGPUVirtualAddress() };
-        Some((r, gpu))
+    /// The host resource of a block at `offset`, its GPU base address, local offset in that resource, and bytes left
+    /// in the slice from `local_offset`.
+    fn resource_at(&self, id: BlockId, offset: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+        match self.blocks.get(&id)? {
+            Blk::Heap { buf, .. } => {
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                Some((buf.clone(), gpu, offset, u64::MAX))
+            }
+            Blk::Reserved { slices, .. } => {
+                let idx = (offset / RESERVED_SLICE) as usize;
+                let local = offset % RESERVED_SLICE;
+                let r = slices.get(idx)?.clone();
+                // SAFETY: a live reserved buffer slice.
+                let (gpu, width) = unsafe { (r.GetGPUVirtualAddress(), r.GetDesc().Width) };
+                Some((r, gpu, local, width.saturating_sub(local)))
+            }
+            Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
+        }
     }
 }
 
@@ -258,20 +271,26 @@ impl Host for CardHost {
     fn card_reserved(&mut self, at: Option<u64>, bytes: u64) -> Result<HostBlock, HostError> {
         let g = gpu().ok_or_else(|| HostError("no host device".into()))?;
         let bytes = bytes.next_multiple_of(TILE);
-        let mut res: Option<ID3D12Resource> = None;
         // SAFETY: plain creation; the reservation (no CPU access) is released in `release`.
         unsafe {
-            g.device
-                .CreateReservedResource(&buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut res)
-                .map_err(err)?;
-            let res = res.ok_or_else(|| HostError("no reserved buffer".into()))?;
+            let mut slices = Vec::new();
+            let mut rem = bytes;
+            while rem > 0 {
+                let len = rem.min(RESERVED_SLICE);
+                let mut res: Option<ID3D12Resource> = None;
+                g.device
+                    .CreateReservedResource(&buffer_desc(len), D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+                    .map_err(err)?;
+                slices.push(res.ok_or_else(|| HostError("no reserved buffer".into()))?);
+                rem -= len;
+            }
             let va = low_alloc(at, bytes, ws::MEM_RESERVE, ws::PAGE_NOACCESS);
             warn_high("a GPU-only reservation", va as u64);
             if va.is_null() {
                 return Err(HostError("no address space for a GPU-only reservation".into()));
             }
             let id = self.id();
-            self.blocks.insert(id, Blk::Reserved { res, va });
+            self.blocks.insert(id, Blk::Reserved { slices, va });
             Ok(HostBlock { id, at: va as u64, bytes })
         }
     }
@@ -422,34 +441,53 @@ impl Host for CardHost {
         let Some(g) = gpu() else {
             return;
         };
-        let Some(Blk::Reserved { res, .. }) = self.blocks.get(&reserved) else {
+        let Some(Blk::Reserved { slices, .. }) = self.blocks.get(&reserved) else {
             return;
         };
-        // One UpdateTileMappings per source heap (D3D12 takes one heap a call); null runs go with the first.
-        let mut by_heap: Vec<(BlockId, Vec<TileRun>)> = Vec::new();
-        let mut nulls: Vec<TileRun> = Vec::new();
-        for r in runs {
-            match r.src {
-                Some((b, _)) => match by_heap.iter_mut().find(|e| e.0 == b) {
-                    Some(e) => e.1.push(*r),
-                    None => by_heap.push((b, vec![*r])),
-                },
-                None => nulls.push(*r),
+        let slices: Vec<ID3D12Resource> = slices.clone();
+        // Split runs across 2 GiB slice boundaries, then group by (slice_idx, source heap).
+        let mut by_slice_heap: Vec<(usize, BlockId, Vec<TileRun>)> = Vec::new();
+        let mut nulls: Vec<(usize, TileRun)> = Vec::new();
+        for &r in runs {
+            let mut dest = r.dest;
+            let mut rem = r.count;
+            let mut src_off = 0u32;
+            while rem > 0 {
+                let sidx = (dest / RESERVED_SLICE_TILES) as usize;
+                if sidx >= slices.len() {
+                    break;
+                }
+                let local_dest = dest % RESERVED_SLICE_TILES;
+                let take = rem.min(RESERVED_SLICE_TILES - local_dest);
+                let part = TileRun {
+                    dest: local_dest,
+                    count: take,
+                    src: r.src.map(|(b, t)| (b, t + src_off)),
+                };
+                match part.src {
+                    Some((b, _)) => match by_slice_heap.iter_mut().find(|e| e.0 == sidx && e.1 == b) {
+                        Some(e) => e.2.push(part),
+                        None => by_slice_heap.push((sidx, b, vec![part])),
+                    },
+                    None => nulls.push((sidx, part)),
+                }
+                dest += take;
+                rem -= take;
+                src_off += take;
             }
         }
-        if by_heap.is_empty() && !nulls.is_empty() {
-            match self.blocks.iter().find(|(_, v)| matches!(v, Blk::Heap { .. })) {
-                Some((&b, _)) => by_heap.push((b, Vec::new())),
-                None => return,
+        for (sidx, part) in nulls {
+            if let Some(e) = by_slice_heap.iter_mut().find(|e| e.0 == sidx) {
+                e.2.push(part);
+            } else if let Some((&b, _)) = self.blocks.iter().find(|(_, v)| matches!(v, Blk::Heap { .. })) {
+                by_slice_heap.push((sidx, b, vec![part]));
             }
         }
-        if let Some(first) = by_heap.first_mut() {
-            first.1.extend(nulls);
-        }
-        for (b, rs) in &by_heap {
+        for (sidx, b, rs) in &by_slice_heap {
             let Some(Blk::Heap { _heap: heap, .. }) = self.blocks.get(b) else {
                 continue;
             };
+            let res = &slices[*sidx];
             let (mut coords, mut sizes, mut flags, mut starts, mut counts) = (vec![], vec![], vec![], vec![], vec![]);
             for r in rs {
                 coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: r.dest, Y: 0, Z: 0, Subresource: 0 });
@@ -467,7 +505,7 @@ impl Host for CardHost {
                 counts.push(r.count);
             }
             let n = rs.len() as u32;
-            // SAFETY: five arrays of `n`, alive for the call; regions inside the reserved buffer, ranges inside
+            // SAFETY: five arrays of `n`, alive for the call; regions inside the reserved buffer slice, ranges inside
             // the heap. On the queue the title's lists run on: in their order.
             unsafe {
                 g.queue.UpdateTileMappings(
@@ -634,8 +672,8 @@ pub fn region_of(at: u64) -> Option<(u64, u64, u32)> {
 pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
     with(|x| {
         let v = x.gpu_address(at).ok()?;
-        let (_, base) = x.host.resource(v.at.resource)?;
-        Some((base + v.at.offset, v.room))
+        let (_, base, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
+        Some((base + local, v.room.min(slice_room)))
     })
 }
 
@@ -644,9 +682,76 @@ pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
 pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
     with(|x| {
         let v = x.gpu_address(at).ok()?;
-        let (res, _) = x.host.resource(v.at.resource)?;
-        Some((res, v.at.offset, v.room))
+        let (res, _, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
+        Some((res, local, v.room.min(slice_room)))
     })
+}
+
+/// CopyPageMappingsBatchX: maps 64 KiB page ranges from `pool` into GPU-only reserved slices via UpdateTileMappings.
+pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
+    with(|x| {
+        for &(dest_va, ranges) in batches {
+            let Ok((block, first)) = x.reserved_tile(dest_va) else {
+                continue;
+            };
+            let mut runs: Vec<TileRun> = Vec::new();
+            let mut dest = first;
+            let push = |runs: &mut Vec<TileRun>, next: TileRun| {
+                if let Some(last) = runs.last_mut()
+                    && last.dest + last.count == next.dest
+                {
+                    let same = match (last.src, next.src) {
+                        (None, None) => true,
+                        (Some((lb, lt)), Some((nb, nt))) => lb == nb && lt + last.count == nt,
+                        _ => false,
+                    };
+                    if same {
+                        last.count += next.count;
+                        return;
+                    }
+                }
+                runs.push(next);
+            };
+            for &(kind, start, count) in ranges {
+                match kind {
+                    0 => {
+                        // INCREMENTING_PAGE_INDICES
+                        for k in 0..count {
+                            let va = pool.wrapping_add(u64::from(start + k) * TILE);
+                            if let Ok(src) = x.gpu_tile_for_cpu(va) {
+                                push(&mut runs, TileRun { dest: dest + k, count: 1, src: Some(src) });
+                            }
+                        }
+                        dest += count;
+                    }
+                    1 => {
+                        // CONSTANT_PAGE_INDEX
+                        let va = pool.wrapping_add(u64::from(start) * TILE);
+                        if let Ok(src) = x.gpu_tile_for_cpu(va) {
+                            for k in 0..count {
+                                push(&mut runs, TileRun { dest: dest + k, count: 1, src: Some(src) });
+                            }
+                        }
+                        dest += count;
+                    }
+                    2 => {
+                        // NULL_PAGES
+                        push(&mut runs, TileRun { dest, count, src: None });
+                        dest += count;
+                    }
+                    3 => {
+                        // SKIP_RANGE
+                        dest += count;
+                    }
+                    _ => {}
+                }
+            }
+            if !runs.is_empty() {
+                x.report.tile_runs += runs.len() as u64;
+                x.host.map_tiles(block, &runs);
+            }
+        }
+    });
 }
 
 /// For the log: the memory report.

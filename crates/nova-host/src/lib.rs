@@ -151,6 +151,13 @@ impl Backend for Host {
         let _ = resource;
     }
 
+    fn copy_page_mappings(&self, pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
+        #[cfg(windows)]
+        mem::copy_page_mappings(pool, batches);
+        #[cfg(not(windows))]
+        let _ = (pool, batches);
+    }
+
     fn forget_resource(&self, resource: usize) {
         #[cfg(windows)]
         placed::resource_gone(resource);
@@ -319,6 +326,10 @@ fn status() {
                     gpu_copies = draw::COPIES[0].load(Relaxed),
                     cpu_copies_at_record = draw::COPIES[1].load(Relaxed),
                     copies_dropped = draw::COPIES[2].load(Relaxed),
+                    tex_buf_copies = draw::TEX_COPIES[0].load(Relaxed),
+                    tex_tex_copies = draw::TEX_COPIES[1].load(Relaxed),
+                    tex_copies_dropped = draw::TEX_COPIES[2].load(Relaxed),
+                    tables_relocated = descriptor::RELOCATED.load(Relaxed),
                     memory_pages_filled = memdir::COUNTS[0].load(Relaxed),
                     memory_faults = memdir::COUNTS[1].load(Relaxed),
                     memory_pages_unbacked = memdir::COUNTS[2].load(Relaxed),

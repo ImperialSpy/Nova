@@ -55,7 +55,16 @@ pub struct HostHeap {
     /// The title heap's memory (slot 0's handle) and its slot size.
     title_start: u64,
     title_step: u64,
+    /// Dynamic ring of slots at the top of a visible view heap (just below memdir::base()) for tables whose title
+    /// index exceeds the 1M shader-visible heap cap.
+    dyn_base: u32,
+    dyn_len: u32,
+    dyn_next: u32,
 }
+
+const DYN_SLOTS: u32 = 16384;
+/// Tables past the visible heap cap relocated into the dynamic ring.
+pub static RELOCATED: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for HostHeap {}
@@ -263,6 +272,74 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
     }
 }
 
+/// If a table at `title_index..title_index + n` extends past the visible heap's direct cap, copies its descriptors
+/// (and strides) into the dynamic ring below `memdir::base()` and returns the new starting slot index.
+pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
+    if n == 0 {
+        return None;
+    }
+    let g = gpu()?;
+    let mut cbs_to_refresh: Vec<(u64, u32)> = Vec::new();
+    let relocated = with(|all| {
+        let (title_start, title_step, visible_start, step, kind, count, dyn_base, dyn_len, dyn_next) = {
+            let h = all.get(&(heap as usize))?;
+            if h.visible.is_none() || h.dyn_len == 0 || title_index.saturating_add(n) <= h.count || n > h.dyn_len {
+                return None;
+            }
+            (h.title_start, h.title_step, h.visible_start, h.step, h.kind, h.count, h.dyn_base, h.dyn_len, h.dyn_next)
+        };
+        let off = if dyn_next + n > dyn_len { 0 } else { dyn_next };
+        let slot = dyn_base + off;
+        if let Some(hm) = all.get_mut(&(heap as usize)) {
+            hm.dyn_next = off + n;
+        }
+        for k in 0..n {
+            let ti = title_index.saturating_add(k);
+            let at = title_start + u64::from(ti) * title_step;
+            let dst_vis = handle(visible_start, step, slot + k);
+            let mut copied = false;
+            let mut stride = 0u32;
+            if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
+                && let Some((sheap, si)) = locate(src)
+                && let Some(sh) = all.get(&(sheap as usize))
+                && sh.kind == kind
+                && si < sh.count
+            {
+                let from = handle(sh.shadow_start, sh.step, si);
+                stride = sh.strides.get(si as usize).copied().unwrap_or(0);
+                if let Some(&cb) = sh.cbs.get(&si) {
+                    cbs_to_refresh.push(cb);
+                }
+                // SAFETY: slots of our heaps (CPU-only shadow -> shader-visible dynamic ring).
+                unsafe { g.device.CopyDescriptorsSimple(1, dst_vis, from, kind) };
+                copied = true;
+            }
+            if !copied {
+                if ti < count
+                    && let Some(h) = all.get(&(heap as usize))
+                {
+                    let from = handle(h.shadow_start, h.step, ti);
+                    stride = h.strides.get(ti as usize).copied().unwrap_or(0);
+                    unsafe { g.device.CopyDescriptorsSimple(1, dst_vis, from, kind) };
+                } else {
+                    // SAFETY: a slot of ours.
+                    unsafe { null_srv(&g.device, dst_vis, true) };
+                }
+            }
+            if let Some(hm) = all.get_mut(&(heap as usize)) {
+                hm.set_stride(slot + k, stride);
+            }
+        }
+        RELOCATED.fetch_add(1, Relaxed);
+        Some(slot)
+    });
+    for (addr, size) in cbs_to_refresh {
+        crate::placed::constant_copy(addr, size);
+        REFRESHED.fetch_add(1, Relaxed);
+    }
+    relocated
+}
+
 /// Constant buffers of views copied again for a draw (`refresh_constants`).
 pub static REFRESHED: AtomicU64 = AtomicU64::new(0);
 
@@ -380,6 +457,17 @@ pub fn made(heap: This) {
             0
         };
         let strides_gpu = if visible.is_some() && table > 0 { strides_buffer(&g.device, table) } else { None };
+        let (direct_count, dyn_base, dyn_len) = if visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+            let mem_base = crate::memdir::base();
+            let capped = count.min(mem_base);
+            if capped > DYN_SLOTS * 2 {
+                (capped - DYN_SLOTS, capped - DYN_SLOTS, DYN_SLOTS)
+            } else {
+                (capped, 0, 0)
+            }
+        } else {
+            (count, 0, 0)
+        };
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
             cbs: HashMap::new(),
@@ -389,13 +477,16 @@ pub fn made(heap: This) {
             strides: vec![0; table],
             strides_gpu,
             kind,
-            // A visible view heap keeps the title out of the run of slots for memory by address (memdir.rs).
-            count: if visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { count.min(crate::memdir::base()) } else { count },
+            // A visible view heap keeps the title out of the dynamic ring and memdir slots.
+            count: direct_count,
             step: g.device.GetDescriptorHandleIncrementSize(kind),
             shadow_start: shadow.GetCPUDescriptorHandleForHeapStart().ptr,
             visible_start: visible.as_ref().map_or(0, |v| v.GetCPUDescriptorHandleForHeapStart().ptr),
             shadow,
             visible,
+            dyn_base,
+            dyn_len,
+            dyn_next: 0,
         };
         COUNTS[5].fetch_add(1, Relaxed);
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
@@ -727,7 +818,8 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
             }
             View::PlacedResource { resource, desc } => {
                 // Buffers in title memory: a view of the memory itself, at the view's address.
-                if u32::from_le_bytes(resource[0..4].try_into().unwrap_or([0; 4])) == 1 {
+                let is_buffer = u32::from_le_bytes(resource[0..4].try_into().unwrap_or([0; 4])) == 1;
+                if is_buffer {
                     let address = u64::from_le_bytes(desc[40..48].try_into().unwrap_or([0; 8]));
                     if let Some((res, offset, _)) = crate::mem::buffer_at(address) {
                         let mut bytes: [u8; 40] = desc[..40].try_into().unwrap_or([0; 40]);
@@ -738,7 +830,56 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                             device.CreateShaderResourceView(&res, Some(&raw const d), at);
                             return true;
                         }
+                        // Unaligned structured or typed buffer SRV (e.g. offset % 16 != 0 or R32G32B32_FLOAT 12-byte
+                        // elements): own-bytes copy into the aligned ring so `buffer_view` succeeds.
+                        let fmt = u32::from_le_bytes(desc[0..4].try_into().unwrap_or([0; 4]));
+                        let first = u64::from_le_bytes(desc[16..24].try_into().unwrap_or([0; 8]));
+                        let cnt = u32::from_le_bytes(desc[24..28].try_into().unwrap_or([0; 4]));
+                        let strd = u32::from_le_bytes(desc[28..32].try_into().unwrap_or([0; 4]));
+                        let flg = u32::from_le_bytes(desc[32..36].try_into().unwrap_or([0; 4]));
+                        let eb = if fmt == 0 && strd > 0 {
+                            u64::from(strd)
+                        } else if fmt != 0 && strd == 0 && (flg & 1) == 0 {
+                            element_bytes(fmt, 0, false)
+                        } else {
+                            0
+                        };
+                        let align = if eb > 0 && eb % 3 == 0 { 768 } else { 256 };
+                        if eb > 0
+                            && let Some(bytes_len) = u64::from(cnt).checked_mul(eb).and_then(|b| u32::try_from(b).ok())
+                            && let Some(start_addr) = first.checked_mul(eb).and_then(|o| address.checked_add(o))
+                            && let Some((ring_res, ring_off)) = crate::placed::aligned_buffer_copy(start_addr, bytes_len, align)
+                        {
+                            let mut rb: [u8; 40] = desc[..40].try_into().unwrap_or([0; 40]);
+                            rb[16..24].copy_from_slice(&0u64.to_le_bytes());
+                            if buffer_view(&mut rb, 16, 32, ring_off, width_of(&ring_res)).is_some() {
+                                let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
+                                std::ptr::copy_nonoverlapping(rb.as_ptr(), (&raw mut d).cast::<u8>(), 40);
+                                d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                                device.CreateShaderResourceView(&ring_res, Some(&raw const d), at);
+                                return true;
+                            }
+                        }
+                        static REFUSED: AtomicU64 = AtomicU64::new(0);
+                        if REFUSED.fetch_add(1, Relaxed) < 12 {
+                            let fmt = u32::from_le_bytes(desc[0..4].try_into().unwrap_or([0; 4]));
+                            let vdim = u32::from_le_bytes(desc[4..8].try_into().unwrap_or([0; 4]));
+                            let first = u64::from_le_bytes(desc[16..24].try_into().unwrap_or([0; 8]));
+                            let cnt = u32::from_le_bytes(desc[24..28].try_into().unwrap_or([0; 4]));
+                            let strd = u32::from_le_bytes(desc[28..32].try_into().unwrap_or([0; 4]));
+                            let flg = u32::from_le_bytes(desc[32..36].try_into().unwrap_or([0; 4]));
+                            tracing::warn!(target: "nova", addr = format_args!("{address:#x}"), offset, width = width_of(&res), fmt, vdim, first, cnt, strd, flg, "nova descriptors: placed_buffer_refused");
+                        }
+                    } else if address != 0 {
+                        static NOBUF: AtomicU64 = AtomicU64::new(0);
+                        if NOBUF.fetch_add(1, Relaxed) < 12 {
+                            tracing::warn!(target: "nova", addr = format_args!("{address:#x}"), "nova descriptors: placed_buffer_no_mem");
+                        }
                     }
+                    COUNTS[2].fetch_add(1, Relaxed);
+                    WHY[9].fetch_add(1, Relaxed);
+                    null_srv(device, at, true);
+                    return false;
                 }
                 // Textures in title memory: a host copy detiled on the GPU (placed.rs); textures the host renders: a
                 // view of their host texture.
@@ -747,8 +888,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
                 WHY[9].fetch_add(1, Relaxed);
-                // (A buffer's placed view: a null buffer view, as the shader expects a buffer there.)
-                null_srv(device, at, u32::from_le_bytes(resource[0..4].try_into().unwrap_or([0; 4])) == 1);
+                null_srv(device, at, false);
                 false
             }
             View::PlacedUnordered { resource, desc } => {
