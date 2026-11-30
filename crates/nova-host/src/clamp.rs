@@ -20,7 +20,7 @@ use windows::core::s;
 use crate::present::gpu;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -31,6 +31,7 @@ ByteAddressBuffer src : register(t0);
 ByteAddressBuffer cnt : register(t1);
 RWByteAddressBuffer dst : register(u0);
 RWByteAddressBuffer budget : register(u1);
+RWByteAddressBuffer stats : register(u2);
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint BUDGET = 1u << 27;
@@ -50,6 +51,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint cost = 0;
     uint2 w = uint2(0, 0);
     uint3 g = uint3(0, 0, 0);
+    bool mesh_was_nonzero = false;
     if (kind <= 1) {
         w = src.Load2(at);
         if (!live || w.x >= MOST_DRAW) w = uint2(0, 0);
@@ -65,7 +67,21 @@ void main(uint3 id : SV_DispatchThreadID) {
     } else {
         // Mesh: the console's are one-dimensional; past the most a dispatch runs is a slot the title left (all ones).
         g = src.Load3(at);
-        if (!live || g.x > 65535u) g = uint3(0, 0, 0);
+        uint raw_gx = g.x;
+        if (!live) {
+            stats.InterlockedAdd(20, 1);
+            g = uint3(0, 0, 0);
+        } else {
+            stats.InterlockedAdd(0, 1);
+            if (raw_gx > 65535u) {
+                stats.InterlockedAdd(16, 1);
+                g = uint3(0, 0, 0);
+            } else if (raw_gx > 0u) {
+                stats.InterlockedAdd(4, 1);
+                stats.InterlockedMax(8, raw_gx);
+                mesh_was_nonzero = true;
+            }
+        }
         uint one = g.x > 0 ? 1u : 0u;
         g = uint3(g.x, one, one);
         cost = g.x * 128u;
@@ -86,6 +102,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             before = prev;
         }
         if (!fit) {
+            if (mesh_was_nonzero) stats.InterlockedAdd(12, 1);
             w = uint2(0, 0);
             g = uint3(0, 0, 0);
         }
@@ -105,6 +122,9 @@ struct Pass {
     scratch_va: u64,
     budgets: ID3D12Resource,
     budgets_va: u64,
+    _stats: ID3D12Resource,
+    stats_va: u64,
+    stats_map: *mut u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -202,11 +222,46 @@ fn pass() -> Option<&'static Pass> {
                 .ok()?;
             let budgets = budgets?;
             let budgets_va = budgets.GetGPUVirtualAddress();
+            let mut sdesc = desc;
+            sdesc.Width = 64;
+            let cached = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let mut stats: Option<ID3D12Resource> = None;
+            g.device
+                .CreateCommittedResource(&cached, D3D12_HEAP_FLAG_NONE, &sdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut stats)
+                .ok()?;
+            let stats = stats?;
+            let mut smap: *mut std::ffi::c_void = std::ptr::null_mut();
+            stats.Map(0, None, Some(&mut smap)).ok()?;
+            if smap.is_null() {
+                return None;
+            }
+            std::ptr::write_bytes(smap.cast::<u8>(), 0, 64);
+            let stats_va = stats.GetGPUVirtualAddress();
             tracing::warn!(target: "nova", "nova draws: indirect clamp ready");
-            Some(Pass { root, pso, scratch, scratch_va, budgets, budgets_va })
+            Some(Pass { root, pso, scratch, scratch_va, budgets, budgets_va, _stats: stats, stats_va, stats_map: smap.cast() })
         }
     })
     .as_ref()
+}
+
+/// GPU telemetry for indirect mesh dispatches: `[live, nonzero_gx, max_gx, dropped_budget, over_65535, cnt_zero]`.
+pub fn mesh_stats() -> [u32; 6] {
+    let Some(p) = pass() else {
+        return [0; 6];
+    };
+    let mut out = [0u32; 6];
+    // SAFETY: persistently mapped 64-byte write-back buffer.
+    unsafe {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = p.stats_map.add(i).read_volatile();
+        }
+    }
+    out
 }
 
 fn transition(list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
@@ -297,6 +352,7 @@ pub fn clamp(
         list.SetComputeRootShaderResourceView(2, count_va.unwrap_or(args_va));
         list.SetComputeRootUnorderedAccessView(3, p.scratch_va + at);
         list.SetComputeRootUnorderedAccessView(4, budget_va);
+        list.SetComputeRootUnorderedAccessView(5, p.stats_va);
         if first_on_list {
             let zero = [0u32; 4];
             list.SetComputeRoot32BitConstants(0, 4, zero.as_ptr().cast(), 0);

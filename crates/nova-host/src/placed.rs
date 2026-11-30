@@ -721,9 +721,13 @@ pub fn root_constant_copy(address: u64, size: u32) -> Option<u64> {
 
 /// A 128 MiB persistently mapped UPLOAD ring for title buffers/textures that live in CPU-only (onion / 0x9...)
 /// memory where `mem::gpu_address()` returns None (UI vertex/index buffers, placed buffers, and CPU-resident placed
-/// textures).
+/// textures). First 64 MiB holds persistent slices for `PlacedResource` buffer views (refreshed on draw); upper 64 MiB
+/// holds transient copies (VB/IB/root views/detile sources).
 const CPU_RING: u64 = 128 << 20;
-static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(0);
+const CPU_PERSISTENT: u64 = 64 << 20;
+static CPU_PERSIST_NEXT: AtomicU64 = AtomicU64::new(0);
+static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(CPU_PERSISTENT);
+static CPU_SLICES: Mutex<Option<HashMap<(u64, u32), u64>>> = Mutex::new(None);
 
 fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
     static R: OnceLock<Option<(ID3D12Resource, u64, usize)>> = OnceLock::new();
@@ -743,7 +747,7 @@ fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
     .as_ref()
 }
 
-/// Copies `size` bytes from CPU-reachable title memory `address` into our UPLOAD ring with `align` alignment.
+/// Copies `size` bytes from CPU-reachable title memory `address` into our transient UPLOAD ring with `align` alignment.
 /// Returns `(ring_resource, offset_in_ring, gpu_va)`.
 pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64, u64)> {
     if address == 0 || size == 0 || u64::from(size) > (16 << 20) {
@@ -758,7 +762,7 @@ pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Res
     let off = loop {
         let cur = CPU_RING_NEXT.load(Relaxed);
         let aligned = cur.next_multiple_of(align);
-        let start = if aligned + step > CPU_RING { 0 } else { aligned };
+        let start = if aligned + step > CPU_RING { CPU_PERSISTENT.next_multiple_of(align) } else { aligned };
         if CPU_RING_NEXT.compare_exchange(cur, start + step, Relaxed, Relaxed).is_ok() {
             break start;
         }
@@ -768,6 +772,60 @@ pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Res
         std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
     }
     Some((res.clone(), off, base + off))
+}
+
+/// Persistent slice in the first 64 MiB of `CPU_RING` for a `PlacedResource` buffer in `0x9...` memory, so the view
+/// stays valid and `refresh_cpu_copy` can update its bytes in place before each draw.
+pub fn cpu_buffer_copy_persistent(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    if address == 0 || size == 0 || u64::from(size) > (16 << 20) {
+        return None;
+    }
+    if !nova_d3d12x::device::backend().cpu_reaches(address, u64::from(size)) {
+        return None;
+    }
+    let (res, base, ptr) = cpu_ring()?;
+    let align = align.max(256);
+    let step = u64::from(size).next_multiple_of(align);
+    let off = {
+        let mut s = CPU_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = s.get_or_insert_with(HashMap::new);
+        if let Some(&at) = map.get(&(address, size))
+            && at % align == 0
+        {
+            at
+        } else {
+            let mut next = CPU_PERSIST_NEXT.load(Relaxed).next_multiple_of(align);
+            if next + step > CPU_PERSISTENT {
+                map.clear();
+                next = 0;
+            }
+            CPU_PERSIST_NEXT.store(next + step, Relaxed);
+            map.insert((address, size), next);
+            next
+        }
+    };
+    // SAFETY: `cpu_reaches(address, size)` checked above; `[off..off + size]` is inside `CPU_RING`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
+    }
+    Some((res.clone(), off, base + off))
+}
+
+/// Refreshes a persistent `CPU_RING` slice in place from CPU-reachable title memory.
+pub fn refresh_cpu_copy(address: u64, size: u32, ring_off: u64) {
+    if address == 0 || size == 0 || ring_off + u64::from(size) > CPU_PERSISTENT {
+        return;
+    }
+    if !nova_d3d12x::device::backend().cpu_reaches(address, u64::from(size)) {
+        return;
+    }
+    let Some((_, _, ptr)) = cpu_ring() else {
+        return;
+    };
+    // SAFETY: bounds checked above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(ring_off as usize), size as usize);
+    }
 }
 
 /// An aligned copy in our ring for an unaligned structured or typed buffer SRV (e.g. R32G32B32_FLOAT 12-byte elements

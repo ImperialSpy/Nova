@@ -339,6 +339,7 @@ fn status() {
                     builder_dispatches_off = draw::BUILDER_OFF.load(Relaxed),
                     indirect_clamped = clamp::COUNTS[0].load(Relaxed),
                     indirect_clamp_refused = clamp::COUNTS[1].load(Relaxed),
+                    mesh_indirect = ?clamp::mesh_stats(),
                     aliased_srv = placed::ALIASED[0].load(Relaxed),
                     aliased_uav = placed::ALIASED[1].load(Relaxed),
                     aliased_none = placed::ALIASED[2].load(Relaxed),

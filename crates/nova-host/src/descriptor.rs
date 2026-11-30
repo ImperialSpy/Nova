@@ -31,6 +31,30 @@ pub static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// of textures without unordered access, of nothing; placed views not handled.
 pub static WHY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+#[derive(Clone, Copy)]
+enum RingRefresh {
+    Cb(u64, u32),
+    AlignedBuf(u64, u32, u64),
+    CpuBuf(u64, u32, u64),
+}
+
+impl RingRefresh {
+    fn run(self) {
+        match self {
+            RingRefresh::Cb(address, size) => {
+                crate::placed::constant_copy(address, size);
+            }
+            RingRefresh::AlignedBuf(address, size, align) => {
+                crate::placed::aligned_buffer_copy(address, size, align);
+            }
+            RingRefresh::CpuBuf(address, size, ring_off) => {
+                crate::placed::refresh_cpu_copy(address, size, ring_off);
+            }
+        }
+        REFRESHED.fetch_add(1, Relaxed);
+    }
+}
+
 pub struct HostHeap {
     pub kind: D3D12_DESCRIPTOR_HEAP_TYPE,
     pub count: u32,
@@ -53,9 +77,9 @@ pub struct HostHeap {
     /// Visible heaps: the tag (source slot, write number) of the view last brought into each slot from where it was
     /// made (`ensure`).
     sources: Vec<(u64, u32)>,
-    /// Slots holding a view of a constant buffer copied to our ring (placed.rs `constant_copy`): its title address and
-    /// size, to copy it again when a draw reads the slot (`refresh_constants`).
-    cbs: HashMap<u32, (u64, u32)>,
+    /// Slots holding a view copied into one of our rings (unaligned CBV, aligned GPU buffer, or persistent CPU buffer):
+    /// refreshed when a draw reads the slot (`refresh_constants`).
+    cbs: HashMap<u32, RingRefresh>,
     /// Slots holding a host-rendered texture view `(texture, is_uav)`, so `draw.rs` transitions G-Buffer/depth/UAV
     /// textures out of `RENDER_TARGET` / `DEPTH_WRITE` / `COMMON` before shaders read or write them.
     textures: HashMap<u32, (ID3D12Resource, bool)>,
@@ -418,10 +442,10 @@ pub fn table_textures(heap: This, index: u32, n: u32) -> Vec<(ID3D12Resource, bo
     })
 }
 
-/// Copies again, for the next submission, the constant buffers of ring views in slots `index..index + n` (a draw
-/// reads them): the title rewrites constant buffers in place between frames.
+/// Copies again, for the next submission, any ring-copied views (constant buffers, aligned GPU buffers, persistent
+/// `0x9...` CPU buffers) in slots `index..index + n` that a draw reads.
 pub fn refresh_constants(heap: This, index: u32, n: u32) {
-    let wanted: Vec<(u64, u32)> = with(|all| {
+    let wanted: Vec<RingRefresh> = with(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
             return Vec::new();
         };
@@ -430,9 +454,8 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
         }
         (index..index.saturating_add(n)).filter_map(|i| h.cbs.get(&i).copied()).collect()
     });
-    for (address, size) in wanted {
-        crate::placed::constant_copy(address, size);
-        REFRESHED.fetch_add(1, Relaxed);
+    for r in wanted {
+        r.run();
     }
 }
 
@@ -457,7 +480,7 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         return None;
     }
     let g = gpu()?;
-    let mut cbs_to_refresh: Vec<(u64, u32)> = Vec::new();
+    let mut cbs_to_refresh: Vec<RingRefresh> = Vec::new();
     let relocated = with(|all| {
         let (title_start, title_step, visible_start, step, kind, shadow_count, dyn_base, dyn_len, dyn_next) = {
             let h = all.get(&(heap as usize))?;
@@ -529,9 +552,8 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         RELOCATED.fetch_add(1, Relaxed);
         Some(slot)
     });
-    for (addr, size) in cbs_to_refresh {
-        crate::placed::constant_copy(addr, size);
-        REFRESHED.fetch_add(1, Relaxed);
+    for r in cbs_to_refresh {
+        r.run();
     }
     relocated
 }
@@ -880,7 +902,13 @@ fn width_of(r: &ID3D12Resource) -> u64 {
 }
 
 /// Makes `v` at host slot `at` (a shadow slot); false: a null view was made instead.
-fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, out_tex: &mut Option<(ID3D12Resource, bool)>) -> bool {
+fn make(
+    device: &ID3D12Device,
+    v: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    out_tex: &mut Option<(ID3D12Resource, bool)>,
+    out_refresh: &mut Option<RingRefresh>,
+) -> bool {
     // SAFETY (all): host descriptions of live resources into a slot of ours.
     unsafe {
         match *v {
@@ -1062,6 +1090,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, out_te
                                 std::ptr::copy_nonoverlapping(rb.as_ptr(), (&raw mut d).cast::<u8>(), 40);
                                 d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                                 device.CreateShaderResourceView(&ring_res, Some(&raw const d), at);
+                                *out_refresh = Some(RingRefresh::AlignedBuf(start_addr, bytes_len, align));
                                 return true;
                             }
                         }
@@ -1095,7 +1124,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, out_te
                         if eb > 0
                             && let Some(bytes_len) = u64::from(cnt).checked_mul(eb).and_then(|b| u32::try_from(b).ok())
                             && let Some(start_addr) = first.checked_mul(eb).and_then(|o| address.checked_add(o))
-                            && let Some((ring_res, ring_off, _)) = crate::placed::cpu_buffer_copy(start_addr, bytes_len, align)
+                            && let Some((ring_res, ring_off, _)) = crate::placed::cpu_buffer_copy_persistent(start_addr, bytes_len, align)
                         {
                             let mut rb: [u8; 40] = desc[..40].try_into().unwrap_or([0; 40]);
                             rb[16..24].copy_from_slice(&0u64.to_le_bytes());
@@ -1104,6 +1133,7 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, out_te
                                 std::ptr::copy_nonoverlapping(rb.as_ptr(), (&raw mut d).cast::<u8>(), 40);
                                 d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                                 device.CreateShaderResourceView(&ring_res, Some(&raw const d), at);
+                                *out_refresh = Some(RingRefresh::CpuBuf(start_addr, bytes_len, ring_off));
                                 return true;
                             }
                         }
@@ -1393,7 +1423,8 @@ pub fn written(title_handle: u64, v: &View) {
             return;
         };
         let mut host_tex: Option<(ID3D12Resource, bool)> = None;
-        let made = make(&g.device, v, shadow, &mut host_tex);
+        let mut ring_refresh: Option<RingRefresh> = None;
+        let made = make(&g.device, v, shadow, &mut host_tex, &mut ring_refresh);
         // The first view after which the device is gone, said once (the views of the title removed it,
         // earlier run): then no more views.
         // SAFETY: a plain query.
@@ -1413,12 +1444,12 @@ pub fn written(title_handle: u64, v: &View) {
             }
         }
         COUNTS[usize::from(!made)].fetch_add(1, Relaxed);
-        let ring_cb = match *v {
+        let ring_cb = ring_refresh.or_else(|| match *v {
             View::Constants { address, size } => crate::mem::gpu_address(address)
                 .filter(|&(va, _)| va % 256 != 0)
-                .map(|_| (address, size.min(64 << 10).next_multiple_of(256))),
+                .map(|_| RingRefresh::Cb(address, size.min(64 << 10).next_multiple_of(256))),
             _ => None,
-        };
+        });
         if let Some(hm) = all.get_mut(&(heap as usize)) {
             match ring_cb {
                 Some(c) => hm.cbs.insert(index, c),
@@ -1486,7 +1517,7 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         let words: Vec<u32> = (0..n).map(|k| s.strides.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let kinds: Vec<u8> = (0..n).map(|k| s.kinds.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let addrs: Vec<u64> = (0..n).map(|k| s.addrs.get((si + k) as usize).copied().unwrap_or(0)).collect();
-        let cbs: Vec<Option<(u64, u32)>> = (0..n).map(|k| s.cbs.get(&(si + k)).copied()).collect();
+        let cbs: Vec<Option<RingRefresh>> = (0..n).map(|k| s.cbs.get(&(si + k)).copied()).collect();
         let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| s.textures.get(&(si + k)).cloned()).collect();
         if let Some(dm) = all.get_mut(&(dh as usize)) {
             for (k, w) in words.into_iter().enumerate() {
