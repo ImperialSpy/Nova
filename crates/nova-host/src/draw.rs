@@ -88,6 +88,8 @@ pub struct State {
     /// The last viewport and scissor set (for the log of the first draws, `told`).
     last_viewport: Option<Viewport>,
     last_scissor: Option<Rect>,
+    /// Slot in clamp.rs's budget ring for this list (reset to None on list reset).
+    budget_slot: Option<u32>,
 }
 
 fn root_of(c: bool) -> usize {
@@ -200,7 +202,7 @@ fn dsv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Res
     let own = depth_of(td.Format.0 as u32);
     let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC::default();
     if view.described != 0 {
-        // SAFETY: both 24 bytes, the same layout (console ABI: format, dimension, flags, the dimension's).
+        // SAFETY: both 24 bytes, the same layout (GDKX d3d12_xs.h: format, dimension, flags, the dimension's).
         unsafe { std::ptr::copy_nonoverlapping(view.desc.as_ptr().cast::<u8>(), (&raw mut desc).cast::<u8>(), 24) };
         let named = desc.Format.0 as u32;
         desc.Format = DXGI_FORMAT(if named == 0 { own } else { depth_of(pc_format(named)) } as i32);
@@ -384,8 +386,12 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         Command::Indirect { kind, stride, max, arguments, count } => {
             // The records copied and clamped first (clamp.rs: garbage ones reset the display driver), with a pass of
             // ours: then the title's pipeline and root arguments are bound again.
-            let wanted = kind != 2 || (!skipped(l) && !builder_off(l));
-            let clamped = if wanted { crate::clamp::clamp(&l.list, kind, stride, max, arguments, count) } else { None };
+            let wanted = l.draw.pipeline != 0 && (kind != 2 || (!skipped(l) && !builder_off(l)));
+            let clamped = if wanted {
+                crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, kind, stride, max, arguments, count)
+            } else {
+                None
+            };
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
             }
@@ -404,9 +410,14 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 }
                 l.work = true;
             } else {
+                if let Some(c) = &clamped {
+                    // Return scratch to COMMON so the next clamp on this list does not hit D3D12 error 527.
+                    crate::clamp::release(&l.list, c);
+                }
                 INDIRECT[1].fetch_add(1, Relaxed);
             }
         }
+        Command::Copy { dst, src, len } => copy(l, dst, src, len),
         Command::Barrier => {
             let b = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -420,7 +431,49 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
     }
 }
 
-/// The console's own topologies (console ABI: triangle fan 6, rectangles 17, line loop 18,
+/// Title memory copies done by the GPU, those it could not (nothing the GPU reads, overlap in one buffer) done on the
+/// CPU right away, and those dropped.
+pub static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A title memory copy at its place in the list: the console's GPU does these in list order, so the dispatches after
+/// them read what was copied (counters, loop bounds). Done as CopyBufferRegion between UAV barriers.
+/// shortcut: no state transitions (the buffers stay as promoted from COMMON, as with the indirect arguments).
+fn copy(l: &mut NovaList, dst: u64, src: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let (Some((dr, doff, droom)), Some((sr, soff, sroom))) = (crate::mem::buffer_at(dst), crate::mem::buffer_at(src)) {
+        let len = len.min(droom).min(sroom);
+        let overlap = dr == sr && doff < soff + len && soff < doff + len;
+        if len > 0 && !overlap {
+            let b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+                ..Default::default()
+            };
+            mark(l);
+            // SAFETY: an open list; live host buffers, `len` bytes inside both regions, not overlapping.
+            unsafe {
+                l.list.ResourceBarrier(&[b.clone()]);
+                l.list.CopyBufferRegion(&dr, doff, &sr, soff, len);
+                l.list.ResourceBarrier(&[b]);
+            }
+            l.work = true;
+            COPIES[0].fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    let m = nova_d3d12x::device::backend();
+    if m.cpu_reaches(dst, len) && m.cpu_reaches(src, len) {
+        // SAFETY: title memory the CPU reaches (checked), `len` bytes each; overlap tolerated.
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        COPIES[1].fetch_add(1, Relaxed);
+    } else {
+        COPIES[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// The console's own topologies (GDKX d3d12_xs.h, "Xbox extension": triangle fan 6, rectangles 17, line loop 18,
 /// quads 19, quad strip 20) are not the PC's: passed on raw they hung the GPU before the first draw (every run with
 /// draws on; NOVA_DRAW_SKIP=vio ran 5103 draws, run skipB). As VIctory (victory-gpu draw.rs
 /// `set_topology`): triangle lists for now.
@@ -479,6 +532,19 @@ fn skipped(l: &NovaList) -> bool {
                 })
                 .collect();
             tracing::warn!(target: "nova", pipeline = %name, ?what, "nova draws: a pipeline left out (NOVA_SKIP)");
+            // NOVA_SHADER_SAVE=<dir>: the shaders left out, as the title gave them (`.cdxil`) and as translated
+            // (`.dxil`), named as VIctory's VICTORY_SHADER_SAVE does (dumpbin-shaders.cmd reads that folder).
+            if let Some(dir) = std::env::var_os("NOVA_SHADER_SAVE") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                for s in p.shaders.iter() {
+                    let stem = format!("{:016x}.{}", s.hash, s.stage);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &s.bytes[..]);
+                    if let Some(t) = crate::pso::translated(s) {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    }
+                }
+            }
         }
     }
     hit
@@ -838,15 +904,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
     let sink = sink().map_or(zero, |s| s.1);
     // SAFETY (all): an open list; live host objects.
     unsafe {
-        if l.draw.set_pipeline != l.draw.pipeline {
-            l.list.SetPipelineState(&hp.pso);
-            if compute {
-                l.list.SetComputeRootSignature(&hp.root);
-            } else {
-                l.list.SetGraphicsRootSignature(&hp.root);
-            }
-            l.draw.set_pipeline = l.draw.pipeline;
-        }
+        // Bind descriptor heaps BEFORE setting a root signature with *_HEAP_DIRECTLY_INDEXED (D3D12 error 1419).
         if l.draw.set_heaps != l.draw.heaps {
             let heaps: Vec<Option<ID3D12DescriptorHeap>> = l
                 .draw
@@ -860,8 +918,10 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 l.list.SetDescriptorHeaps(&heaps);
             }
             l.draw.set_heaps = l.draw.heaps;
-            // (SetDescriptorHeaps after the root signature: the root must be set again on the next draw.)
+            // Changing descriptor heaps invalidates root signature bindings; re-set the root and pipeline below.
             l.draw.set_pipeline = 0;
+        }
+        if l.draw.set_pipeline != l.draw.pipeline {
             if compute {
                 l.list.SetComputeRootSignature(&hp.root);
             } else {

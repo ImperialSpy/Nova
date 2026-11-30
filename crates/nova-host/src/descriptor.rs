@@ -18,7 +18,7 @@ use nova_d3d12x::object::This;
 use nova_d3d12x::resource::Resource;
 use nova_d3d12x::view::View;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 use crate::present::gpu;
 
@@ -534,21 +534,50 @@ fn buffer_view_ok(format: u32, first: u64, count: u32, stride: u32, raw: bool, w
 /// then NumElements, StructureByteStride; `flags_at`: its Flags), moved by `offset` (the view's buffer in its host
 /// resource) and checked against the resource's `width`; None: the host would refuse it.
 fn buffer_view(desc: &mut [u8; 40], buffer_at: usize, flags_at: usize, offset: u64, width: u64) -> Option<()> {
-    let format = nova_d3d12x::format::pc_format(u32::from_le_bytes(desc[0..4].try_into().ok()?));
-    desc[0..4].copy_from_slice(&format.to_le_bytes());
-    let first = u64::from_le_bytes(desc[buffer_at..buffer_at + 8].try_into().ok()?);
-    let count = u32::from_le_bytes(desc[buffer_at + 8..buffer_at + 12].try_into().ok()?);
-    let stride = u32::from_le_bytes(desc[buffer_at + 12..buffer_at + 16].try_into().ok()?);
-    let raw = u32::from_le_bytes(desc[flags_at..flags_at + 4].try_into().ok()?) & 1 != 0;
-    let element = element_bytes(format, stride, raw);
-    if element == 0 || offset % element != 0 {
-        return None;
+    let mut format = nova_d3d12x::format::pc_format(u32::from_le_bytes(desc[0..4].try_into().ok()?));
+    let mut first = u64::from_le_bytes(desc[buffer_at..buffer_at + 8].try_into().ok()?);
+    let mut count = u32::from_le_bytes(desc[buffer_at + 8..buffer_at + 12].try_into().ok()?);
+    let mut stride = u32::from_le_bytes(desc[buffer_at + 12..buffer_at + 16].try_into().ok()?);
+    let mut flags = u32::from_le_bytes(desc[flags_at..flags_at + 4].try_into().ok()?);
+    let mut raw = flags & 1 != 0;
+    // StructuredBuffer as RAW (victory-gpu descriptor/host.rs `raw_window`): translated shaders read/write structured
+    // buffers through raw loads/stores (using SLOT_STRIDES), and on NVIDIA a raw read through a structured view returns
+    // zeros; also lifts the `offset % stride == 0` constraint for strides like 36, 48, 56 down to 16-byte alignment.
+    if format == 0 && stride > 0 {
+        let start = first.checked_mul(u64::from(stride))?.checked_add(offset)?;
+        let bytes = u64::from(count).checked_mul(u64::from(stride))?;
+        if start % 16 == 0
+            && bytes % 4 == 0
+            && let Ok(dwords) = u32::try_from(bytes / 4)
+        {
+            format = 39; // DXGI_FORMAT_R32_TYPELESS
+            first = start / 4;
+            count = dwords;
+            stride = 0;
+            flags |= 1; // RAW
+            raw = true;
+        } else {
+            let element = u64::from(stride);
+            if offset % element != 0 {
+                return None;
+            }
+            first += offset / element;
+        }
+    } else {
+        let element = element_bytes(format, stride, raw);
+        if element == 0 || offset % element != 0 {
+            return None;
+        }
+        first += offset / element;
     }
-    let first = first + offset / element;
     if !buffer_view_ok(format, first, count, stride, raw, width) {
         return None;
     }
+    desc[0..4].copy_from_slice(&format.to_le_bytes());
     desc[buffer_at..buffer_at + 8].copy_from_slice(&first.to_le_bytes());
+    desc[buffer_at + 8..buffer_at + 12].copy_from_slice(&count.to_le_bytes());
+    desc[buffer_at + 12..buffer_at + 16].copy_from_slice(&stride.to_le_bytes());
+    desc[flags_at..flags_at + 4].copy_from_slice(&flags.to_le_bytes());
     Some(())
 }
 
@@ -617,9 +646,11 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                         false
                     }
                     Behind::Texture(t) => {
-                        // shortcut: the whole texture in its own format (a view format or range D3D12 refuses removes the
-                        // device; the title's own come with the texture step); depth textures need a typeless resource.
                         if crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                            if let Some(w) = depth_srv(&t, d.Format, d.ViewDimension) {
+                                device.CreateShaderResourceView(&t, Some(&raw const w), at);
+                                return true;
+                            }
                             WHY[4].fetch_add(1, Relaxed);
                             null_srv(device, at, false);
                             return false;
@@ -654,7 +685,15 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                             device.CreateUnorderedAccessView(&res, None::<&ID3D12Resource>, Some(&raw const d), at);
                             return true;
                         }
-                        WHY[6].fetch_add(1, Relaxed);
+                        let n = WHY[6].fetch_add(1, Relaxed);
+                        if n < 8 {
+                            let fmt = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+                            let first = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+                            let cnt = u32::from_le_bytes(bytes[16..20].try_into().unwrap_or([0; 4]));
+                            let strd = u32::from_le_bytes(bytes[20..24].try_into().unwrap_or([0; 4]));
+                            let flg = u32::from_le_bytes(bytes[32..36].try_into().unwrap_or([0; 4]));
+                            tracing::warn!(target: "nova", offset, width = width_of(&res), fmt, first, cnt, strd, flg, "nova descriptors: uav_buffer_refused");
+                        }
                         null_uav(device, at, true);
                         false
                     }
@@ -671,7 +710,16 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                         true
                     }
                     Behind::Nothing => {
-                        WHY[8].fetch_add(1, Relaxed);
+                        let n = WHY[8].fetch_add(1, Relaxed);
+                        if n < 8 {
+                            let (dim, addr, width) = if resource.is_null() {
+                                (0, 0, 0)
+                            } else {
+                                let r = &*resource.cast::<Resource>();
+                                (r.desc.dimension, r.address(), r.desc.width)
+                            };
+                            tracing::warn!(target: "nova", null = resource.is_null(), dim, addr = format_args!("{addr:#x}"), width, view_dim = d.ViewDimension.0, fmt = d.Format.0, "nova descriptors: uav_nothing");
+                        }
                         null_uav(device, at, d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER);
                         false
                     }
@@ -770,6 +818,37 @@ fn view_format(format: i32, resource: i32) -> DXGI_FORMAT {
     }
 }
 
+/// SRV description for a depth texture (made typeless in present.rs::host_texture), picking the depth or stencil plane.
+fn depth_srv(t: &ID3D12Resource, wanted_format: DXGI_FORMAT, wanted_dim: D3D12_SRV_DIMENSION) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let r = unsafe { t.GetDesc() };
+    let (fmt, plane) = nova_d3d12x::format::depth_srv_of(r.Format.0 as u32, wanted_format.0 as u32)?;
+    let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(fmt as i32),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    let layers = u32::from(r.DepthOrArraySize.max(1));
+    if r.SampleDesc.Count > 1 {
+        if layers > 1 {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            d.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { ArraySize: layers, ..Default::default() };
+        } else {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        }
+    } else if wanted_dim == D3D12_SRV_DIMENSION_TEXTURECUBE && layers == 6 && plane == 0 {
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        d.Anonymous.TextureCube = D3D12_TEXCUBE_SRV { MipLevels: u32::MAX, ..Default::default() };
+    } else if layers == 1 {
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, PlaneSlice: plane, ..Default::default() };
+    } else {
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: layers, PlaneSlice: plane, ..Default::default() };
+    }
+    Some(d)
+}
+
 /// For a typeless texture: the whole texture in the format the title's view names (None: the default view does).
 fn whole_srv(t: &ID3D12Resource, format: DXGI_FORMAT) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     // SAFETY: a live resource.
@@ -865,14 +944,21 @@ unsafe fn null_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffe
 
 /// SAFETY: a slot of ours.
 unsafe fn null_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) {
-    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: if buffer { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_R8G8B8A8_UNORM },
-        ViewDimension: if buffer { D3D12_UAV_DIMENSION_BUFFER } else { D3D12_UAV_DIMENSION_TEXTURE2D },
-        Anonymous: if buffer {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } }
-        } else {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() }
-        },
+    // Buffer null UAV: typed R32_UINT without FLAG_RAW (as VIctory's descriptor/host.rs `null_for`).
+    // A RAW (R32_TYPELESS + FLAG_RAW) null UAV hung NVIDIA GPUs when a shader opened it as RWTypedBuffer
+    // (CS_MultOperation 339ca8f4 / CS_AddOperation a507a5c3, kinds=uuuu).
+    let d = if buffer {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        }
     };
     // SAFETY: as the caller says.
     unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw const d), at) };
@@ -921,7 +1007,7 @@ pub fn written(title_handle: u64, v: &View) {
         };
         let made = make(&g.device, v, shadow);
         // The first view after which the device is gone, said once (the views of the title removed it,
-        // runs step3/4): then no more views.
+        // run step3/4): then no more views.
         // SAFETY: a plain query.
         if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
             if !GONE.swap(true, Relaxed) {

@@ -100,6 +100,9 @@ pub enum Command<'a> {
     /// mesh dispatch), records `stride` bytes apart at title address `arguments`, at most `max`, the count at title
     /// address `count` if the title gives one.
     Indirect { kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64> },
+    /// A copy of title memory `len` bytes from `src` to `dst` (title addresses), done by the GPU at this point of the
+    /// list, as on the console (CopyMemoryX, CopyBufferRegion, CopyResource of buffers).
+    Copy { dst: u64, src: u64, len: u64 },
     /// A barrier the nova does not decode further: every earlier write is done before what follows.
     Barrier,
 }

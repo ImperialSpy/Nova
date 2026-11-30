@@ -374,7 +374,13 @@ fn host_texture(resource: This) -> Option<HostTexture> {
     // linear format (D3D12 has none in sRGB; the title names the linear one: a view of format 28 on a texture of 29
     // removed the device, run step3) and its other views sRGB.
     let wanted = if d.flags & 0x5 != 0 { nova_d3d12x::format::target_format(d.format) } else { nova_d3d12x::format::pc_format(d.format) };
-    let host_format = if d.flags & 4 != 0 { nova_d3d12x::format::typeless_of(wanted).unwrap_or(wanted) } else { wanted };
+    let host_format = if d.flags & 2 != 0 {
+        nova_d3d12x::format::depth_typeless_of(wanted).unwrap_or(wanted)
+    } else if d.flags & 4 != 0 {
+        nova_d3d12x::format::typeless_of(wanted).unwrap_or(wanted)
+    } else {
+        wanted
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
         Alignment: 0,
@@ -387,12 +393,9 @@ fn host_texture(resource: This) -> Option<HostTexture> {
         SampleDesc: DXGI_SAMPLE_DESC { Count: d.sample_count.max(1), Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         // The title's flags are the PC's: render target 1, depth 2, unordered access 4.
-        // (Depth textures: D3D12 takes neither render target nor unordered access with depth.) No simultaneous access:
-        // with it and no barriers before clears, the first lists hung the GPU (run desc0).
-        // As the build of 20:08 (the last that kept the device): the title's flags as they are; a texture asking for
-        // depth with render target or unordered access is refused by D3D12 and gets no host texture (made depth-only
-        // from 20:54 on, it was in every run that lost the device since).
-        Flags: D3D12_RESOURCE_FLAGS((d.flags & 0x7) as i32),
+        // D3D12 refuses ALLOW_DEPTH_STENCIL combined with ALLOW_RENDER_TARGET or ALLOW_UNORDERED_ACCESS (error 599):
+        // keep depth-only when depth is requested (dsv_of handles typeless depth formats and states.rs tracks depth).
+        Flags: D3D12_RESOURCE_FLAGS(if d.flags & 2 != 0 { 2 } else { (d.flags & 0x5) as i32 }),
     };
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: plain creation.
@@ -814,12 +817,14 @@ pub(crate) fn dred_report() {
     });
 }
 
-/// The debug layer's messages since the last call (NOVA_D3D12_DEBUG=1), into the log (the first 200).
+/// The debug layer's errors/corruptions since the last call (NOVA_D3D12_DEBUG=1), into the log (up to 5 per message ID,
+/// 400 total; warnings/info skipped so one noisy warning does not hide later errors).
 pub(crate) fn debug_messages() {
     let Some(g) = gpu() else {
         return;
     };
     static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BY_ID: std::sync::Mutex<Option<std::collections::HashMap<i32, u32>>> = std::sync::Mutex::new(None);
     let Ok(q) = windows::core::Interface::cast::<ID3D12InfoQueue>(&g.device) else {
         return;
     };
@@ -833,9 +838,18 @@ pub(crate) fn debug_messages() {
             }
             let mut buf = vec![0u8; len];
             let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
-            if q.GetMessage(i, Some(m), &mut len).is_ok() && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
-                tracing::warn!(target: "nova", id = (*m).ID.0, severity = (*m).Severity.0, "nova: D3D12 says: {text}");
+            if q.GetMessage(i, Some(m), &mut len).is_ok() && (*m).Severity.0 <= 1 {
+                let id = (*m).ID.0;
+                let show = {
+                    let mut map = BY_ID.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = map.get_or_insert_with(std::collections::HashMap::new).entry(id).or_insert(0);
+                    *entry += 1;
+                    *entry <= 5 && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400
+                };
+                if show {
+                    let text = std::ffi::CStr::from_ptr((*m).pDescription.cast()).to_string_lossy();
+                    tracing::warn!(target: "nova", id, severity = (*m).Severity.0, "nova: D3D12 says: {text}");
+                }
             }
         }
         q.ClearStoredMessages();

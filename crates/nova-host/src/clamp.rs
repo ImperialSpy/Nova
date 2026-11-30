@@ -5,7 +5,8 @@
 //! So the records are copied on the GPU into a scratch ring of ours and clamped there by a compute shader (HLSL,
 //! D3DCompile, its root signature inside), the count buffer applied (records past the count run empty), and the host's
 //! ExecuteIndirect reads the copy. The title's buffers stay untouched.
-//! shortcut: no budget per list (VIctory's 2^27 vertex instances or threads).
+//! Each list has a work budget (2^27 vertex instances or threads, saturating without 32-bit wraparound) so thousands
+//! of garbage records cannot run for seconds and trigger TDR.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,7 +20,7 @@ use windows::core::s;
 use crate::present::gpu;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -29,33 +30,68 @@ cbuffer Record : register(b0) {
 RWByteAddressBuffer src : register(u0);
 RWByteAddressBuffer cnt : register(u1);
 RWByteAddressBuffer dst : register(u2);
+RWByteAddressBuffer budget : register(u3);
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
+static const uint BUDGET = 1u << 27;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    if (records == 0) {
+        if (id.x == 0) budget.Store(0, 0);
+        return;
+    }
     if (id.x >= records) return;
     uint n = records;
     if (has_count != 0) n = min(n, cnt.Load(0));
     uint at = id.x * stride;
     for (uint o = 0; o < stride; o += 4) dst.Store(at + o, src.Load(at + o));
     bool live = id.x < n;
+    uint cost = 0;
+    uint2 w = uint2(0, 0);
+    uint3 g = uint3(0, 0, 0);
     if (kind <= 1) {
-        uint2 w = src.Load2(at);
+        w = src.Load2(at);
         if (!live || w.x >= MOST_DRAW) w = uint2(0, 0);
         w.y = min(w.y, (1u << 26) / max(w.x, 1u));
-        dst.Store2(at, w);
+        cost = w.x * w.y;
     } else if (kind == 2) {
-        uint3 g = src.Load3(at);
+        g = src.Load3(at);
         g = min(g, uint3(65535u, 65535u, 65535u));
         if (!live || (g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) g = uint3(0, 0, 0);
-        dst.Store3(at, g);
+        cost = g.x * g.y * g.z * 64u;
     } else {
         // Mesh: the console's are one-dimensional; past the most a dispatch runs is a slot the title left (all ones).
-        uint3 g = src.Load3(at);
+        g = src.Load3(at);
         if (!live || g.x > 65535u) g = uint3(0, 0, 0);
         uint one = g.x > 0 ? 1u : 0u;
-        dst.Store3(at, uint3(g.x, one, one));
+        g = uint3(g.x, one, one);
+        cost = g.x * 128u;
+    }
+    if (cost > 0) {
+        uint before = 0;
+        budget.InterlockedOr(0, 0, before);
+        bool fit = false;
+        [allow_uav_condition]
+        while (before < BUDGET) {
+            uint next = (BUDGET - before < cost) ? BUDGET : (before + cost);
+            uint prev = 0;
+            budget.InterlockedCompareExchange(0, before, next, prev);
+            if (prev == before) {
+                fit = (BUDGET - before >= cost);
+                break;
+            }
+            before = prev;
+        }
+        if (!fit) {
+            w = uint2(0, 0);
+            g = uint3(0, 0, 0);
+        }
+    }
+    if (kind <= 1) {
+        dst.Store2(at, w);
+    } else {
+        dst.Store3(at, g);
     }
 }
 "#;
@@ -65,6 +101,8 @@ struct Pass {
     pso: ID3D12PipelineState,
     scratch: ID3D12Resource,
     scratch_va: u64,
+    budgets: ID3D12Resource,
+    budgets_va: u64,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -75,7 +113,11 @@ unsafe impl Sync for Pass {}
 const RING: u64 = 64 << 20;
 /// The most bytes of records one execution takes.
 const MOST: u64 = 4 << 20;
+/// Ring of per-list budget words (each 16 bytes so root UAVs are 16-byte aligned).
+const BUDGETS: u64 = 4096;
+const BUDGET_STRIDE: u64 = 16;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static BUDGET_NEXT: AtomicU64 = AtomicU64::new(0);
 /// Executions clamped, and left out (arguments outside memory the GPU reads, too many records, no pass).
 pub static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -143,8 +185,23 @@ fn pass() -> Option<&'static Pass> {
                 .ok()?;
             let scratch = scratch?;
             let scratch_va = scratch.GetGPUVirtualAddress();
+            let mut bdesc = desc;
+            bdesc.Width = BUDGETS * BUDGET_STRIDE;
+            let mut budgets: Option<ID3D12Resource> = None;
+            g.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &bdesc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut budgets,
+                )
+                .ok()?;
+            let budgets = budgets?;
+            let budgets_va = budgets.GetGPUVirtualAddress();
             tracing::warn!(target: "nova", "nova draws: indirect clamp ready");
-            Some(Pass { root, pso, scratch, scratch_va })
+            Some(Pass { root, pso, scratch, scratch_va, budgets, budgets_va })
         }
     })
     .as_ref()
@@ -175,9 +232,18 @@ pub struct Clamped {
     pub records: u32,
 }
 
-/// Copies and clamps the records at title address `arguments` (and applies the count at `count`) on `list`; the
-/// caller binds its own pipeline again afterwards (ours was bound) and runs [`execute`].
-pub fn clamp(list: &ID3D12GraphicsCommandList, kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) -> Option<Clamped> {
+/// Copies and clamps the records at title address `arguments` (and applies the count at `count`) on `list`, charging
+/// the list's `budget_slot`; the caller binds its own pipeline again afterwards (ours was bound) and runs [`execute`]
+/// (or [`release`] if the draw is dropped so the scratch buffer returns to COMMON).
+pub fn clamp(
+    list: &ID3D12GraphicsCommandList,
+    budget_slot: &mut Option<u32>,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    arguments: u64,
+    count: Option<u64>,
+) -> Option<Clamped> {
     let refuse = || {
         COUNTS[1].fetch_add(1, Relaxed);
         None
@@ -210,6 +276,9 @@ pub fn clamp(list: &ID3D12GraphicsCommandList, kind: u32, stride: u32, max: u32,
             break start;
         }
     };
+    let first_on_list = budget_slot.is_none();
+    let slot = *budget_slot.get_or_insert_with(|| (BUDGET_NEXT.fetch_add(1, Relaxed) % BUDGETS) as u32);
+    let budget_va = p.budgets_va + u64::from(slot) * BUDGET_STRIDE;
     let constants = [kind, stride, records as u32, u32::from(count_va.is_some())];
     let uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -219,13 +288,20 @@ pub fn clamp(list: &ID3D12GraphicsCommandList, kind: u32, stride: u32, max: u32,
     // SAFETY: an open list; buffers of ours and the title's memory, which outlive it.
     unsafe {
         // What wrote the records is done first.
-        list.ResourceBarrier(&[uav]);
+        list.ResourceBarrier(&[uav.clone()]);
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pso);
-        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         list.SetComputeRootUnorderedAccessView(1, args_va);
         list.SetComputeRootUnorderedAccessView(2, count_va.unwrap_or(args_va));
         list.SetComputeRootUnorderedAccessView(3, p.scratch_va + at);
+        list.SetComputeRootUnorderedAccessView(4, budget_va);
+        if first_on_list {
+            let zero = [0u32; 4];
+            list.SetComputeRoot32BitConstants(0, 4, zero.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[uav]);
+        }
+        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         list.Dispatch((records as u32).div_ceil(64), 1, 1);
     }
     // (The scratch buffer was promoted from COMMON to UNORDERED_ACCESS by the dispatch.)
@@ -234,10 +310,15 @@ pub fn clamp(list: &ID3D12GraphicsCommandList, kind: u32, stride: u32, max: u32,
     Some(Clamped { buffer: p.scratch.clone(), offset: at, records: records as u32 })
 }
 
+/// Gives the scratch buffer back to COMMON when a clamped execution is not run (avoids leaving it in INDIRECT_ARGUMENT).
+pub fn release(list: &ID3D12GraphicsCommandList, c: &Clamped) {
+    transition(list, &c.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+}
+
 /// Runs the clamped records with `signature`, then gives the scratch buffer back to COMMON (the next clamp, in this
 /// list or another, promotes it again).
 pub fn execute(list: &ID3D12GraphicsCommandList, signature: &ID3D12CommandSignature, c: &Clamped) {
     // SAFETY: an open list with its state set; the scratch buffer is ours.
     unsafe { list.ExecuteIndirect(signature, c.records, &c.buffer, c.offset, None::<&ID3D12Resource>, 0) };
-    transition(list, &c.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    release(list, c);
 }

@@ -437,7 +437,21 @@ extern "system" fn write64(this: This, at: u64, value: u64, _flush: u32, flags: 
 }
 /// CopyMemoryX(dst, src, len, flags): title memory to title memory, once the list ran.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    defer(this, Deferred::Copy { dst, src, len });
+    gpu_copy(this, dst, src, len);
+}
+/// A title memory copy at its place in the list (the GPU does it in order, later dispatches read what it wrote). Only
+/// a list without a host list (none to record into) keeps the old way: on the CPU once the list ran.
+fn gpu_copy(this: This, dst: u64, src: u64, len: u64) {
+    let recorded = match host_of(this).as_mut() {
+        Some(h) => {
+            h.command(&Command::Copy { dst, src, len });
+            true
+        }
+        None => false,
+    };
+    if !recorded {
+        defer(this, Deferred::Copy { dst, src, len });
+    }
 }
 fn buffer_at(r: This) -> Option<(u64, u64)> {
     if r.is_null() {
@@ -450,14 +464,14 @@ fn buffer_at(r: This) -> Option<(u64, u64)> {
 /// CopyBufferRegion(dst, dst offset, src, src offset, bytes).
 extern "system" fn copy_buffer_region(this: This, dst: This, dst_off: u64, src: This, src_off: u64, len: u64) {
     match (buffer_at(dst), buffer_at(src)) {
-        (Some((d, _)), Some((s, _))) => defer(this, Deferred::Copy { dst: d + dst_off, src: s + src_off, len }),
+        (Some((d, _)), Some((s, _))) => gpu_copy(this, d + dst_off, s + src_off, len),
         _ => count(6),
     }
 }
 /// CopyResource(dst, src) (and CopyResourceX with flags): buffers here; textures not yet.
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (buffer_at(dst), buffer_at(src)) {
-        (Some((d, dl)), Some((s, sl))) => defer(this, Deferred::Copy { dst: d, src: s, len: dl.min(sl) }),
+        (Some((d, dl)), Some((s, sl))) => gpu_copy(this, d, s, dl.min(sl)),
         _ => count(6),
     }
 }
@@ -687,7 +701,8 @@ mod tests {
         assert_eq!(got[0], "Topology(4)");
         assert!(got[2].contains("Constants { compute: false, slot: 2, offset: 1, values: [7, 8] }"));
         assert!(got[3].starts_with("DrawIndexed { indices: 36"));
-        // A value write (0x238 newer) and a memory copy (0x1f0 newer) land only when the list has run.
+        // A value write (0x238 newer) lands only when the list has run; a memory copy (0x1f0 newer) goes to the host
+        // list at its place (the GPU does it in order).
         let mut fence = Box::new(0u64);
         let src = Box::new([1u8, 2, 3, 4]);
         let mut dst = Box::new([0u8; 4]);
@@ -696,8 +711,17 @@ mod tests {
             slot::<extern "system" fn(This, u64, u64, u64, u32)>(l, 0x1f0)(l, dst.as_mut_ptr() as u64, src.as_ptr() as u64, 4, 0);
         }
         assert_eq!(*fence, 0);
-        assert_eq!(run_deferred(l), 2);
+        assert!(seen.lock().unwrap().last().unwrap().starts_with("Copy { dst: "));
+        assert_eq!(run_deferred(l), 1);
         assert_eq!(*fence, 42);
+        assert_eq!(*dst, [0; 4]);
+        // Without a host list the copy waits for the list to run, as before.
+        *host_of(l) = None;
+        unsafe {
+            slot::<extern "system" fn(This, u64, u64, u64, u32)>(l, 0x1f0)(l, dst.as_mut_ptr() as u64, src.as_ptr() as u64, 4, 0);
+        }
+        assert_eq!(*dst, [0; 4]);
+        assert_eq!(run_deferred(l), 1);
         assert_eq!(*dst, [1, 2, 3, 4]);
     }
 

@@ -55,6 +55,29 @@ pub fn typed_of(typeless: u32) -> u32 {
     }
 }
 
+/// The typeless format of a depth format's family (so a depth texture can take both a DSV and an SRV on D3D12).
+pub fn depth_typeless_of(format: u32) -> Option<u32> {
+    match pc_format(format) {
+        19 | 20 | 21 | 22 => Some(19), // R32G8X24_TYPELESS
+        39 | 40 | 41 => Some(39),      // R32_TYPELESS
+        44 | 45 | 46 | 47 => Some(44), // R24G8_TYPELESS
+        53 | 55 | 56 => Some(53),      // R16_TYPELESS
+        _ => None,
+    }
+}
+
+/// The SRV format and plane slice (0 depth, 1 stencil) for reading a depth texture as a shader resource.
+pub fn depth_srv_of(resource_format: u32, wanted_view_format: u32) -> Option<(u32, u32)> {
+    let want = pc_format(wanted_view_format);
+    match pc_format(resource_format) {
+        19 | 20 => Some(if want == 22 { (22, 1) } else { (21, 0) }), // R32_FLOAT_X8X24 / X32_TYPELESS_G8X24_UINT
+        39 | 40 => Some((41, 0)),                                    // R32_FLOAT
+        44 | 45 => Some(if want == 47 { (47, 1) } else { (46, 0) }), // R24_UNORM_X8 / X24_TYPELESS_G8_UINT
+        53 | 55 => Some((56, 0)),                                    // R16_UNORM
+        _ => None,
+    }
+}
+
 /// The depth format a depth-stencil view takes of a texture in a depth format's family (D3D12 makes no depth view
 /// in a typeless or colour format: R32G8X24 typeless (19) and its plane views 21/22 view as D32_FLOAT_S8X24 (20),
 /// R32 typeless 39 and R32_FLOAT 41 as D32_FLOAT 40, R24G8 typeless 44 and 46/47 as D24_UNORM_S8 45, R16 typeless 53
@@ -85,6 +108,14 @@ mod tests {
         assert_eq!(super::depth_of(53), 55);
         assert_eq!(super::depth_of(20), 20);
         assert_eq!(super::depth_of(28), 28);
+        assert_eq!(super::depth_typeless_of(20), Some(19));
+        assert_eq!(super::depth_typeless_of(40), Some(39));
+        assert_eq!(super::depth_typeless_of(45), Some(44));
+        assert_eq!(super::depth_typeless_of(55), Some(53));
+        assert_eq!(super::depth_srv_of(19, 0), Some((21, 0)));
+        assert_eq!(super::depth_srv_of(19, 22), Some((22, 1)));
+        assert_eq!(super::depth_srv_of(44, 47), Some((47, 1)));
+        assert_eq!(super::depth_srv_of(53, 56), Some((56, 0)));
     }
 
     use super::*;
