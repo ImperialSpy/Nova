@@ -34,6 +34,7 @@ pub static WHY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub struct HostHeap {
     pub kind: D3D12_DESCRIPTOR_HEAP_TYPE,
     pub count: u32,
+    pub shadow_count: u32,
     pub step: u32,
     shadow: ID3D12DescriptorHeap,
     shadow_start: usize,
@@ -41,9 +42,10 @@ pub struct HostHeap {
     visible_start: usize,
     /// View heaps: the bytes per element (and integer format bits) of the buffer view at each slot, for shaders that
     /// pick a buffer by an index they compute (victory_shader::emit::SLOT_STRIDES; VIctory's descriptor/host.rs
-    /// `view_stride_word`): our copy, and for a visible heap the upload buffer the GPU reads (GPU address, mapping).
+    /// `view_stride_word`): our copy (sized to `shadow_count`), and for a visible heap the upload buffer the GPU reads
+    /// (GPU address, mapping, element count).
     strides: Vec<u32>,
-    strides_gpu: Option<(ID3D12Resource, u64, usize)>,
+    strides_gpu: Option<(ID3D12Resource, u64, usize, usize)>,
     /// What each slot holds (`kind_of`), for the log of a draw's tables (draw.rs `told`).
     kinds: Vec<u8>,
     /// Visible heaps: the tag (source slot, write number) of the view last brought into each slot from where it was
@@ -78,8 +80,8 @@ fn with<T>(f: impl FnOnce(&mut HashMap<usize, HostHeap>) -> T) -> T {
     f(HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
 }
 
-/// An upload buffer of `n` dwords (zeroed), its GPU address and its mapping.
-fn strides_buffer(device: &ID3D12Device, n: usize) -> Option<(ID3D12Resource, u64, usize)> {
+/// An upload buffer of `n` dwords (zeroed), its GPU address, its mapping, and its element count.
+fn strides_buffer(device: &ID3D12Device, n: usize) -> Option<(ID3D12Resource, u64, usize, usize)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: (n * 4) as u64,
@@ -111,7 +113,7 @@ fn strides_buffer(device: &ID3D12Device, n: usize) -> Option<(ID3D12Resource, u6
         }
         std::ptr::write_bytes(at.cast::<u8>(), 0, n * 4);
         let va = r.GetGPUVirtualAddress();
-        Some((r, va, at as usize))
+        Some((r, va, at as usize, n))
     }
 }
 
@@ -159,10 +161,23 @@ impl HostHeap {
         let i = index as usize;
         if let Some(e) = self.strides.get_mut(i) {
             *e = w;
-            if let Some((_, _, at)) = &self.strides_gpu {
-                // SAFETY: inside the mapped buffer (as long as the table).
-                unsafe { (*at as *mut u32).add(i).write(w) };
-            }
+        }
+        if index < self.count
+            && let Some((_, _, at, len)) = &self.strides_gpu
+            && i < *len
+        {
+            // SAFETY: inside the mapped buffer (as long as the GPU strides table).
+            unsafe { (*at as *mut u32).add(i).write(w) };
+        }
+    }
+
+    fn set_visible_stride(&mut self, slot: u32, w: u32) {
+        let i = slot as usize;
+        if let Some((_, _, at, len)) = &self.strides_gpu
+            && i < *len
+        {
+            // SAFETY: inside the mapped buffer (as long as the GPU strides table).
+            unsafe { (*at as *mut u32).add(i).write(w) };
         }
     }
 }
@@ -224,7 +239,7 @@ pub fn ensure(heap: This, index: u32, n: u32) {
             let Some(sh) = all.get(&(sheap as usize)) else {
                 continue;
             };
-            if sh.kind != h.kind || si >= sh.count {
+            if sh.kind != h.kind || si >= sh.shadow_count {
                 continue;
             }
             let (from, stride, kind) = (handle(sh.shadow_start, sh.step, si), sh.strides.get(si as usize).copied().unwrap_or(0), sh.kinds.get(si as usize).copied().unwrap_or(0));
@@ -272,6 +287,20 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
     }
 }
 
+/// Brings in any bindless slots copied into a visible view heap by title `memcpy` (for shaders using SLOT_STRIDES = 255
+/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per GPU execution batch.
+pub fn ensure_bindless(heap: This) {
+    static LAST_EXEC: AtomicU64 = AtomicU64::new(u64::MAX);
+    let exec = crate::present::EXEC[1].load(Relaxed);
+    if LAST_EXEC.swap(exec, Relaxed) == exec {
+        return;
+    }
+    let count = with(|all| all.get(&(heap as usize)).filter(|h| h.visible.is_some()).map_or(0, |h| h.count));
+    if count > 0 {
+        ensure(heap, 0, count);
+    }
+}
+
 /// If a table at `title_index..title_index + n` extends past the visible heap's direct cap, copies its descriptors
 /// (and strides) into the dynamic ring below `memdir::base()` and returns the new starting slot index.
 pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
@@ -281,12 +310,12 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
     let g = gpu()?;
     let mut cbs_to_refresh: Vec<(u64, u32)> = Vec::new();
     let relocated = with(|all| {
-        let (title_start, title_step, visible_start, step, kind, count, dyn_base, dyn_len, dyn_next) = {
+        let (title_start, title_step, visible_start, step, kind, shadow_count, dyn_base, dyn_len, dyn_next) = {
             let h = all.get(&(heap as usize))?;
             if h.visible.is_none() || h.dyn_len == 0 || title_index.saturating_add(n) <= h.count || n > h.dyn_len {
                 return None;
             }
-            (h.title_start, h.title_step, h.visible_start, h.step, h.kind, h.count, h.dyn_base, h.dyn_len, h.dyn_next)
+            (h.title_start, h.title_step, h.visible_start, h.step, h.kind, h.shadow_count, h.dyn_base, h.dyn_len, h.dyn_next)
         };
         let off = if dyn_next + n > dyn_len { 0 } else { dyn_next };
         let slot = dyn_base + off;
@@ -303,7 +332,7 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                 && let Some((sheap, si)) = locate(src)
                 && let Some(sh) = all.get(&(sheap as usize))
                 && sh.kind == kind
-                && si < sh.count
+                && si < sh.shadow_count
             {
                 let from = handle(sh.shadow_start, sh.step, si);
                 stride = sh.strides.get(si as usize).copied().unwrap_or(0);
@@ -315,11 +344,15 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                 copied = true;
             }
             if !copied {
-                if ti < count
+                if ti < shadow_count
                     && let Some(h) = all.get(&(heap as usize))
+                    && h.kinds.get(ti as usize).copied().unwrap_or(0) != 0
                 {
                     let from = handle(h.shadow_start, h.step, ti);
                     stride = h.strides.get(ti as usize).copied().unwrap_or(0);
+                    if let Some(&cb) = h.cbs.get(&ti) {
+                        cbs_to_refresh.push(cb);
+                    }
                     unsafe { g.device.CopyDescriptorsSimple(1, dst_vis, from, kind) };
                 } else {
                     // SAFETY: a slot of ours.
@@ -327,7 +360,7 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                 }
             }
             if let Some(hm) = all.get_mut(&(heap as usize)) {
-                hm.set_stride(slot + k, stride);
+                hm.set_visible_stride(slot + k, stride);
             }
         }
         RELOCATED.fetch_add(1, Relaxed);
@@ -418,24 +451,27 @@ pub fn made(heap: This) {
     };
     let visible = d.flags & 1 != 0;
     // A visible view heap has the translator's whole size whatever the title's count: translated shaders clamp view
-    // indices to its last slot (kept null).
+    // indices to its last slot (kept null). CPU-only shadow heaps have no 1M D3D12 limit, so size `shadow` to the
+    // full title heap count (up to 16M) — views written past the 1M visible cap stay alive in `shadow` and get
+    // copied into the dynamic ring by `relocate_table` when a draw binds a table there.
     let count = if visible && d.kind == 0 { cap } else { d.count.clamp(1, cap) };
+    let shadow_count = if d.kind == 0 { d.count.clamp(1, 16_000_000).max(count) } else { count };
     let _va = crate::mem::driver_allocates();
     // SAFETY: plain creation.
     unsafe {
-        let make = |flags| {
+        let make = |n, flags| {
             g.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: count,
+                NumDescriptors: n,
                 Flags: flags,
                 NodeMask: 0,
             })
         };
-        let Ok(shadow) = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE) else {
-            tracing::warn!(target: "nova", count, "nova descriptors: no host heap");
+        let Ok(shadow) = make(shadow_count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE) else {
+            tracing::warn!(target: "nova", count, shadow_count, "nova descriptors: no host heap");
             return;
         };
-        let visible = if visible { make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE).ok() } else { None };
+        let visible = if visible { make(count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE).ok() } else { None };
         // Every slot of a visible heap a null view (or sampler) from the start: a shader that reads a slot nothing was
         // made in reads zeros, not whatever the heap's memory held. Made in place, no copies.
         if let Some(v) = &visible {
@@ -456,6 +492,7 @@ pub fn made(heap: This) {
         } else {
             0
         };
+        let strides_cpu_len = if kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { shadow_count as usize } else { 0 };
         let strides_gpu = if visible.is_some() && table > 0 { strides_buffer(&g.device, table) } else { None };
         let (direct_count, dyn_base, dyn_len) = if visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
             let mem_base = crate::memdir::base();
@@ -473,12 +510,13 @@ pub fn made(heap: This) {
             cbs: HashMap::new(),
             title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
             title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
-            kinds: vec![0; count.min(1 << 21) as usize],
-            strides: vec![0; table],
+            kinds: vec![0; shadow_count as usize],
+            strides: vec![0; strides_cpu_len],
             strides_gpu,
             kind,
             // A visible view heap keeps the title out of the dynamic ring and memdir slots.
             count: direct_count,
+            shadow_count,
             step: g.device.GetDescriptorHandleIncrementSize(kind),
             shadow_start: shadow.GetCPUDescriptorHandleForHeapStart().ptr,
             visible_start: visible.as_ref().map_or(0, |v| v.GetCPUDescriptorHandleForHeapStart().ptr),
@@ -490,7 +528,7 @@ pub fn made(heap: This) {
         };
         COUNTS[5].fetch_add(1, Relaxed);
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
-            tracing::warn!(target: "nova", title_count = d.count, count, visible = h.visible.is_some(), kind = d.kind, "nova descriptors: heap mirrored");
+            tracing::warn!(target: "nova", title_count = d.count, count, shadow_count, visible = h.visible.is_some(), kind = d.kind, "nova descriptors: heap mirrored");
         }
         let memory_runs = h.visible.is_some() && kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         with(|all| all.insert(heap as usize, h));
@@ -871,6 +909,37 @@ fn make(device: &ID3D12Device, v: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> boo
                             tracing::warn!(target: "nova", addr = format_args!("{address:#x}"), offset, width = width_of(&res), fmt, vdim, first, cnt, strd, flg, "nova descriptors: placed_buffer_refused");
                         }
                     } else if address != 0 {
+                        // Buffer lives in CPU-only (onion / 0x9...) memory: copy into our UPLOAD ring so the GPU can read it.
+                        let fmt = u32::from_le_bytes(desc[0..4].try_into().unwrap_or([0; 4]));
+                        let first = u64::from_le_bytes(desc[16..24].try_into().unwrap_or([0; 8]));
+                        let cnt = u32::from_le_bytes(desc[24..28].try_into().unwrap_or([0; 4]));
+                        let strd = u32::from_le_bytes(desc[28..32].try_into().unwrap_or([0; 4]));
+                        let flg = u32::from_le_bytes(desc[32..36].try_into().unwrap_or([0; 4]));
+                        let eb = if fmt == 0 && strd > 0 {
+                            u64::from(strd)
+                        } else if (flg & 1) != 0 {
+                            4
+                        } else if fmt != 0 && strd == 0 {
+                            element_bytes(fmt, 0, false)
+                        } else {
+                            0
+                        };
+                        let align = if eb > 0 && eb % 3 == 0 { 768 } else { 256 };
+                        if eb > 0
+                            && let Some(bytes_len) = u64::from(cnt).checked_mul(eb).and_then(|b| u32::try_from(b).ok())
+                            && let Some(start_addr) = first.checked_mul(eb).and_then(|o| address.checked_add(o))
+                            && let Some((ring_res, ring_off, _)) = crate::placed::cpu_buffer_copy(start_addr, bytes_len, align)
+                        {
+                            let mut rb: [u8; 40] = desc[..40].try_into().unwrap_or([0; 40]);
+                            rb[16..24].copy_from_slice(&0u64.to_le_bytes());
+                            if buffer_view(&mut rb, 16, 32, ring_off, width_of(&ring_res)).is_some() {
+                                let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
+                                std::ptr::copy_nonoverlapping(rb.as_ptr(), (&raw mut d).cast::<u8>(), 40);
+                                d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                                device.CreateShaderResourceView(&ring_res, Some(&raw const d), at);
+                                return true;
+                            }
+                        }
                         static NOBUF: AtomicU64 = AtomicU64::new(0);
                         if NOBUF.fetch_add(1, Relaxed) < 12 {
                             tracing::warn!(target: "nova", addr = format_args!("{address:#x}"), "nova descriptors: placed_buffer_no_mem");
@@ -1129,7 +1198,7 @@ pub fn written(title_handle: u64, v: &View) {
         let Some(h) = all.get(&(heap as usize)) else {
             return;
         };
-        if index >= h.count.saturating_sub(1) {
+        if index >= h.shadow_count {
             COUNTS[4].fetch_add(1, Relaxed);
             return;
         }
@@ -1147,7 +1216,7 @@ pub fn written(title_handle: u64, v: &View) {
         };
         let made = make(&g.device, v, shadow);
         // The first view after which the device is gone, said once (the views of the title removed it,
-        // run step3/4): then no more views.
+        // earlier run): then no more views.
         // SAFETY: a plain query.
         if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
             if !GONE.swap(true, Relaxed) {
@@ -1186,7 +1255,7 @@ pub fn written(title_handle: u64, v: &View) {
         let Some(h) = all.get(&(heap as usize)) else {
             return;
         };
-        if h.visible.is_some() {
+        if h.visible.is_some() && index < h.count {
             // SAFETY: one slot from our shadow to our visible heap.
             unsafe { g.device.CopyDescriptorsSimple(1, handle(h.visible_start, h.step, index), shadow, h.kind) };
         }
@@ -1211,7 +1280,7 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         if d.kind != s.kind {
             return;
         }
-        let n = count.min(d.count.saturating_sub(1).saturating_sub(di)).min(s.count.saturating_sub(1).saturating_sub(si));
+        let n = count.min(d.shadow_count.saturating_sub(di)).min(s.shadow_count.saturating_sub(si));
         if n < count {
             COUNTS[4].fetch_add(1, Relaxed);
         }
@@ -1221,8 +1290,9 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         // SAFETY: ranges of our heaps' slots, shadows as sources (CPU-only heaps).
         unsafe {
             g.device.CopyDescriptorsSimple(n, handle(d.shadow_start, d.step, di), handle(s.shadow_start, s.step, si), d.kind);
-            if d.visible.is_some() {
-                g.device.CopyDescriptorsSimple(n, handle(d.visible_start, d.step, di), handle(d.shadow_start, d.step, di), d.kind);
+            if d.visible.is_some() && di < d.count {
+                let vis_n = n.min(d.count - di);
+                g.device.CopyDescriptorsSimple(vis_n, handle(d.visible_start, d.step, di), handle(d.shadow_start, d.step, di), d.kind);
             }
         }
         // The strides and kinds go with the views.

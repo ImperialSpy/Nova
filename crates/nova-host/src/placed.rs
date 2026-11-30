@@ -620,6 +620,57 @@ pub fn root_constant_copy(address: u64, size: u32) -> Option<u64> {
     constant_slice(address, size, false, 256)
 }
 
+/// A 128 MiB persistently mapped UPLOAD ring for title buffers/textures that live in CPU-only (onion / 0x9...)
+/// memory where `mem::gpu_address()` returns None (UI vertex/index buffers, placed buffers, and CPU-resident placed
+/// textures).
+const CPU_RING: u64 = 128 << 20;
+static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
+    static R: OnceLock<Option<(ID3D12Resource, u64, usize)>> = OnceLock::new();
+    R.get_or_init(|| {
+        let b = buffer(D3D12_HEAP_TYPE_UPLOAD, CPU_RING, false)?;
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: persistently mapped upload buffer.
+        unsafe {
+            b.Map(0, None, Some(&mut ptr)).ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            let va = b.GetGPUVirtualAddress();
+            Some((b, va, ptr as usize))
+        }
+    })
+    .as_ref()
+}
+
+/// Copies `size` bytes from CPU-reachable title memory `address` into our UPLOAD ring with `align` alignment.
+/// Returns `(ring_resource, offset_in_ring, gpu_va)`.
+pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    if address == 0 || size == 0 || u64::from(size) > (16 << 20) {
+        return None;
+    }
+    if !nova_d3d12x::device::backend().cpu_reaches(address, u64::from(size)) {
+        return None;
+    }
+    let (res, base, ptr) = cpu_ring()?;
+    let align = align.max(16);
+    let step = u64::from(size).next_multiple_of(align);
+    let off = loop {
+        let cur = CPU_RING_NEXT.load(Relaxed);
+        let aligned = cur.next_multiple_of(align);
+        let start = if aligned + step > CPU_RING { 0 } else { aligned };
+        if CPU_RING_NEXT.compare_exchange(cur, start + step, Relaxed, Relaxed).is_ok() {
+            break start;
+        }
+    };
+    // SAFETY: `cpu_reaches(address, size)` checked above; `[off..off + size]` is inside our persistently mapped upload ring.
+    unsafe {
+        std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
+    }
+    Some((res.clone(), off, base + off))
+}
+
 /// An aligned copy in our ring for an unaligned structured or typed buffer SRV (e.g. R32G32B32_FLOAT 12-byte elements
 /// needing `align = 768 = lcm(256, 12)`): returns (ring resource, byte offset in ring).
 pub fn aligned_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64)> {
@@ -685,9 +736,15 @@ fn queue(p: &Placed, from: u32) -> bool {
     let Some(g) = gpu() else {
         return false;
     };
-    let Some((source, room)) = crate::mem::gpu_address(p.address) else {
-        COUNTS[6].fetch_add(1, Relaxed);
-        return false;
+    let (source, room) = match crate::mem::gpu_address(p.address) {
+        Some(v) => v,
+        None => match u32::try_from(p.layout.size).ok().and_then(|sz| cpu_buffer_copy(p.address, sz, 256)) {
+            Some((_, _, va)) => (va, p.layout.size),
+            None => {
+                COUNTS[6].fetch_add(1, Relaxed);
+                return false;
+            }
+        },
     };
     // SAFETY: a live texture.
     let desc = unsafe { p.texture.GetDesc() };

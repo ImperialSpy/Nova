@@ -928,7 +928,9 @@ fn index_buffer(l: &mut NovaList, v: Option<IndexView>) {
         unsafe { l.list.IASetIndexBuffer(None) };
         return;
     };
-    let Some((va, room)) = crate::mem::gpu_address(v.address) else {
+    let Some((va, room)) = crate::mem::gpu_address(v.address)
+        .or_else(|| crate::placed::cpu_buffer_copy(v.address, v.size, 16).map(|(_, _, va)| (va, u64::from(v.size))))
+    else {
         COUNTS[6].fetch_add(1, Relaxed);
         return;
     };
@@ -945,13 +947,17 @@ fn vertex_buffers(l: &mut NovaList, start: u32, count: u32, views: Option<&[Vert
     let host: Vec<D3D12_VERTEX_BUFFER_VIEW> = match views {
         Some(v) => v
             .iter()
-            .map(|v| match crate::mem::gpu_address(v.address) {
-                Some((va, room)) => D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: va,
-                    SizeInBytes: u64::from(v.size).min(room) as u32,
-                    StrideInBytes: v.stride,
-                },
-                None => D3D12_VERTEX_BUFFER_VIEW::default(),
+            .map(|v| {
+                match crate::mem::gpu_address(v.address)
+                    .or_else(|| crate::placed::cpu_buffer_copy(v.address, v.size, 16).map(|(_, _, va)| (va, u64::from(v.size))))
+                {
+                    Some((va, room)) => D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: va,
+                        SizeInBytes: u64::from(v.size).min(room) as u32,
+                        StrideInBytes: v.stride,
+                    },
+                    None => D3D12_VERTEX_BUFFER_VIEW::default(),
+                }
             })
             .collect(),
         None => vec![D3D12_VERTEX_BUFFER_VIEW::default(); count as usize],
@@ -1019,12 +1025,21 @@ fn table_offset(handle: u64) -> u32 {
 
 /// Sets the pipeline, root signature, heaps, user data and root views for a draw (`compute`: a dispatch); false:
 /// the draw is left out.
+fn needs_missing_dsv(l: &NovaList) -> bool {
+    l.draw.depth.is_none()
+        && nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This)
+            .is_some_and(|p| p.graphics.as_ref().is_some_and(|g| g.depth_format != 0))
+}
+
 fn bind(l: &mut NovaList, compute: bool) -> bool {
     let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
     };
-    if hp.compute != compute || (!compute && hp.stages.first().is_some_and(|s| s.shader.stage == "mesh")) || (!compute && !l.draw.viewports)
+    if hp.compute != compute
+        || (!compute && hp.stages.first().is_some_and(|s| s.shader.stage == "mesh"))
+        || (!compute && !l.draw.viewports)
+        || (!compute && needs_missing_dsv(l))
     {
         COUNTS[5].fetch_add(1, Relaxed);
         return false;
@@ -1037,7 +1052,7 @@ fn bind_mesh(l: &mut NovaList) -> bool {
         COUNTS[1].fetch_add(1, Relaxed);
         return false;
     };
-    if hp.compute || !hp.stages.first().is_some_and(|s| s.shader.stage == "mesh") || !l.draw.viewports {
+    if hp.compute || !hp.stages.first().is_some_and(|s| s.shader.stage == "mesh") || !l.draw.viewports || needs_missing_dsv(l) {
         COUNTS[5].fetch_add(1, Relaxed);
         return false;
     }
@@ -1261,6 +1276,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     INDEXED_VIEWS.fetch_add(1, Relaxed);
                 }
             }
+            if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
+                crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
+            }
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
                 MEMORY_USERS.fetch_add(1, Relaxed);
             }
@@ -1321,6 +1339,15 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                                 crate::placed::root_constant_copy(a, 16 << 10).unwrap_or(zero)
                             }
                             Some((va, _)) if a != 0 => va,
+                            _ if a != 0 && !matches!(kind, RootView::Unordered) => {
+                                crate::placed::cpu_buffer_copy(a, 16 << 10, 256).map_or_else(
+                                    || {
+                                        COUNTS[6].fetch_add(1, Relaxed);
+                                        zero
+                                    },
+                                    |(_, _, va)| va,
+                                )
+                            }
                             _ => {
                                 COUNTS[6].fetch_add(1, Relaxed);
                                 if matches!(kind, RootView::Unordered) { sink } else { zero }
