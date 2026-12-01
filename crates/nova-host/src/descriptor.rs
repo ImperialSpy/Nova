@@ -468,6 +468,135 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
     }
 }
 
+/// Single CPU-only null buffer SRV slot reused by batched `CopyDescriptors` in `relocate_table` (avoids calling
+/// `CreateShaderResourceView` per null slot on the hot path).
+struct NullSlot(#[allow(dead_code)] ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE);
+// SAFETY: D3D12 objects are free-threaded; slot is read-only after init.
+unsafe impl Send for NullSlot {}
+// SAFETY: as above.
+unsafe impl Sync for NullSlot {}
+
+fn null_srv_slot(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static SLOT: std::sync::OnceLock<Option<NullSlot>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| {
+        let _va = crate::mem::driver_allocates();
+        // SAFETY: plain 1-slot CPU-only heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            let h = heap.GetCPUDescriptorHandleForHeapStart();
+            null_srv(device, h, true);
+            Some(NullSlot(heap, h))
+        }
+    })
+    .as_ref()
+    .map(|s| s.1)
+}
+
+/// Copies `srcs.len()` descriptors into a contiguous destination starting at `dst_start` in ONE `CopyDescriptors`
+/// call, coalescing adjacent source handles into ranges.
+/// SAFETY: `dst_start..dst_start + srcs.len() * step` and all `srcs` are valid handles in live heaps of `kind`.
+unsafe fn copy_contiguous_dst(
+    device: &ID3D12Device,
+    dst_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    srcs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    step: usize,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+) {
+    let total = srcs.len() as u32;
+    if total == 0 {
+        return;
+    }
+    if total == 1 {
+        unsafe { device.CopyDescriptorsSimple(1, dst_start, srcs[0], kind) };
+        return;
+    }
+    let mut src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(srcs.len());
+    let mut src_sizes: Vec<u32> = Vec::with_capacity(srcs.len());
+    for &s in srcs {
+        if let (Some(last_s), Some(last_n)) = (src_starts.last(), src_sizes.last_mut())
+            && s.ptr == last_s.ptr + (*last_n as usize) * step
+        {
+            *last_n += 1;
+        } else {
+            src_starts.push(s);
+            src_sizes.push(1);
+        }
+    }
+    if src_starts.len() == 1 {
+        unsafe { device.CopyDescriptorsSimple(total, dst_start, src_starts[0], kind) };
+        return;
+    }
+    unsafe {
+        device.CopyDescriptors(
+            1,
+            &dst_start,
+            Some(&total),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            Some(src_sizes.as_ptr()),
+            kind,
+        );
+    }
+}
+
+/// Copies arbitrary `(dst, src)` descriptor pairs in ONE `CopyDescriptors` call, coalescing adjacent ranges on both
+/// sides.
+/// SAFETY: all handles are valid in live heaps of `kind`.
+unsafe fn copy_pairs(
+    device: &ID3D12Device,
+    pairs: &[(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)],
+    step: usize,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    if pairs.len() == 1 {
+        unsafe { device.CopyDescriptorsSimple(1, pairs[0].0, pairs[0].1, kind) };
+        return;
+    }
+    let mut dst_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(pairs.len());
+    let mut dst_sizes: Vec<u32> = Vec::with_capacity(pairs.len());
+    let mut src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(pairs.len());
+    let mut src_sizes: Vec<u32> = Vec::with_capacity(pairs.len());
+    for &(d, s) in pairs {
+        if let (Some(ld), Some(ln)) = (dst_starts.last(), dst_sizes.last_mut())
+            && d.ptr == ld.ptr + (*ln as usize) * step
+        {
+            *ln += 1;
+        } else {
+            dst_starts.push(d);
+            dst_sizes.push(1);
+        }
+        if let (Some(ls), Some(ln)) = (src_starts.last(), src_sizes.last_mut())
+            && s.ptr == ls.ptr + (*ln as usize) * step
+        {
+            *ln += 1;
+        } else {
+            src_starts.push(s);
+            src_sizes.push(1);
+        }
+    }
+    unsafe {
+        device.CopyDescriptors(
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            Some(dst_sizes.as_ptr()),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            Some(src_sizes.as_ptr()),
+            kind,
+        );
+    }
+}
+
 /// Combined hot path for `draw.rs`: uses a shared `RwLock::read()` fast path when no slots in `index..index+n`
 /// changed (95%+ of draws -> zero contention across all 8 recording threads!), and executes `CopyDescriptorsSimple`
 /// **outside** the `HEAPS` lock whenever slots do need bringing in.
@@ -537,12 +666,17 @@ pub fn prepare_table(
         false
     });
     if need_write {
-        let mut copies: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE)> = Vec::new();
+        let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
+        let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
+        let mut copy_step = 0usize;
+        let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         with(|all| {
             let (title_start, title_step, count, has_visible) = {
                 let Some(h) = all.get(&(heap as usize)) else {
                     return;
                 };
+                copy_step = h.step as usize;
+                copy_kind = h.kind;
                 (h.title_start, h.title_step, h.count, h.visible.is_some())
             };
             if do_ensure && has_visible {
@@ -573,8 +707,9 @@ pub fn prepare_table(
                     );
                     let cb = sh.cbs.get(&si).copied();
                     let tex = sh.textures.get(&si).cloned();
-                    let (to_shadow, to_visible, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.kind);
-                    copies.push((to_shadow, to_visible, from, k));
+                    let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
+                    shadow_pairs.push((to_shadow, from));
+                    visible_pairs.push((to_visible, from));
                     ENSURED.fetch_add(1, Relaxed);
                     if let Some(hm) = all.get_mut(&(heap as usize)) {
                         if let Some(e) = hm.sources.get_mut(i as usize) {
@@ -616,12 +751,12 @@ pub fn prepare_table(
                 }
             }
         });
-        // Run D3D12 descriptor copies OUTSIDE the `HEAPS` lock so all 8 worker threads copy in parallel!
-        for (to_shadow, to_visible, from, k) in copies {
-            // SAFETY: slots of our live heaps, a CPU-only shadow as the source.
+        // Run batched D3D12 descriptor copies OUTSIDE the `HEAPS` lock so all 8 worker threads copy in parallel!
+        if !shadow_pairs.is_empty() {
+            // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
             unsafe {
-                g.device.CopyDescriptorsSimple(1, to_shadow, from, k);
-                g.device.CopyDescriptorsSimple(1, to_visible, to_shadow, k);
+                copy_pairs(&g.device, &shadow_pairs, copy_step, copy_kind);
+                copy_pairs(&g.device, &visible_pairs, copy_step, copy_kind);
             }
         }
     }
@@ -667,8 +802,83 @@ pub fn ensure_bindless(heap: This) {
             }
         }
     }
-    for i in dirty {
-        ensure(heap, i, 1);
+    if dirty.is_empty() {
+        return;
+    }
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(dirty.len());
+    let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(dirty.len());
+    let mut copy_step = 0usize;
+    let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    with(|all| {
+        let Some(h) = all.get(&(heap as usize)) else {
+            return;
+        };
+        if h.visible.is_none() {
+            return;
+        }
+        copy_step = h.step as usize;
+        copy_kind = h.kind;
+        for i in dirty {
+            let at = title_start + u64::from(i) * title_step;
+            let Some((src, write)) = nova_d3d12x::view::tag_at(at) else {
+                continue;
+            };
+            let h = all.get(&(heap as usize)).expect("there");
+            if src == at || h.sources.get(i as usize) == Some(&(src, write)) {
+                continue;
+            }
+            let Some((sheap, si)) = locate(src) else {
+                continue;
+            };
+            let Some(sh) = all.get(&(sheap as usize)) else {
+                continue;
+            };
+            if sh.kind != h.kind || si >= sh.shadow_count {
+                continue;
+            }
+            let (from, stride, kind, addr) = (
+                handle(sh.shadow_start, sh.step, si),
+                sh.strides.get(si as usize).copied().unwrap_or(0),
+                sh.kinds.get(si as usize).copied().unwrap_or(0),
+                sh.addrs.get(si as usize).copied().unwrap_or(0),
+            );
+            let cb = sh.cbs.get(&si).copied();
+            let tex = sh.textures.get(&si).cloned();
+            let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
+            shadow_pairs.push((to_shadow, from));
+            visible_pairs.push((to_visible, from));
+            ENSURED.fetch_add(1, Relaxed);
+            if let Some(hm) = all.get_mut(&(heap as usize)) {
+                if let Some(e) = hm.sources.get_mut(i as usize) {
+                    *e = (src, write);
+                }
+                hm.set_stride(i, stride);
+                if let Some(e) = hm.kinds.get_mut(i as usize) {
+                    *e = kind;
+                }
+                if let Some(e) = hm.addrs.get_mut(i as usize) {
+                    *e = addr;
+                }
+                match cb {
+                    Some(c) => hm.cbs.insert(i, c),
+                    None => hm.cbs.remove(&i),
+                };
+                match tex {
+                    Some(t) => hm.textures.insert(i, t),
+                    None => hm.textures.remove(&i),
+                };
+            }
+        }
+    });
+    if !shadow_pairs.is_empty() {
+        // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
+        unsafe {
+            copy_pairs(&g.device, &shadow_pairs, copy_step, copy_kind);
+            copy_pairs(&g.device, &visible_pairs, copy_step, copy_kind);
+        }
     }
 }
 
@@ -680,9 +890,12 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
     }
     let g = gpu()?;
     let mut cbs_to_refresh: Vec<RingRefresh> = Vec::new();
-    let mut copies: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>)> = Vec::with_capacity(n as usize);
+    let mut srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(n as usize);
+    let mut dst_start = D3D12_CPU_DESCRIPTOR_HANDLE::default();
+    let mut copy_step = 0usize;
     let mut need_fence = 0u64;
     let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let null_handle = null_srv_slot(&g.device);
     // Runs 100% under `HEAPS.read()` — never blocks `prepare_table`, `strides_of`, or other threads!
     let relocated = with_read(|all| {
         let h = all.get(&(heap as usize))?;
@@ -692,6 +905,7 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         let (title_start, title_step, visible_start, step, kind, shadow_count, dyn_base, dyn_len) =
             (h.title_start, h.title_step, h.visible_start, h.step, h.kind, h.shadow_count, h.dyn_base, h.dyn_len);
         copy_kind = kind;
+        copy_step = step as usize;
         let slot = {
             let mut ring = h.dyn_ring.lock().unwrap_or_else(|e| e.into_inner());
             let off = if ring.0 + n > dyn_len { 0 } else { ring.0 };
@@ -705,10 +919,10 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
             }
             dyn_base + off
         };
+        dst_start = handle(visible_start, step, slot);
         for k in 0..n {
             let ti = title_index.saturating_add(k);
             let at = title_start + u64::from(ti) * title_step;
-            let dst_vis = handle(visible_start, step, slot + k);
             let mut from_opt: Option<D3D12_CPU_DESCRIPTOR_HANDLE> = None;
             let mut stride = 0u32;
             if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
@@ -733,7 +947,11 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                     cbs_to_refresh.push(cb);
                 }
             }
-            copies.push((dst_vis, from_opt));
+            if let Some(from) = from_opt.or(null_handle) {
+                srcs.push(from);
+            } else {
+                srcs.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
+            }
             // `slot + k` is exclusively reserved for this call by `dyn_ring`, so writing its stride is race-free.
             h.set_visible_stride(slot + k, stride);
         }
@@ -744,15 +962,10 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         RING_WAITS.fetch_add(1, Relaxed);
         g.wait_for(need_fence);
     }
-    // Execute descriptor copies OUTSIDE `HEAPS` lock so all 8 worker threads copy in parallel!
-    for (dst_vis, from_opt) in copies {
-        // SAFETY: `dst_vis` is exclusively reserved in our dynamic ring; `from` is in a live CPU-only shadow heap.
-        unsafe {
-            match from_opt {
-                Some(from) => g.device.CopyDescriptorsSimple(1, dst_vis, from, copy_kind),
-                None => null_srv(&g.device, dst_vis, true),
-            }
-        }
+    // Execute ONE batched `CopyDescriptors` call OUTSIDE `HEAPS` lock so all 8 worker threads copy in parallel!
+    if !srcs.is_empty() && null_handle.is_some() {
+        // SAFETY: `dst_start..` is exclusively reserved in our dynamic ring; all `srcs` are live CPU-only shadow slots.
+        unsafe { copy_contiguous_dst(&g.device, dst_start, &srcs, copy_step, copy_kind) };
     }
     for r in cbs_to_refresh {
         r.run();

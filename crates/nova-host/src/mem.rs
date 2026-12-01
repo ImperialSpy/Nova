@@ -530,40 +530,57 @@ impl Host for CardHost {
         if let Some(Blk::Ram { va }) = self.blocks.get(&block) {
             // SAFETY: as below, in PC memory (NOVA_ALL_RAM).
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, va.cast::<u8>().add(tile as usize * TILE as usize), TILE as usize) };
-            record_mirror_hash(from);
+            record_mirror_hash(from, MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed));
             return;
         }
         if let Some(Blk::Heap { ptr: Some(p), .. }) = self.blocks.get(&block) {
             // SAFETY: `from` is a 64 KB page of PC memory of the title's; the tile is inside the mapped heap.
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, p.add(tile as usize * TILE as usize), TILE as usize) };
-            record_mirror_hash(from);
+            record_mirror_hash(from, MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 }
 
-/// Fast 4-word sample hash across a 64 KiB `Blk::Pool` page (one `u64` per 16 KiB).
+/// Page hash across a 64 KiB `Blk::Pool` page.
+/// When `dense` is true (menu / Bink video, <= 8192 mirrored pages), hashes one `u64` per 64 bytes (1024 words =
+/// every cache line) so small bright sprites/logos never fall between sample points; otherwise hashes 4 words (16 KiB
+/// stride) to keep gameplay overhead low.
 /// SAFETY: `at` is always inside a live `Blk::Pool` view (`MapViewOfFile3`, `SEC_COMMIT | PAGE_READWRITE`),
 /// which stays mapped for the lifetime of the process.
-fn sample_page_hash(at: u64) -> u64 {
+fn sample_page_hash(at: u64, dense: bool) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let p = at as *const u8;
     // SAFETY: `at..at + 64 KiB` is a committed pool page.
     unsafe {
-        for k in 0..4usize {
-            let w = p.add(k * 16384).cast::<u64>().read_unaligned();
-            h ^= w;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        if dense {
+            let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+            let mut off = 0usize;
+            while off < 65536 {
+                let w0 = p.add(off).cast::<u64>().read_unaligned();
+                let w1 = p.add(off + 128).cast::<u64>().read_unaligned();
+                h = (h ^ w0).wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = (h2 ^ w1).wrapping_mul(0x0000_0100_0000_01b3);
+                off += 256;
+            }
+            h ^ h2.rotate_left(17)
+        } else {
+            for k in 0..4usize {
+                let w = p.add(k * 16384).cast::<u64>().read_unaligned();
+                h ^= w;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
         }
     }
-    h
 }
 
 static MIRROR_HASHES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+static MIRROR_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIRROR_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn record_mirror_hash(at: u64) {
-    let h = sample_page_hash(at);
+fn record_mirror_hash(at: u64, dense: bool) {
+    let h = sample_page_hash(at, dense);
     let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
     m.get_or_insert_with(HashMap::new).insert(at, h);
 }
@@ -577,17 +594,32 @@ pub fn refresh_dirty_mirrors() -> u64 {
     n
 }
 
+/// Current number of CPU-mirrored physical pages (O(1) read lock).
+pub fn mirrored_page_count() -> u64 {
+    MEM.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |x| x.report.mirrored_pages)
+}
+
 /// Periodic / per-frame scan of all mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
 /// Bink video planes) that bypassed `write_physical`. Also marks changed pages dirty for `placed.rs` texture detiles.
 pub fn refresh_cpu_mirrors() -> u64 {
     let changed = with(|x| {
+        let dense = x.report.mirrored_pages <= 8192;
+        let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);
         // Move the map out in O(1) so `copy_to_tile` -> `record_mirror_hash` never deadlocks on `MIRROR_HASHES`.
         let mut prev = {
             let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
-            h.take().unwrap_or_default()
+            if prev_dense != dense {
+                h.take();
+                HashMap::new()
+            } else {
+                h.take().unwrap_or_default()
+            }
         };
         let pages = x.refresh_mirrors_returning(|_page, at| {
-            let now = sample_page_hash(at);
+            let now = sample_page_hash(at, dense);
             match prev.get(&at) {
                 Some(&old) => old != now,
                 None => true,

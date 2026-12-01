@@ -746,9 +746,17 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
     }
     // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty), ~0 ns when empty).
     crate::mem::refresh_dirty_mirrors();
-    // During loading screens (when `present()` is not being called), still run a periodic CPU mirror scan so
-    // CPU-VA DirectStorage writes land before draws; during active rendering, `present()` runs it once per frame.
-    {
+    // When mirrored page count is small (menu / Bink video playback, ~4k pages), sweep CPU mirrors once per frame
+    // right BEFORE `placed::record()` and execution so Y/Cb/Cr video planes are detiled in the same frame they are
+    // drawn (and `present()` skips the duplicate sweep for that frame).
+    if crate::mem::mirrored_page_count() <= 8192 {
+        let f = PRESENT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        if MIRROR_SWEEP_FRAME.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
+            crate::mem::refresh_cpu_mirrors();
+        }
+    } else {
+        // During loading screens (when `present()` is not being called), still run a periodic CPU mirror scan so
+        // CPU-VA DirectStorage writes land before draws; during active rendering, `present()` runs it once per frame.
         static LAST_FALLBACK_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let no_recent_present = LAST_PRESENT
             .lock()
@@ -1552,16 +1560,20 @@ fn show_busiest() -> bool {
 static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Incremented once per `present()` call (used by `descriptor::ensure_bindless` to scan once per frame).
 pub static PRESENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Frame number for which `execute()` already ran `refresh_cpu_mirrors()` (avoids triple-sweeping in menu/video).
+static MIRROR_SWEEP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
-    PRESENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cur_frame = PRESENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
-    // Refresh GPU mirror tiles for any CPU-written mirrored pages (e.g. Bink video planes, CPU-VA DirectStorage).
-    let t_mir = std::time::Instant::now();
-    crate::mem::refresh_cpu_mirrors();
-    TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Refresh GPU mirror tiles for any CPU-written mirrored pages (skip if `execute()` already swept this frame).
+    if MIRROR_SWEEP_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
+        let t_mir = std::time::Instant::now();
+        crate::mem::refresh_cpu_mirrors();
+        TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     // Refresh CPU-rewritten single-mip placed textures (e.g. Bink video planes).
     let t_tex = std::time::Instant::now();
     crate::placed::refresh_cpu_textures();
