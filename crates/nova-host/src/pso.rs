@@ -81,6 +81,9 @@ pub struct HostPipeline {
     pub root: ID3D12RootSignature,
     pub compute: bool,
     pub stages: Vec<Stage>,
+    /// Precomputed once at PSO creation (avoids per-draw `format!` / shader map lookups on the hot path).
+    pub builder: bool,
+    pub skipped: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -424,7 +427,9 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
     } else {
         graphics(g, p, &root, &stages)?
     };
-    Ok(HostPipeline { pso, root, compute, stages: bound })
+    let builder = bound.iter().any(|s| translated(&s.shader).is_some_and(|t| t.builder));
+    let skipped = crate::draw::is_skipped_shaders(&p.shaders);
+    Ok(HostPipeline { pso, root, compute, stages: bound, builder, skipped })
 }
 
 fn graphics(
@@ -506,7 +511,7 @@ fn graphics(
     }
     // The console's rectangles (topology type 19: three corners of a rectangle each): a geometry stage completes
     // each from the three vertices (victory-shader rect_list_gs, as VIctory's pipeline/host.rs); drawn as one triangle
-    // they covered half the target (run cleartest: half the interface plane written).
+    // they covered half the target.
     let rect_gs = if s.topology_type == 19 && stages[0].0.stage != "mesh" {
         let vs = &translated(stages[0].0).ok_or("gone")?.host.dxil;
         let ps = stages.get(1).and_then(|(sh, _)| translated(sh)).map(|t| &t.host.dxil[..]);

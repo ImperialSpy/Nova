@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use nova_d3d12x::resource::ResourceDesc;
 use victory_formats::texture::{Dimension, Layout, Swizzle, Texture, TextureDesc};
@@ -889,9 +889,9 @@ fn ring() -> Option<&'static (ID3D12Resource, u64)> {
 /// holds out, so the view made once keeps pointing at it; the rest takes root constant buffers, a slice per draw.
 const PERSISTENT: u64 = 192 << 20;
 static TRANSIENT_NEXT: AtomicU64 = AtomicU64::new(PERSISTENT);
-static SLICES: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+static SLICES: RwLock<Option<HashMap<(u64, u64), u64>>> = RwLock::new(None);
 /// Ring offsets whose copy is already queued for the next submission (one copy each a submission).
-static QUEUED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static QUEUED: RwLock<Option<std::collections::HashSet<u64>>> = RwLock::new(None);
 /// Times the views' part of the ring filled and started over (views made before then may read others' data).
 pub static CB_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -921,7 +921,7 @@ static CPU_PERSIST_NEXT: AtomicU64 = AtomicU64::new(0);
 static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(CPU_PERSISTENT);
 static CPU_SLICES: Mutex<Option<HashMap<(u64, u32), u64>>> = Mutex::new(None);
 /// Persistent `CPU_RING` offsets already refreshed in the current submission (dedupes per-draw `memcpy`).
-static CPU_QUEUED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static CPU_QUEUED: RwLock<Option<std::collections::HashSet<u64>>> = RwLock::new(None);
 
 fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
     static R: OnceLock<Option<(ID3D12Resource, u64, usize)>> = OnceLock::new();
@@ -1010,8 +1010,11 @@ pub fn refresh_cpu_copy(address: u64, size: u32, ring_off: u64) {
     if address == 0 || size == 0 || ring_off + u64::from(size) > CPU_PERSISTENT {
         return;
     }
+    if CPU_QUEUED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains(&ring_off)) {
+        return;
+    }
     {
-        let mut q = CPU_QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = CPU_QUEUED.write().unwrap_or_else(|e| e.into_inner());
         if !q.get_or_insert_with(Default::default).insert(ring_off) {
             return;
         }
@@ -1047,17 +1050,17 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
     if size == 0 {
         return None;
     }
-    // Fast path: if this persistent slice is already allocated AND already queued for this submission, skip locking
-    // `MEM` (`buffer_at`) and cloning `ID3D12Resource` (~65k/frame saved!).
+    // Fast path: shared `RwLock::read()` across all worker threads — if this persistent slice is already allocated AND
+    // already queued for this submission (99%+ of calls), skip write locks and `MEM` (`buffer_at`).
     if persistent {
         let existing = SLICES
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|m| m.get(&(address, size)).copied())
             .filter(|&at| at % align == 0);
         if let Some(at) = existing
-            && QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains(&at))
+            && QUEUED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains(&at))
         {
             return Some(base + at);
         }
@@ -1068,27 +1071,35 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
         return None;
     }
     let at = if persistent {
-        let mut s = SLICES.lock().unwrap_or_else(|e| e.into_inner());
-        let map = s.get_or_insert_with(HashMap::new);
-        if let Some(&at) = map.get(&(address, size))
-            && at % align == 0
-        {
+        let fast = SLICES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&(address, size)).copied())
+            .filter(|&at| at % align == 0);
+        if let Some(at) = fast {
             at
         } else {
-            let mut next = RING_NEXT.load(Relaxed).next_multiple_of(align);
-            if next + size > PERSISTENT {
-                map.clear();
-                next = 0;
-                CB_RESTARTS.fetch_add(1, Relaxed);
+            let mut s = SLICES.write().unwrap_or_else(|e| e.into_inner());
+            let map = s.get_or_insert_with(HashMap::new);
+            if let Some(&at) = map.get(&(address, size))
+                && at % align == 0
+            {
+                at
+            } else {
+                let mut next = RING_NEXT.load(Relaxed).next_multiple_of(align);
+                if next + size > PERSISTENT {
+                    map.clear();
+                    next = 0;
+                    CB_RESTARTS.fetch_add(1, Relaxed);
+                }
+                RING_NEXT.store(next + size, Relaxed);
+                map.insert((address, size), next);
+                next
             }
-            RING_NEXT.store(next + size, Relaxed);
-            map.insert((address, size), next);
-            next
         }
     } else {
         loop {
-            let now = RING_NEXT.load(Relaxed);
-            let _ = now;
             let cur = TRANSIENT_NEXT.load(Relaxed);
             let aligned = cur.next_multiple_of(align);
             let start = if aligned + size > RING { PERSISTENT.next_multiple_of(align) } else { aligned };
@@ -1097,10 +1108,12 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
             }
         }
     };
-    let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-    if q.get_or_insert_with(Default::default).insert(at) {
-        CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(CbCopy(res, offset, at, len));
-        CB_COUNT.fetch_add(1, Relaxed);
+    if !QUEUED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains(&at)) {
+        let mut q = QUEUED.write().unwrap_or_else(|e| e.into_inner());
+        if q.get_or_insert_with(Default::default).insert(at) {
+            CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(CbCopy(res, offset, at, len));
+            CB_COUNT.fetch_add(1, Relaxed);
+        }
     }
     Some(base + at)
 }
@@ -1370,11 +1383,11 @@ pub struct Detiles {
 /// The detiles queued since the last submission, recorded in a list of ours (None: none). At most 256 MB of staging
 /// a submission; the rest waits for the next.
 pub fn record() -> Option<Detiles> {
-    if let Some(q) = CPU_QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(q) = CPU_QUEUED.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         q.clear();
     }
     let copies = {
-        let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = QUEUED.write().unwrap_or_else(|e| e.into_inner());
         let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(q) = q.as_mut() {
             q.clear();

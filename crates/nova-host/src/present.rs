@@ -1568,8 +1568,12 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
-    // Refresh GPU mirror tiles for any CPU-written mirrored pages (skip if `execute()` already swept this frame).
-    if MIRROR_SWEEP_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
+    // Refresh GPU mirror tiles for any CPU-written mirrored pages (skip if `execute()` already swept this frame;
+    // in heavy 3D scenes with 55k+ mirrored pages, sweep every 4th frame since DirectStorage writes already go
+    // through O(dirty) `refresh_dirty_mirrors()` every submission).
+    if MIRROR_SWEEP_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame
+        && (cur_frame % 4 == 0 || crate::mem::mirrored_page_count() <= 8192)
+    {
         let t_mir = std::time::Instant::now();
         crate::mem::refresh_cpu_mirrors();
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

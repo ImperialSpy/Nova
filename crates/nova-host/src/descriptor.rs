@@ -517,6 +517,36 @@ unsafe fn copy_contiguous_dst(
         unsafe { device.CopyDescriptorsSimple(1, dst_start, srcs[0], kind) };
         return;
     }
+    if srcs.len() <= 64 {
+        let mut src_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+        let mut src_sizes = [0u32; 64];
+        let mut count = 0usize;
+        for &s in srcs {
+            if count > 0 && s.ptr == src_starts[count - 1].ptr + (src_sizes[count - 1] as usize) * step {
+                src_sizes[count - 1] += 1;
+            } else {
+                src_starts[count] = s;
+                src_sizes[count] = 1;
+                count += 1;
+            }
+        }
+        if count == 1 {
+            unsafe { device.CopyDescriptorsSimple(total, dst_start, src_starts[0], kind) };
+            return;
+        }
+        unsafe {
+            device.CopyDescriptors(
+                1,
+                &dst_start,
+                Some(&total),
+                count as u32,
+                src_starts.as_ptr(),
+                Some(src_sizes.as_ptr()),
+                kind,
+            );
+        }
+        return;
+    }
     let mut src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(srcs.len());
     let mut src_sizes: Vec<u32> = Vec::with_capacity(srcs.len());
     for &s in srcs {
@@ -885,17 +915,19 @@ pub fn ensure_bindless(heap: This) {
 /// If a table at `title_index..title_index + n` extends past the visible heap's direct cap, copies its descriptors
 /// (and strides) into the dynamic ring below `memdir::base()` and returns the new starting slot index.
 pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
-    if n == 0 {
+    if n == 0 || n > 128 {
         return None;
     }
     let g = gpu()?;
-    let mut cbs_to_refresh: Vec<RingRefresh> = Vec::new();
-    let mut srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(n as usize);
+    let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
+    let mut cbs_len = 0usize;
+    let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
+    let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 128];
     let mut dst_start = D3D12_CPU_DESCRIPTOR_HANDLE::default();
     let mut copy_step = 0usize;
     let mut need_fence = 0u64;
     let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    let null_handle = null_srv_slot(&g.device);
+    let mut any_null = false;
     // Runs 100% under `HEAPS.read()` — never blocks `prepare_table`, `strides_of`, or other threads!
     let relocated = with_read(|all| {
         let h = all.get(&(heap as usize))?;
@@ -934,7 +966,12 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                 from_opt = Some(handle(sh.shadow_start, sh.step, si));
                 stride = sh.strides.get(si as usize).copied().unwrap_or(0);
                 if let Some(&cb) = sh.cbs.get(&si) {
-                    cbs_to_refresh.push(cb);
+                    if cbs_len < cbs_stack.len() {
+                        cbs_stack[cbs_len] = cb;
+                        cbs_len += 1;
+                    } else {
+                        cbs_overflow.push(cb);
+                    }
                 }
             }
             if from_opt.is_none()
@@ -944,13 +981,18 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
                 from_opt = Some(handle(h.shadow_start, h.step, ti));
                 stride = h.strides.get(ti as usize).copied().unwrap_or(0);
                 if let Some(&cb) = h.cbs.get(&ti) {
-                    cbs_to_refresh.push(cb);
+                    if cbs_len < cbs_stack.len() {
+                        cbs_stack[cbs_len] = cb;
+                        cbs_len += 1;
+                    } else {
+                        cbs_overflow.push(cb);
+                    }
                 }
             }
-            if let Some(from) = from_opt.or(null_handle) {
-                srcs.push(from);
+            if let Some(from) = from_opt {
+                srcs[k as usize] = from;
             } else {
-                srcs.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
+                any_null = true;
             }
             // `slot + k` is exclusively reserved for this call by `dyn_ring`, so writing its stride is race-free.
             h.set_visible_stride(slot + k, stride);
@@ -958,16 +1000,26 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
         RELOCATED.fetch_add(1, Relaxed);
         Some(slot)
     });
+    relocated?;
+    if any_null {
+        let null_handle = null_srv_slot(&g.device)?;
+        for s in &mut srcs[..n as usize] {
+            if s.ptr == 0 {
+                *s = null_handle;
+            }
+        }
+    }
     if need_fence > g.done() {
         RING_WAITS.fetch_add(1, Relaxed);
         g.wait_for(need_fence);
     }
     // Execute ONE batched `CopyDescriptors` call OUTSIDE `HEAPS` lock so all 8 worker threads copy in parallel!
-    if !srcs.is_empty() && null_handle.is_some() {
-        // SAFETY: `dst_start..` is exclusively reserved in our dynamic ring; all `srcs` are live CPU-only shadow slots.
-        unsafe { copy_contiguous_dst(&g.device, dst_start, &srcs, copy_step, copy_kind) };
+    // SAFETY: `dst_start..` is exclusively reserved in our dynamic ring; all `srcs` are live CPU-only shadow slots.
+    unsafe { copy_contiguous_dst(&g.device, dst_start, &srcs[..n as usize], copy_step, copy_kind) };
+    for r in &cbs_stack[..cbs_len] {
+        r.run();
     }
-    for r in cbs_to_refresh {
+    for r in cbs_overflow {
         r.run();
     }
     relocated

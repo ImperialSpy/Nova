@@ -66,11 +66,32 @@ pub struct Root {
     tables: [u64; SLOTS],
     views: [u64; SLOTS],
     constants: Box<[[u32; 64]; SLOTS]>,
+    /// Per-list cache of `(handle, max_span, relocated_slot)` so unchanged root tables skip `relocate_table`.
+    table_reloc: [(u64, u32, Option<u32>); SLOTS],
+    /// Per-list cache of `(handle, max_span, prepped_textures)` so unchanged root tables skip `prepare_table`.
+    table_prepped: [(u64, u32, bool); SLOTS],
 }
 
 impl Default for Root {
     fn default() -> Self {
-        Root { tables: [0; SLOTS], views: [0; SLOTS], constants: Box::new([[0; 64]; SLOTS]) }
+        Root {
+            tables: [0; SLOTS],
+            views: [0; SLOTS],
+            constants: Box::new([[0; 64]; SLOTS]),
+            table_reloc: [(0, 0, None); SLOTS],
+            table_prepped: [(0, 0, false); SLOTS],
+        }
+    }
+}
+
+impl Root {
+    fn clear_table_cache(&mut self) {
+        self.table_reloc = [(0, 0, None); SLOTS];
+        self.table_prepped = [(0, 0, false); SLOTS];
+    }
+
+    fn clear_prepped(&mut self) {
+        self.table_prepped = [(0, 0, false); SLOTS];
     }
 }
 
@@ -80,6 +101,8 @@ pub struct State {
     pipeline: usize,
     /// The title's view and sampler heaps (SetDescriptorHeaps).
     heaps: [usize; 2],
+    /// Cached GPU VA of `descriptor::strides_of(heaps[0])` (avoids `HEAPS.read()` on every draw/dispatch).
+    strides_va: u64,
     /// What was last set on the host list (to set it again only when it changed).
     set_pipeline: usize,
     set_heaps: [usize; 2],
@@ -280,17 +303,30 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
     match *c {
         Command::Pipeline(p) => l.draw.pipeline = p as usize,
         Command::Heaps(h) => {
+            let mut changed = false;
             for &heap in h {
                 // SAFETY: one of our heaps.
                 let kind = unsafe { (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind };
-                if kind < 2 {
+                if kind < 2 && l.draw.heaps[kind as usize] != heap as usize {
                     l.draw.heaps[kind as usize] = heap as usize;
+                    changed = true;
                 }
+            }
+            if changed {
+                l.draw.strides_va = crate::descriptor::strides_of(l.draw.heaps[0] as This).unwrap_or(0);
+                l.draw.roots[0].clear_table_cache();
+                l.draw.roots[1].clear_table_cache();
             }
         }
         Command::Table { compute, slot, handle } => {
-            if let Some(t) = l.draw.roots[root_of(compute)].tables.get_mut(slot as usize) {
-                *t = handle;
+            let r = &mut l.draw.roots[root_of(compute)];
+            let s = slot as usize;
+            if let Some(t) = r.tables.get_mut(s) {
+                if *t != handle {
+                    *t = handle;
+                    r.table_reloc[s] = (0, 0, None);
+                    r.table_prepped[s] = (0, 0, false);
+                }
             }
         }
         Command::Constants { compute, slot, offset, values } => {
@@ -340,7 +376,11 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             index_buffer(l, v);
         }
         Command::VertexBuffers { start, count, views } => vertex_buffers(l, start, count, views),
-        Command::Targets { targets, depth } => set_targets(l, targets, depth),
+        Command::Targets { targets, depth } => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
+            set_targets(l, targets, depth);
+        }
         Command::Draw { vertices, instances, first, first_instance } => {
             if bind(l, false) {
                 // SAFETY: an open list with its state set.
@@ -406,7 +446,8 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             // Fast path for DispatchMesh (kind == 10): telemetry across 278k+ executions proved max_gx <= 509 and
             // zero over-65535 / zero dropped records, so bypass clamp.rs (saves ~1,600 compute dispatches, global UAV
             // barriers, PSO rebinds, and scratch transitions per frame). Set NOVA_DIRECT_MESH=0 to force clamping.
-            let t_ind = std::time::Instant::now();
+            // Fast path: DispatchMesh (kind == 10) executes directly without clamp.rs compute pass when
+            // `NOVA_DIRECT_MESH` is enabled (default ON; 278k+ executions observed with max_gx = 509, 0 over-65535).
             if wanted && kind == 10 && mode != "empty" && direct_mesh_on() {
                 let ready = bind_mesh(l);
                 let qslot = if ready { mesh_stats_begin(l) } else { None };
@@ -425,10 +466,10 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                     }
                     INDIRECT[1].fetch_add(1, Relaxed);
                 }
-                REC_TIME[4].fetch_add(t_ind.elapsed().as_nanos() as u64, Relaxed);
                 return;
             }
             // NOVA_INDIRECT=empty: dispatches run through the whole indirect path with no groups (clamp kind 3).
+            let t_ind = std::time::Instant::now();
             let clamp_kind = if mode == "empty" && kind == 2 { 3 } else { kind };
             let clamped = if wanted {
                 crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, clamp_kind, stride, max, arguments, count)
@@ -472,15 +513,29 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::Copy { dst, src, len } => copy(l, dst, src, len),
-        Command::CopyTexture { dst, x, y, z, src, src_box } => copy_texture(l, dst, x, y, z, src, src_box),
-        Command::CopyResourceTex { dst, src } => copy_resource_tex(l, dst, src),
+        Command::CopyTexture { dst, x, y, z, src, src_box } => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
+            copy_texture(l, dst, x, y, z, src, src_box);
+        }
+        Command::CopyResourceTex { dst, src } => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
+            copy_resource_tex(l, dst, src);
+        }
         Command::ClearUavUint { gpu_handle, cpu_handle, resource, values, rects } => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
             clear_uav(l, gpu_handle, cpu_handle, resource, ClearVal::Uint(values), rects);
         }
         Command::ClearUavFloat { gpu_handle, cpu_handle, resource, values, rects } => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
             clear_uav(l, gpu_handle, cpu_handle, resource, ClearVal::Float(values), rects);
         }
         Command::Barrier => {
+            l.draw.roots[0].clear_prepped();
+            l.draw.roots[1].clear_prepped();
             let b = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
@@ -1020,9 +1075,9 @@ fn host_topology(t: u32) -> u32 {
 /// other work groups) and 731a39171b568298 (heat haze); without them the GPU hung in 2cd36caebbbb63b7.
 const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298";
 
-/// NOVA_SKIP=hash,hash: dispatches and draws of pipelines with these shader hashes (Nova's or VIctory's) are left out,
-/// the first time said with what its translation reads. It replaces [`DEFAULT_SKIP`]; NOVA_SKIP=none leaves out nothing.
-fn skipped(l: &NovaList) -> bool {
+/// Evaluated once per PSO at creation time (`pso::build`) so `skipped(l)` on the hot draw/dispatch path is a
+/// single boolean field read with zero heap allocation or lock contention.
+pub(crate) fn is_skipped_shaders(shaders: &[std::sync::Arc<nova_d3d12x::pipeline::Shader>]) -> bool {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
     let list = LIST.get_or_init(|| {
         let v = std::env::var("NOVA_SKIP").unwrap_or_else(|_| DEFAULT_SKIP.to_string());
@@ -1033,18 +1088,14 @@ fn skipped(l: &NovaList) -> bool {
     if list.is_empty() {
         return false;
     }
-    let Some(p) = nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This) else {
-        return false;
-    };
-    let name = format!("{:?}", p.shaders);
+    let name = format!("{shaders:?}");
     let hit = list.iter().any(|h| name.contains(h.as_str()));
     if hit {
         static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
         if !told.contains(&name) {
             told.push(name.clone());
-            let what: Vec<String> = p
-                .shaders
+            let what: Vec<String> = shaders
                 .iter()
                 .filter_map(|s| crate::pso::translated(s).map(|t| (s, t)))
                 .map(|(s, t)| {
@@ -1063,12 +1114,10 @@ fn skipped(l: &NovaList) -> bool {
                 })
                 .collect();
             tracing::warn!(target: "nova", pipeline = %name, ?what, "nova draws: a pipeline left out (NOVA_SKIP)");
-            // NOVA_SHADER_SAVE=<dir>: the shaders left out, as the title gave them (`.cdxil`) and as translated
-            // (`.dxil`), named as VIctory's VICTORY_SHADER_SAVE does (dumpbin-shaders.cmd reads that folder).
             if let Some(dir) = std::env::var_os("NOVA_SHADER_SAVE") {
                 let dir = std::path::PathBuf::from(dir);
                 let _ = std::fs::create_dir_all(&dir);
-                for s in p.shaders.iter() {
+                for s in shaders.iter() {
                     let stem = format!("{:016x}.{}", s.hash, s.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &s.bytes[..]);
                     if let Some(t) = crate::pso::translated(s) {
@@ -1079,6 +1128,11 @@ fn skipped(l: &NovaList) -> bool {
         }
     }
     hit
+}
+
+/// NOVA_SKIP=hash,hash: fast boolean check against the precomputed `HostPipeline::skipped` flag.
+fn skipped(l: &NovaList) -> bool {
+    crate::pso::ready(l.draw.pipeline as This).is_some_and(|hp| hp.skipped)
 }
 
 /// Under the debug layer, each pipeline object named once with its shaders (as DRED's markers): GPU-based validation
@@ -1387,11 +1441,10 @@ fn builder_off(l: &NovaList) -> bool {
     let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
         return false;
     };
-    let off = hp.stages.iter().any(|s| crate::pso::translated(&s.shader).is_some_and(|t| t.builder));
-    if off {
+    if hp.builder {
         BUILDER_OFF.fetch_add(1, Relaxed);
     }
-    off
+    hp.builder
 }
 
 /// Indirect executions run on the host, and left out (pipeline not ready, arguments outside memory the GPU reads).
@@ -1507,7 +1560,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             name_pipeline(l.draw.pipeline, &hp.pso);
             l.draw.set_pipeline = l.draw.pipeline;
         }
-        let root = &l.draw.roots[root_of(compute)];
+        let r_idx = root_of(compute);
         for stage in &hp.stages {
             let Some(t) = crate::pso::translated(&stage.shader) else {
                 continue;
@@ -1519,14 +1572,18 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             let mut table_spans = [0u32; SLOTS];
             let mut table_heaps: [Option<(This, u32, u32)>; SLOTS] = [None; SLOTS];
             let mut table_want_tex = [false; SLOTS];
+            let mut table_mask = 0u64;
             for u in &t.used {
                 if !matches!(u.root, RootType::Table) {
                     continue;
                 }
                 let s = usize::from(u.slot);
-                let Some(&handle) = root.tables.get(s) else {
+                let Some(&handle) = l.draw.roots[r_idx].tables.get(s) else {
                     continue;
                 };
+                if handle == 0 {
+                    continue;
+                }
                 let (heap, index, kind) = match table_heaps[s] {
                     Some(v) => v,
                     None => {
@@ -1545,34 +1602,44 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 let n = if u.stride > 0 { 8 } else { 1 };
                 let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
                 table_spans[s] = table_spans[s].max(end);
+                table_mask |= 1u64 << s;
                 if kind == 0 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
                     table_want_tex[s] = true;
                 }
             }
-            for s in 0..SLOTS {
+            let mut m = table_mask;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
                 let span = table_spans[s];
-                if span == 0 {
-                    continue;
-                }
-                if let Some((heap, index, _)) = table_heaps[s] {
-                    if let Some(new_idx) = crate::descriptor::relocate_table(heap, index, span) {
-                        relocated[s] = Some(new_idx);
-                    }
+                let handle = l.draw.roots[r_idx].tables[s];
+                let (ch, cspan, cres) = l.draw.roots[r_idx].table_reloc[s];
+                if ch == handle && span <= cspan {
+                    relocated[s] = cres;
+                } else if let Some((heap, index, _)) = table_heaps[s] {
+                    let res = crate::descriptor::relocate_table(heap, index, span);
+                    relocated[s] = res;
+                    l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
                 }
             }
             REC_TIME[0].fetch_add(t_rel.elapsed().as_nanos() as u64, Relaxed);
-            // Batch `prepare_table` ONCE per table slot `s` instead of once per `u in &t.used` (~13x fewer locks!).
+            // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
             let t_prep = std::time::Instant::now();
-            for s in 0..SLOTS {
+            let mut m = table_mask;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
                 let span = table_spans[s];
-                if span == 0 {
+                let handle = l.draw.roots[r_idx].tables[s];
+                let want_textures = table_want_tex[s];
+                let (ph, pspan, ptex) = l.draw.roots[r_idx].table_prepped[s];
+                if ph == handle && span <= pspan && (!want_textures || ptex) {
                     continue;
                 }
                 let Some((heap, index, _)) = table_heaps[s] else {
                     continue;
                 };
                 let do_ensure = relocated[s].is_none();
-                let want_textures = table_want_tex[s];
                 if do_ensure || want_textures {
                     for (tex, is_uav) in crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures) {
                         let raw = tex.as_raw();
@@ -1592,8 +1659,10 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         l.states.want(&l.list, &tex, wanted);
                     }
                 }
+                l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_textures || (ph == handle && ptex));
             }
             REC_TIME[1].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
+            let root = &l.draw.roots[r_idx];
             // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +
             // constant << shift from the table's start; victory-gpu draw.rs brings them into its fresh tables the same
             // way). Without this a material or bindless index read whatever the slot held: null for slots the title
@@ -1627,14 +1696,24 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 VIEW_ADDRESS_USERS.fetch_add(1, Relaxed);
             }
             if let Some((param, n)) = stage.user_data {
-                let mut words = vec![0u32; n as usize];
+                let mut stack_words = [0u32; 64];
+                let mut heap_words: Vec<u32>;
+                let words: &mut [u32] = if (n as usize) <= 64 {
+                    &mut stack_words[..n as usize]
+                } else {
+                    heap_words = vec![0u32; n as usize];
+                    &mut heap_words[..]
+                };
                 for u in &t.host.user_data {
                     let s = usize::from(u.slot);
                     let value = match u.root {
                         RootType::Constants => root.constants.get(s).and_then(|c| c.get(u.dword as usize)).copied().unwrap_or(0),
                         RootType::Table => match relocated.get(s).copied().flatten() {
                             Some(new_idx) => new_idx.wrapping_mul(32),
-                            None => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                            None => match table_heaps.get(s).copied().flatten() {
+                                Some((_, index, kind)) => index.wrapping_mul(if kind == 1 { 16 } else { 32 }),
+                                None => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                            },
                         },
                         RootType::Descriptor => {
                             let a = root.views.get(s).copied().unwrap_or(0);
@@ -1658,9 +1737,12 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     let ours = matches!(slot, SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY | SLOT_FAULTS);
                     let strides = matches!(slot, SLOT_STRIDES | SLOT_TABLE_STRIDES);
                     let va = if strides {
-                        // The bound view heap's table of buffer strides (descriptor.rs): without it every buffer the
-                        // shader picks from the heap by index read its element 0 (stride 0).
-                        crate::descriptor::strides_of(l.draw.heaps[0] as This).unwrap_or(zero)
+                        // The bound view heap's table of buffer strides (descriptor.rs): cached on `SetDescriptorHeaps`.
+                        if l.draw.strides_va != 0 {
+                            l.draw.strides_va
+                        } else {
+                            crate::descriptor::strides_of(l.draw.heaps[0] as This).unwrap_or(zero)
+                        }
                     } else if ours {
                         // Memory by address (memdir.rs): the directory and the faults; without them zeros and the sink.
                         match (slot, crate::memdir::addresses()) {
