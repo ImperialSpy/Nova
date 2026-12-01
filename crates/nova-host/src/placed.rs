@@ -81,7 +81,7 @@ fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// Nullifies any descriptor heap SRVs referencing evicted addresses before deferring `ID3D12Resource` drops via
 /// `after_gpu`, so the GPU can never page-fault on a freed texture.
 pub fn evict_vram_budget() {
-    if !evict_on() {
+    if !evict_on() || !vram_evict_on() {
         return;
     }
     let Some(g) = gpu() else {
@@ -95,6 +95,9 @@ pub fn evict_vram_budget() {
     let now = now_ms();
     let watched: std::collections::HashSet<u64> =
         CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    // Protect textures currently bound in any shader-visible descriptor heap (bindless world textures never
+    // re-call `view()` and would turn permanently black if nullified while still referenced by shaders).
+    let live_bound = crate::descriptor::live_visible_addrs();
     let mut dropped: Vec<ID3D12Resource> = Vec::new();
     let mut evicted_addrs: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut freed_bytes: u64 = 0;
@@ -103,27 +106,30 @@ pub fn evict_vram_budget() {
         let Some(all) = guard.as_mut() else {
             return;
         };
-        let mut candidates: Vec<(u64, u64)> = all
+        let mut candidates: Vec<(u64, u64, u64)> = all
             .iter()
             .filter_map(|(&addr, p)| {
-                // Keep small textures, watched CPU textures, and single-mip 2D textures (UI, fonts, loading screens,
-                // video planes) from short-timeout eviction; focus VRAM budget eviction on 3D mipmapped world textures.
+                // Keep small textures, watched CPU textures, live shader-visible bindless textures, and single-mip
+                // 2D textures (UI, fonts, loading screens, video planes) from VRAM-budget eviction.
                 if p.vram_bytes < (256 << 10)
                     || watched.contains(&addr)
+                    || live_bound.contains(&addr)
                     || (p.mips <= 1 && p.slices <= 1 && idle_ms < 600_000)
                 {
                     return None;
                 }
-                (now.saturating_sub(p.last_used_ms) >= idle_ms).then_some((p.last_used_ms, addr))
+                (now.saturating_sub(p.last_used_ms) >= idle_ms).then_some((p.last_used_ms, addr, p.vram_bytes))
             })
             .collect();
-        if candidates.is_empty() {
+        // Never stall the GPU (`g.wait_for`) to free a trivial amount (< 16 MiB) of unreferenced textures.
+        let avail_bytes: u64 = candidates.iter().map(|c| c.2).sum();
+        if candidates.is_empty() || avail_bytes < (16 << 20) {
             return;
         }
         // Oldest unused textures first (cap per sweep so we drain smoothly without long stalls).
         candidates.sort_unstable();
         let cap_bytes = if target_bytes == u64::MAX { 256 << 20 } else { target_bytes.min(512 << 20) };
-        for (_, addr) in candidates {
+        for (_, addr, _) in candidates {
             if freed_bytes >= cap_bytes || dropped.len() >= 512 {
                 break;
             }
@@ -139,6 +145,15 @@ pub fn evict_vram_budget() {
         }
     }
     if !evicted_addrs.is_empty() {
+        tracing::warn!(
+            target: "nova",
+            evicted = evicted_addrs.len(),
+            freed_mb = freed_bytes >> 20,
+            local_used_mb = local_used >> 20,
+            local_budget_mb = local_budget >> 20,
+            idle_ms,
+            "nova textures: VRAM budget eviction fired"
+        );
         // Wait for in-flight GPU work before overwriting live shader-visible descriptor heap slots with null SRVs.
         g.wait_for(g.submitted());
         crate::descriptor::nullify_placed_addrs(&evicted_addrs);
@@ -156,6 +171,11 @@ pub static DETILE_MIPS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 fn evict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("NOVA_EVICT").is_ok_and(|v| v == "0"))
+}
+
+fn vram_evict_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NOVA_VRAM_EVICT").is_ok_and(|v| v == "0"))
 }
 
 pub fn live_stats() -> (u64, u64) {
@@ -2210,7 +2230,19 @@ pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
         if p.is_empty() && urgent.is_empty() && copies.is_empty() {
             return None;
         }
-        select_batch(&mut p, urgent, 256 << 20, |j| j.staging, |j| j.texture.as_raw() as usize)
+        // Cap per-submission background detile budget (default 64 MiB; override via NOVA_DETILE_BUDGET_MB) so
+        // heavy world-load bursts don't pack hundreds of MiB into one command list and trip Windows' 2s TDR
+        // (`0x887A0007`) on AMD/16 GB RAM systems.
+        static BUDGET_BYTES: OnceLock<u64> = OnceLock::new();
+        let budget = *BUDGET_BYTES.get_or_init(|| {
+            std::env::var("NOVA_DETILE_BUDGET_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&mb| mb >= 8 && mb <= 512)
+                .unwrap_or(64)
+                << 20
+        });
+        select_batch(&mut p, urgent, budget, |j| j.staging, |j| j.texture.as_raw() as usize)
     };
     // Sync CPU-RAM mirrored pages for any non-urgent queued jobs not already synced in `prepare_urgent_jobs`,
     // waiting on any still-in-flight detile fence before overwriting mirror tiles in place.

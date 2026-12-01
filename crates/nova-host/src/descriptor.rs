@@ -2602,6 +2602,24 @@ pub fn written(title_handle: u64, v: &View) {
 
 /// Replaces any shadow/visible descriptor slots pointing to an evicted placed texture's title address with a safe
 /// null SRV so the GPU can never page-fault on a freed `ID3D12Resource`.
+/// Collects all placed texture addresses currently bound in any shader-visible CBV/SRV/UAV heap.
+/// Used by `placed::evict_vram_budget()` so live bindless world textures are never evicted to null SRVs.
+pub fn live_visible_addrs() -> crate::states::FastSet<u64> {
+    let mut out = crate::states::FastSet::default();
+    with_read(|all| {
+        for h in all.values() {
+            if h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && h.visible.is_some() {
+                for &a in &h.addrs {
+                    if a != 0 {
+                        out.insert(a);
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 pub fn nullify_placed_addrs(addrs: &std::collections::HashSet<u64>) {
     if addrs.is_empty() {
         return;

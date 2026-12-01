@@ -1534,7 +1534,7 @@ fn overlay(g: &Gpu) -> Option<&'static Overlay> {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 64,
+                    NumDescriptors: 128,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1902,6 +1902,8 @@ pub(crate) fn probe_report(p: Probe, frame: u64) {
 }
 
 fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
+    // Live F11 borderless fullscreen toggle + saved preference restore.
+    crate::splash::poll_hotkeys(p.hwnd);
     // NOVA_SNAP (draw/snap.rs): mid-frame copies whose lists ran by now are reported.
     crate::draw::snap_flush();
     // Every 150 frames: the title's waits between queues (nova-d3d12x queue.rs) as honoured since the start.
@@ -1976,6 +1978,38 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             p.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             p.list.DrawInstanced(3, 1, 0, 0);
         }
+        // Startup shader/pipeline pre-build prompt & progress screen (before the menu).
+        if crate::splash::active()
+            && let Some(stex) = crate::splash::step_and_upload(g, &p.list)
+            && let Some(o) = overlay(g)
+            && let Some(pso) = overlay_pso(g, o, p.format)
+        {
+            if now != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                now = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            let k = (64 + (frame % 64) as usize) * o.step as usize;
+            let mut cpu = o.heap.GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += k;
+            let mut gpu_at = o.heap.GetGPUDescriptorHandleForHeapStart();
+            gpu_at.ptr += k as u64;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            g.device.CreateShaderResourceView(&stex, Some(&raw const srv), cpu);
+            p.list.SetDescriptorHeaps(&[Some(o.heap.clone())]);
+            p.list.SetGraphicsRootSignature(&o.root);
+            p.list.SetPipelineState(&pso);
+            p.list.SetGraphicsRootDescriptorTable(0, gpu_at);
+            p.list.RSSetViewports(&[D3D12_VIEWPORT { Width: p.width as f32, Height: p.height as f32, MaxDepth: 1.0, ..Default::default() }]);
+            p.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: p.width as i32, bottom: p.height as i32 }]);
+            p.list.OMSetRenderTargets(1, Some(&raw const handle), false, None);
+            p.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            p.list.DrawInstanced(3, 1, 0, 0);
+        }
         p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_PRESENT)]);
         let mut probes = Vec::new();
         for (name, t) in [("scene plane", probe_back), ("interface plane", probe_ui), ("busiest target", probe_busy)] {
@@ -2005,6 +2039,57 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
         let t_pres = std::time::Instant::now();
         p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
         TIMING[0].fetch_add(t_pres.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    // If the user chose to pre-build pipelines before the menu, keep refreshing the progress bar
+    // at ~30 Hz until the queues drain or ESC is pressed.
+    if crate::splash::is_building() {
+        let mut tick = frame.wrapping_add(1);
+        while crate::splash::is_building() {
+            crate::splash::poll_hotkeys(p.hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(33));
+            g.wait_for(p.last);
+            unsafe {
+                let i = p.swap.GetCurrentBackBufferIndex();
+                let buffer: ID3D12Resource = p.swap.GetBuffer(i)?;
+                p.alloc.Reset()?;
+                p.list.Reset(&p.alloc, None)?;
+                let handle = g.slot(TARGET_VIEWS + i);
+                g.device.CreateRenderTargetView(&buffer, None, handle);
+                p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                if let Some(stex) = crate::splash::step_and_upload(g, &p.list)
+                    && let Some(o) = overlay(g)
+                    && let Some(pso) = overlay_pso(g, o, p.format)
+                {
+                    let k = (64 + (tick % 64) as usize) * o.step as usize;
+                    let mut cpu = o.heap.GetCPUDescriptorHandleForHeapStart();
+                    cpu.ptr += k;
+                    let mut gpu_at = o.heap.GetGPUDescriptorHandleForHeapStart();
+                    gpu_at.ptr += k as u64;
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                    };
+                    g.device.CreateShaderResourceView(&stex, Some(&raw const srv), cpu);
+                    p.list.SetDescriptorHeaps(&[Some(o.heap.clone())]);
+                    p.list.SetGraphicsRootSignature(&o.root);
+                    p.list.SetPipelineState(&pso);
+                    p.list.SetGraphicsRootDescriptorTable(0, gpu_at);
+                    p.list.RSSetViewports(&[D3D12_VIEWPORT { Width: p.width as f32, Height: p.height as f32, MaxDepth: 1.0, ..Default::default() }]);
+                    p.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: p.width as i32, bottom: p.height as i32 }]);
+                    p.list.OMSetRenderTargets(1, Some(&raw const handle), false, None);
+                    p.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    p.list.DrawInstanced(3, 1, 0, 0);
+                }
+                p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                p.list.Close()?;
+                let states = crate::states::ListStates::default();
+                p.last = g.run_tracked(&[(p.list.cast()?, &states)])?;
+                p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            }
+            tick = tick.wrapping_add(1);
+        }
     }
     Ok(())
 }

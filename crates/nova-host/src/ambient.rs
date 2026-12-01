@@ -19,6 +19,88 @@ use crate::present::gpu;
 /// bound to `CS_ScreenProbes_TemporalResolve`.
 pub const LIGHT_SLOT: (usize, u32) = (1, 176 / 8);
 pub const DEPTH_SLOT: (usize, u32) = (0, 464 / 8);
+/// Root parameter and slot offset of the 3D air inscattering volume UAV (`CS_AccumulateLocalLightInscatteringVolume`).
+pub const AIR_SLOT: (usize, u32) = (1, 32 / 8);
+/// Root parameter and slot offset of the 2D ray-miss reflection UAV (`CS_RayMiss_<8hex>`).
+pub const MISS_SLOT: (usize, u32) = (1, 104 / 8);
+
+/// Which indirect-light / volumetric pass a compute pipeline belongs to (when ray tracing is off).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Resolve,
+    Air,
+    Miss,
+}
+
+/// Identifies whether a compute shader container belongs to one of the RT-off stand-in / clamp roles.
+pub fn role_of(bytes: &[u8]) -> Option<Role> {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    if has(b"CS_ScreenProbes_TemporalResolve") {
+        Some(Role::Resolve)
+    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
+        Some(Role::Air)
+    } else if is_miss(bytes) {
+        Some(Role::Miss)
+    } else {
+        None
+    }
+}
+
+/// `CS_RayMiss_` followed by 8 hex digits (excludes `CS_RayMiss_Volumetrics` and `CS_ScreenProbe_RayMiss`).
+fn is_miss(bytes: &[u8]) -> bool {
+    const TAG: &[u8] = b"CS_RayMiss_";
+    bytes.windows(TAG.len() + 8).any(|w| {
+        w.starts_with(TAG) && w[TAG.len()..].iter().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Air volume luminance cap multiplier (`NOVA_AMBIENT_AIR`, default `1.5`, `0` = off).
+/// Ported from `butucas-build` / `VIctory` (`VICTORY_AMBIENT_AIR`): zeroes NaN/Inf and caps runaway
+/// sky-probe inscattering that causes orange bloom spikes and auto-exposure blackout indoors.
+pub fn air_mult() -> f32 {
+    static MULT: OnceLock<f32> = OnceLock::new();
+    *MULT.get_or_init(|| {
+        if level() <= 0.0 {
+            return 0.0;
+        }
+        let v = match std::env::var("NOVA_AMBIENT_AIR") {
+            Ok(s) => {
+                let s = s.trim().to_lowercase();
+                if s == "0" || s == "off" || s == "false" {
+                    0.0
+                } else {
+                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1.5)
+                }
+            }
+            Err(_) => 1.5,
+        };
+        tracing::warn!(target: "nova", air_mult = v, "nova ambient: NOVA_AMBIENT_AIR");
+        v
+    })
+}
+
+/// Reflection ray-miss luminance cap multiplier (`NOVA_AMBIENT_REFLECT`, default `3.0`, `0` = off).
+pub fn reflect_mult() -> f32 {
+    static MULT: OnceLock<f32> = OnceLock::new();
+    *MULT.get_or_init(|| {
+        if level() <= 0.0 {
+            return 0.0;
+        }
+        let v = match std::env::var("NOVA_AMBIENT_REFLECT") {
+            Ok(s) => {
+                let s = s.trim().to_lowercase();
+                if s == "0" || s == "off" || s == "false" {
+                    0.0
+                } else {
+                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0)
+                }
+            }
+            Err(_) => 3.0,
+        };
+        tracing::warn!(target: "nova", reflect_mult = v, "nova ambient: NOVA_AMBIENT_REFLECT");
+        v
+    })
+}
 
 /// Ambient intensity (`0.0` = off). Default `0.5` when `NOVA_BVH_BUILDER` is not `1`.
 pub fn level() -> f32 {
@@ -385,6 +467,262 @@ pub fn run(
             ..Default::default()
         };
         list.ResourceBarrier(&[uav_barrier2]);
+    }
+    true
+}
+
+// ---------- Air volume (3D) & ray-miss reflection (2D) NaN-zero + luminance clamp ----------
+
+const HLSL_AIR_CLAMP: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { float cap; uint w; uint h; uint d; };
+RWTexture3D<float4> vol : register(u0);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float4 c = vol[at];
+    if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) {
+        vol[at] = float4(0.0, 0.0, 0.0, (asuint(c.a) & 0x7f800000u) == 0x7f800000u ? 0.0 : c.a);
+        return;
+    }
+    float has = dot(c.rgb, LUMA);
+    if (has > cap && has > 1e-6) {
+        vol[at] = float4(c.rgb * (cap / has), c.a);
+    }
+}
+"#;
+
+const HLSL_REFLECT_CLAMP: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { float cap; uint w; uint h; uint pad; };
+RWTexture2D<float4> img : register(u0);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= w || at.y >= h) return;
+    float4 c = img[at.xy];
+    if (any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u)) {
+        img[at.xy] = float4(0.0, 0.0, 0.0, (asuint(c.a) & 0x7f800000u) == 0x7f800000u ? 0.0 : c.a);
+        return;
+    }
+    float has = dot(c.rgb, LUMA);
+    if (has > cap && has > 1e-6) {
+        img[at.xy] = float4(c.rgb * (cap / has), c.a);
+    }
+}
+"#;
+
+struct ClampPass {
+    root: ID3D12RootSignature,
+    pso_air: ID3D12PipelineState,
+    pso_reflect: ID3D12PipelineState,
+}
+
+unsafe impl Send for ClampPass {}
+unsafe impl Sync for ClampPass {}
+
+fn compile_cs(src: &str) -> Option<ID3DBlob> {
+    let mut blob: Option<ID3DBlob> = None;
+    let mut err: Option<ID3DBlob> = None;
+    unsafe {
+        if let Err(e) = D3DCompile(
+            src.as_ptr().cast(),
+            src.len(),
+            s!("ambient_clamp.hlsl"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut blob,
+            Some(&mut err),
+        ) {
+            let msg = err
+                .as_ref()
+                .map(|b| std::str::from_utf8(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).unwrap_or(""))
+                .unwrap_or("");
+            tracing::error!(target: "nova", error = %e, msg, "nova ambient: clamp HLSL compile failed");
+            return None;
+        }
+    }
+    blob
+}
+
+fn clamp_pass() -> Option<&'static ClampPass> {
+    static CP: OnceLock<Option<ClampPass>> = OnceLock::new();
+    CP.get_or_init(|| {
+        let g = gpu()?;
+        let blob_air = compile_cs(HLSL_AIR_CLAMP)?;
+        let blob_ref = compile_cs(HLSL_REFLECT_CLAMP)?;
+        unsafe {
+            let bc_air = std::slice::from_raw_parts(blob_air.GetBufferPointer().cast::<u8>(), blob_air.GetBufferSize());
+            let bc_ref = std::slice::from_raw_parts(blob_ref.GetBufferPointer().cast::<u8>(), blob_ref.GetBufferSize());
+            let root: ID3D12RootSignature = g.device.CreateRootSignature(0, bc_air).ok()?;
+            let desc_air = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc_air.as_ptr().cast(), BytecodeLength: bc_air.len() },
+                ..Default::default()
+            };
+            let pso_air: ID3D12PipelineState = g.device.CreateComputePipelineState(&desc_air).ok()?;
+            let desc_ref = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc_ref.as_ptr().cast(), BytecodeLength: bc_ref.len() },
+                ..Default::default()
+            };
+            let pso_reflect: ID3D12PipelineState = g.device.CreateComputePipelineState(&desc_ref).ok()?;
+            Some(ClampPass { root, pso_air, pso_reflect })
+        }
+    })
+    .as_ref()
+}
+
+fn float_uav_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(DXGI_FORMAT_R11G11B10_FLOAT),
+        DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        _ => None,
+    }
+}
+
+/// Zeroes NaN/Inf and clamps runaway luminance in the 3D air inscattering volume (`CS_AccumulateLocalLightInscatteringVolume`).
+pub fn run_air(
+    list: &ID3D12GraphicsCommandList,
+    states: &mut crate::states::ListStates,
+    volume: &ID3D12Resource,
+) -> bool {
+    let mult = air_mult();
+    if mult <= 0.0 {
+        return false;
+    }
+    let (Some(g), Some(p), Some(cp)) = (gpu(), pass(), clamp_pass()) else {
+        return false;
+    };
+    let d = unsafe { volume.GetDesc() };
+    let Some(uav_fmt) = float_uav_format(d.Format) else {
+        return false;
+    };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || d.Width == 0
+        || d.Height == 0
+        || d.DepthOrArraySize == 0
+    {
+        return false;
+    }
+    let pair = {
+        let mut n = p.next.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = *n;
+        *n = (cur + 1) % RING_PAIRS;
+        cur
+    };
+    let uav_idx = pair * 2 + 1;
+    let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: p.cpu_start + (uav_idx * p.step) as usize };
+    let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: p.gpu_start + u64::from(uav_idx * p.step) };
+    let w = d.Width as u32;
+    let h = d.Height;
+    let depth = u32::from(d.DepthOrArraySize);
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: uav_fmt,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: depth },
+        },
+    };
+    states.want(list, volume, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let cap = (mult * level()).max(0.05);
+    let constants: [u32; 4] = [cap.to_bits(), w, h, depth];
+    unsafe {
+        g.device.CreateUnorderedAccessView(volume, None::<&ID3D12Resource>, Some(&raw const uav_desc), uav_cpu);
+        let bar = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[bar]);
+        list.SetDescriptorHeaps(&[Some(p.heap.clone())]);
+        list.SetComputeRootSignature(&cp.root);
+        list.SetPipelineState(&cp.pso_air);
+        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, uav_gpu);
+        list.Dispatch(w.div_ceil(8), h.div_ceil(8), depth.div_ceil(2));
+        let bar2 = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[bar2]);
+    }
+    true
+}
+
+/// Zeroes NaN/Inf and clamps runaway sky-cube luminance in the 2D ray-miss reflection image (`CS_RayMiss_<8hex>`).
+pub fn run_reflect(
+    list: &ID3D12GraphicsCommandList,
+    states: &mut crate::states::ListStates,
+    target: &ID3D12Resource,
+) -> bool {
+    let mult = reflect_mult();
+    if mult <= 0.0 {
+        return false;
+    }
+    let (Some(g), Some(p), Some(cp)) = (gpu(), pass(), clamp_pass()) else {
+        return false;
+    };
+    let d = unsafe { target.GetDesc() };
+    let Some(uav_fmt) = float_uav_format(d.Format) else {
+        return false;
+    };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || d.Width == 0
+        || d.Height == 0
+    {
+        return false;
+    }
+    let pair = {
+        let mut n = p.next.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = *n;
+        *n = (cur + 1) % RING_PAIRS;
+        cur
+    };
+    let uav_idx = pair * 2 + 1;
+    let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: p.cpu_start + (uav_idx * p.step) as usize };
+    let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: p.gpu_start + u64::from(uav_idx * p.step) };
+    let w = d.Width as u32;
+    let h = d.Height;
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: uav_fmt,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    states.want(list, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let cap = (mult * level()).max(0.1);
+    let constants: [u32; 4] = [cap.to_bits(), w, h, 0];
+    unsafe {
+        g.device.CreateUnorderedAccessView(target, None::<&ID3D12Resource>, Some(&raw const uav_desc), uav_cpu);
+        let bar = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[bar]);
+        list.SetDescriptorHeaps(&[Some(p.heap.clone())]);
+        list.SetComputeRootSignature(&cp.root);
+        list.SetPipelineState(&cp.pso_reflect);
+        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, uav_gpu);
+        list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        let bar2 = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[bar2]);
     }
     true
 }

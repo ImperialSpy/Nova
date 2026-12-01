@@ -164,8 +164,8 @@ pub struct State {
     strides_va: u64,
     /// Cached whether the currently bound graphics pipeline has a non-zero depth format.
     pipeline_has_depth: bool,
-    /// Cached whether the currently bound compute pipeline is `CS_ScreenProbes_TemporalResolve`.
-    is_probe_resolve: bool,
+    /// Cached indirect-light / volumetric role of the currently bound compute pipeline (when RT is off).
+    ambient_role: Option<crate::ambient::Role>,
     /// Reusable scratch buffer for textures collected during `relocate_table` / `prepare_table`.
     reloc_texs: Vec<(ID3D12Resource, bool)>,
     /// Per-list recording time accumulators (flushed once in `closing()` to avoid cross-core atomic false sharing).
@@ -565,28 +565,29 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
         Command::Pipeline(p) => {
             if l.draw.pipeline != p as usize {
                 l.draw.pipeline = p as usize;
-                static PIPE_INFO: std::sync::RwLock<Option<std::collections::HashMap<usize, (bool, bool)>>> =
+                static PIPE_INFO: std::sync::RwLock<Option<std::collections::HashMap<usize, (bool, Option<crate::ambient::Role>)>>> =
                     std::sync::RwLock::new(None);
                 let cached = PIPE_INFO
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .and_then(|m| m.get(&(p as usize)).copied());
-                let (has_depth, is_probe) = match cached {
+                let (has_depth, role) = match cached {
                     Some(v) => v,
                     None => {
                         let pp = nova_d3d12x::pipeline::pipeline(p);
                         let v = (
                             pp.is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0)),
-                            crate::ambient::level() > 0.0
-                                && pp.is_some_and(|pp| {
-                                    pp.shaders.iter().any(|s| {
-                                        s.stage == "compute"
-                                            && s.bytes
-                                                .windows(b"CS_ScreenProbes_TemporalResolve".len())
-                                                .any(|w| w == b"CS_ScreenProbes_TemporalResolve")
-                                    })
-                                }),
+                            if crate::ambient::level() > 0.0 {
+                                pp.and_then(|pp| {
+                                    pp.shaders
+                                        .iter()
+                                        .filter(|s| s.stage == "compute")
+                                        .find_map(|s| crate::ambient::role_of(&s.bytes))
+                                })
+                            } else {
+                                None
+                            },
                         );
                         PIPE_INFO
                             .write()
@@ -597,7 +598,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                     }
                 };
                 l.draw.pipeline_has_depth = has_depth;
-                l.draw.is_probe_resolve = is_probe;
+                l.draw.ambient_role = role;
             }
         }
         Command::Heaps(h) => {
@@ -737,8 +738,8 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 mark(l);
                 unsafe { l.list.Dispatch(x, y, z) };
                 l.draw.uav_clean = false;
-                if l.draw.is_probe_resolve {
-                    maybe_run_ambient(l);
+                if let Some(role) = l.draw.ambient_role {
+                    maybe_run_ambient(l, role);
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
                 l.work = true;
@@ -817,8 +818,8 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
                 if kind == 2 {
                     l.draw.uav_clean = false;
-                    if l.draw.is_probe_resolve {
-                        maybe_run_ambient(l);
+                    if let Some(role) = l.draw.ambient_role {
+                        maybe_run_ambient(l, role);
                     }
                 }
                 if let Some(slot) = qslot {
@@ -1779,32 +1780,68 @@ fn host_topology(t: u32) -> u32 {
 /// other work groups) and 731a39171b568298 (heat haze); without them the GPU hung in 2cd36caebbbb63b7.
 const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298,61921113cf0c6b03";
 
-/// Runs the ambient lighting stand-in right after `CS_ScreenProbes_TemporalResolve` when `NOVA_AMBIENT > 0`.
-fn maybe_run_ambient(l: &mut NovaList) {
-    static SEEN: AtomicU64 = AtomicU64::new(0);
+/// Runs the ambient lighting stand-in / air-volume & ray-miss NaN-zero clamps when `NOVA_AMBIENT > 0`.
+fn maybe_run_ambient(l: &mut NovaList, role: crate::ambient::Role) {
     let r = &l.draw.roots[1];
-    let (l_slot, l_off) = crate::ambient::LIGHT_SLOT;
-    let (d_slot, d_off) = crate::ambient::DEPTH_SLOT;
-    let loc = r.table_loc.get(l_slot).copied().flatten();
-    let light = loc.and_then(|(l_heap, l_idx, _, _)| crate::descriptor::texture_at_slot(l_heap, l_idx.saturating_add(l_off)));
-    let depth = r
-        .table_loc
-        .get(d_slot)
-        .copied()
-        .flatten()
-        .and_then(|(d_heap, d_idx, _, _)| crate::descriptor::texture_at_slot(d_heap, d_idx.saturating_add(d_off)));
-    let ran = light
-        .as_ref()
-        .is_some_and(|lt| crate::ambient::run(&l.list, &mut l.states, lt, depth.as_ref()));
-    let n = SEEN.fetch_add(1, Relaxed) + 1;
-    if n <= 4 || n == 60 {
-        let ldesc = light.as_ref().map(|t| {
-            // SAFETY: live resource.
-            let d = unsafe { t.GetDesc() };
-            (d.Width, d.Height, d.Format.0, d.Flags.0)
-        });
-        tracing::warn!(target: "nova", n, ran, has_loc = loc.is_some(), ?ldesc, has_depth = depth.is_some(), "nova ambient: probe resolve hook");
-    }
+    let ran = match role {
+        crate::ambient::Role::Resolve => {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let (l_slot, l_off) = crate::ambient::LIGHT_SLOT;
+            let (d_slot, d_off) = crate::ambient::DEPTH_SLOT;
+            let loc = r.table_loc.get(l_slot).copied().flatten();
+            let light = loc.and_then(|(l_heap, l_idx, _, _)| crate::descriptor::texture_at_slot(l_heap, l_idx.saturating_add(l_off)));
+            let depth = r
+                .table_loc
+                .get(d_slot)
+                .copied()
+                .flatten()
+                .and_then(|(d_heap, d_idx, _, _)| crate::descriptor::texture_at_slot(d_heap, d_idx.saturating_add(d_off)));
+            let ok = light
+                .as_ref()
+                .is_some_and(|lt| crate::ambient::run(&l.list, &mut l.states, lt, depth.as_ref()));
+            let n = SEEN.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n == 60 {
+                let ldesc = light.as_ref().map(|t| {
+                    let d = unsafe { t.GetDesc() };
+                    (d.Width, d.Height, d.Format.0, d.Flags.0)
+                });
+                tracing::warn!(target: "nova", n, ran = ok, has_loc = loc.is_some(), ?ldesc, has_depth = depth.is_some(), "nova ambient: probe resolve hook");
+            }
+            ok
+        }
+        crate::ambient::Role::Air => {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let (a_slot, a_off) = crate::ambient::AIR_SLOT;
+            let loc = r.table_loc.get(a_slot).copied().flatten();
+            let vol = loc.and_then(|(h, idx, _, _)| crate::descriptor::texture_at_slot(h, idx.saturating_add(a_off)));
+            let ok = vol.as_ref().is_some_and(|v| crate::ambient::run_air(&l.list, &mut l.states, v));
+            let n = SEEN.fetch_add(1, Relaxed) + 1;
+            if n <= 3 || n == 60 {
+                let vdesc = vol.as_ref().map(|t| {
+                    let d = unsafe { t.GetDesc() };
+                    (d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+                });
+                tracing::warn!(target: "nova", n, ran = ok, ?vdesc, "nova ambient: air volume clamp hook");
+            }
+            ok
+        }
+        crate::ambient::Role::Miss => {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let (m_slot, m_off) = crate::ambient::MISS_SLOT;
+            let loc = r.table_loc.get(m_slot).copied().flatten();
+            let img = loc.and_then(|(h, idx, _, _)| crate::descriptor::texture_at_slot(h, idx.saturating_add(m_off)));
+            let ok = img.as_ref().is_some_and(|t| crate::ambient::run_reflect(&l.list, &mut l.states, t));
+            let n = SEEN.fetch_add(1, Relaxed) + 1;
+            if n <= 3 || n == 60 {
+                let idesc = img.as_ref().map(|t| {
+                    let d = unsafe { t.GetDesc() };
+                    (d.Width, d.Height, d.Format.0)
+                });
+                tracing::warn!(target: "nova", n, ran = ok, ?idesc, "nova ambient: ray-miss reflection clamp hook");
+            }
+            ok
+        }
+    };
     if ran {
         l.draw.set_pipeline = 0;
         l.draw.set_heaps = [0, 0];

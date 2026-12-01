@@ -34,6 +34,8 @@ mod ambient;
 #[cfg(windows)]
 mod gputime;
 #[cfg(windows)]
+mod splash;
+#[cfg(windows)]
 mod twin;
 
 use nova_d3d12x::device::{self, Backend};

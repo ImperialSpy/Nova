@@ -7,7 +7,7 @@
 //! Kept on disk: translations (shader_cache.rs) and host pipelines (library.rs, named by `pipeline_name`); a
 //! pipeline the title used in an earlier run is made as soon as the title makes it (its recipe), before it is bound.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -214,6 +214,54 @@ pub fn pending_count() -> usize {
     URGENT.lock().unwrap_or_else(|e| e.into_inner()).len() + PREWARM.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
+/// Counts for the startup pre-build progress screen:
+/// `[0]` translate jobs queued, `[1]` translate jobs completed, `[2]` pipelines currently compiling on workers.
+static PROGRESS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// When true (startup "Pre-translate Shaders Only" mode), workers translate console shaders to DXIL
+/// without spending time compiling D3D12 host PSOs until the user enters the game.
+static SHADERS_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_shaders_only(on: bool) {
+    SHADERS_ONLY.store(on, Relaxed);
+}
+
+/// Live snapshot of shader translation and pipeline compilation progress for the startup splash screen.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Progress {
+    pub pending_pipelines: u64,
+    pub translate_queued: u64,
+    pub translate_done: u64,
+    pub in_flight: u64,
+    pub shaders_translated: u64,
+    pub pipelines_made: u64,
+}
+
+impl Progress {
+    /// Total pending items (pipelines waiting in URGENT/PREWARM + pending translate jobs + currently compiling).
+    pub fn remaining(&self) -> u64 {
+        self.pending_pipelines
+            + self.translate_queued.saturating_sub(self.translate_done)
+            + self.in_flight
+    }
+
+    /// Pending shader-translation jobs (for "Pre-translate Shaders Only" mode).
+    pub fn remaining_shaders(&self) -> u64 {
+        self.translate_queued.saturating_sub(self.translate_done) + self.in_flight
+    }
+}
+
+/// Current snapshot of Nova's shader/pipeline queues and worker activity.
+pub fn progress() -> Progress {
+    Progress {
+        pending_pipelines: pending_count() as u64,
+        translate_queued: PROGRESS[0].load(Relaxed),
+        translate_done: PROGRESS[1].load(Relaxed),
+        in_flight: PROGRESS[2].load(Relaxed),
+        shaders_translated: COUNTS[0].load(Relaxed),
+        pipelines_made: COUNTS[2].load(Relaxed),
+    }
+}
+
 fn workers() -> Option<&'static Mutex<Sender<Job>>> {
     static WORK: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     WORK.get_or_init(|| {
@@ -229,17 +277,22 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
             let take = take.clone();
             let _ = std::thread::Builder::new().name(format!("nova pipelines {i}")).spawn(move || {
                 loop {
-                    if let Some(p) = urgent() {
+                    let shaders_only = SHADERS_ONLY.load(Relaxed);
+                    if !shaders_only && let Some(p) = urgent() {
+                        PROGRESS[2].fetch_add(1, Relaxed);
                         make(p as This);
+                        PROGRESS[2].fetch_sub(1, Relaxed);
                         continue;
                     }
-                    if let Some(p) = prewarm() {
+                    if !shaders_only && let Some(p) = prewarm() {
+                        PROGRESS[2].fetch_add(1, Relaxed);
                         if let Some(pp) = pipeline(p as This) {
                             for s in &pp.shaders {
                                 translated(s);
                             }
                             make(p as This);
                         }
+                        PROGRESS[2].fetch_sub(1, Relaxed);
                         continue;
                     }
                     let job = take
@@ -253,17 +306,24 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                     };
                     match job {
                         Ok(Job::Translate(p)) => {
+                            PROGRESS[2].fetch_add(1, Relaxed);
                             if let Some(pp) = pipeline(p as This) {
                                 for s in &pp.shaders {
                                     translated(s);
                                 }
                                 // Used in an earlier run (its recipe is on disk): made now, loaded from the library.
-                                if crate::library::known(&pipeline_name(pp)) {
+                                if !SHADERS_ONLY.load(Relaxed) && crate::library::known(&pipeline_name(pp)) {
                                     make(p as This);
                                 }
                             }
+                            PROGRESS[1].fetch_add(1, Relaxed);
+                            PROGRESS[2].fetch_sub(1, Relaxed);
                         }
-                        Ok(Job::Make(p)) => make(p as This),
+                        Ok(Job::Make(p)) => {
+                            PROGRESS[2].fetch_add(1, Relaxed);
+                            make(p as This);
+                            PROGRESS[2].fetch_sub(1, Relaxed);
+                        }
                         Err(_) => return,
                     }
                 }
@@ -277,6 +337,9 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
 
 fn send(job: Job) {
     if let Some(w) = workers() {
+        if matches!(job, Job::Translate(_)) {
+            PROGRESS[0].fetch_add(1, Relaxed);
+        }
         let _ = w.lock().unwrap_or_else(|e| e.into_inner()).send(job);
     }
 }
