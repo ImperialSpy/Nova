@@ -80,9 +80,14 @@ pub struct HostHeap {
     /// Slots holding a view copied into one of our rings (unaligned CBV, aligned GPU buffer, or persistent CPU buffer):
     /// refreshed when a draw reads the slot (`refresh_constants`).
     cbs: HashMap<u32, RingRefresh>,
+    /// Dense 1-bit-per-slot presence mask for `cbs` so `prepare_table`/`relocate_table` scan 64 slots per cycle
+    /// instead of doing SipHash lookups on empty slots.
+    cbs_bits: Vec<u64>,
     /// Slots holding a host-rendered texture view `(texture, is_uav)`, so `draw.rs` transitions G-Buffer/depth/UAV
     /// textures out of `RENDER_TARGET` / `DEPTH_WRITE` / `COMMON` before shaders read or write them.
     textures: HashMap<u32, (ID3D12Resource, bool)>,
+    /// Dense 1-bit-per-slot presence mask for `textures`.
+    tex_bits: Vec<u64>,
     /// The title heap's memory (slot 0's handle) and its slot size.
     title_start: u64,
     title_step: u64,
@@ -227,6 +232,90 @@ impl HostHeap {
         {
             // SAFETY: inside the mapped buffer (as long as the GPU strides table).
             unsafe { (*at as *mut u32).add(i).write(w) };
+        }
+    }
+
+    #[inline]
+    fn set_cb(&mut self, index: u32, cb: Option<RingRefresh>) {
+        let w = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        match cb {
+            Some(c) => {
+                self.cbs.insert(index, c);
+                if let Some(e) = self.cbs_bits.get_mut(w) {
+                    *e |= bit;
+                }
+            }
+            None => {
+                if self.cbs_bits.get(w).is_some_and(|&e| e & bit != 0) {
+                    self.cbs.remove(&index);
+                    self.cbs_bits[w] &= !bit;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn set_tex(&mut self, index: u32, tex: Option<(ID3D12Resource, bool)>) {
+        let w = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        match tex {
+            Some(t) => {
+                self.textures.insert(index, t);
+                if let Some(e) = self.tex_bits.get_mut(w) {
+                    *e |= bit;
+                }
+            }
+            None => {
+                if self.tex_bits.get(w).is_some_and(|&e| e & bit != 0) {
+                    self.textures.remove(&index);
+                    self.tex_bits[w] &= !bit;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_cb(&self, index: u32) -> bool {
+        self.cbs_bits.get((index >> 6) as usize).is_some_and(|&e| (e >> (index & 63)) & 1 != 0)
+    }
+
+    #[inline]
+    fn has_tex(&self, index: u32) -> bool {
+        self.tex_bits.get((index >> 6) as usize).is_some_and(|&e| (e >> (index & 63)) & 1 != 0)
+    }
+
+    #[inline]
+    fn for_each_bit(bits: &[u64], start: u32, end: u32, mut f: impl FnMut(u32)) {
+        if start >= end || bits.is_empty() {
+            return;
+        }
+        let max_slot = (bits.len() as u64).saturating_mul(64).min(u64::from(end)) as u32;
+        if start >= max_slot {
+            return;
+        }
+        let mut w = (start >> 6) as usize;
+        let last_w = ((max_slot - 1) >> 6) as usize;
+        while w <= last_w {
+            let mut word = bits[w];
+            if word != 0 {
+                let base = (w as u32) << 6;
+                if w == (start >> 6) as usize {
+                    word &= !0u64 << (start & 63);
+                }
+                if w == last_w {
+                    let rem = max_slot & 63;
+                    if rem != 0 {
+                        word &= (1u64 << rem) - 1;
+                    }
+                }
+                while word != 0 {
+                    let b = word.trailing_zeros();
+                    word &= word - 1;
+                    f(base + b);
+                }
+            }
+            w += 1;
         }
     }
 }
@@ -390,8 +479,8 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 sh.kinds.get(si as usize).copied().unwrap_or(0),
                 sh.addrs.get(si as usize).copied().unwrap_or(0),
             );
-            let cb = sh.cbs.get(&si).copied();
-            let tex = sh.textures.get(&si).cloned();
+            let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
+            let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
             let (to_shadow, to_visible, step, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.step, h.kind);
             let _ = step;
             // SAFETY: slots of our heaps, a CPU-only one as the source.
@@ -411,14 +500,8 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 if let Some(e) = hm.addrs.get_mut(i as usize) {
                     *e = addr;
                 }
-                match cb {
-                    Some(c) => hm.cbs.insert(i, c),
-                    None => hm.cbs.remove(&i),
-                };
-                match tex {
-                    Some(t) => hm.textures.insert(i, t),
-                    None => hm.textures.remove(&i),
-                };
+                hm.set_cb(i, cb);
+                hm.set_tex(i, tex);
             }
         }
     });
@@ -662,8 +745,9 @@ pub fn prepare_table(
             }
         }
         // No slots need `ensure` — collect `cbs` and `texs` right here under the shared read lock!
+        let range_end = index.saturating_add(n);
         if do_ensure && !h.cbs.is_empty() {
-            for i in index..index.saturating_add(n) {
+            HostHeap::for_each_bit(&h.cbs_bits, index, range_end, |i| {
                 if let Some(&c) = h.cbs.get(&i) {
                     if cbs_len < cbs_stack.len() {
                         cbs_stack[cbs_len] = c;
@@ -672,27 +756,27 @@ pub fn prepare_table(
                         cbs_overflow.push(c);
                     }
                 }
-            }
+            });
         }
         if want_textures {
             if do_ensure {
                 if !h.textures.is_empty() {
-                    for i in index..index.saturating_add(n) {
+                    HostHeap::for_each_bit(&h.tex_bits, index, range_end, |i| {
                         if let Some(t) = h.textures.get(&i) {
                             texs.push(t.clone());
                         }
-                    }
+                    });
                 }
             } else {
                 let mut last_sh: Option<&HostHeap> = Some(h);
-                for i in index..index.saturating_add(n) {
+                for i in index..range_end {
                     let at = h.title_start + u64::from(i) * h.title_step;
                     let found = if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
                         && let Some((sh, si)) = locate_in_all(all, src, last_sh)
                     {
                         last_sh = Some(sh);
-                        if !sh.textures.is_empty() { sh.textures.get(&si).cloned() } else { None }
-                    } else if !h.textures.is_empty() {
+                        if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None }
+                    } else if h.has_tex(i) {
                         h.textures.get(&i).cloned()
                     } else {
                         None
@@ -742,8 +826,8 @@ pub fn prepare_table(
                         sh.kinds.get(si as usize).copied().unwrap_or(0),
                         sh.addrs.get(si as usize).copied().unwrap_or(0),
                     );
-                    let cb = if !sh.cbs.is_empty() { sh.cbs.get(&si).copied() } else { None };
-                    let tex = if !sh.textures.is_empty() { sh.textures.get(&si).cloned() } else { None };
+                    let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
+                    let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
                     let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
                     shadow_pairs.push((to_shadow, from));
                     visible_pairs.push((to_visible, from));
@@ -759,22 +843,17 @@ pub fn prepare_table(
                         if let Some(e) = hm.addrs.get_mut(i as usize) {
                             *e = addr;
                         }
-                        match cb {
-                            Some(c) => hm.cbs.insert(i, c),
-                            None => hm.cbs.remove(&i),
-                        };
-                        match tex {
-                            Some(t) => hm.textures.insert(i, t),
-                            None => hm.textures.remove(&i),
-                        };
+                        hm.set_cb(i, cb);
+                        hm.set_tex(i, tex);
                     }
                 }
             }
             let Some(h) = all.get(&(heap as usize)) else {
                 return;
             };
+            let range_end = index.saturating_add(n);
             if do_ensure && !h.cbs.is_empty() {
-                for i in index..index.saturating_add(n) {
+                HostHeap::for_each_bit(&h.cbs_bits, index, range_end, |i| {
                     if let Some(&c) = h.cbs.get(&i) {
                         if cbs_len < cbs_stack.len() {
                             cbs_stack[cbs_len] = c;
@@ -783,14 +862,14 @@ pub fn prepare_table(
                             cbs_overflow.push(c);
                         }
                     }
-                }
+                });
             }
             if want_textures && !h.textures.is_empty() {
-                for i in index..index.saturating_add(n) {
+                HostHeap::for_each_bit(&h.tex_bits, index, range_end, |i| {
                     if let Some(t) = h.textures.get(&i) {
                         texs.push(t.clone());
                     }
-                }
+                });
             }
         });
         // Run batched D3D12 descriptor copies OUTSIDE the `HEAPS` lock so all 8 worker threads copy in parallel!
@@ -890,8 +969,8 @@ pub fn ensure_bindless(heap: This) {
                 sh.kinds.get(si as usize).copied().unwrap_or(0),
                 sh.addrs.get(si as usize).copied().unwrap_or(0),
             );
-            let cb = sh.cbs.get(&si).copied();
-            let tex = sh.textures.get(&si).cloned();
+            let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
+            let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
             let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
             shadow_pairs.push((to_shadow, from));
             visible_pairs.push((to_visible, from));
@@ -907,14 +986,8 @@ pub fn ensure_bindless(heap: This) {
                 if let Some(e) = hm.addrs.get_mut(i as usize) {
                     *e = addr;
                 }
-                match cb {
-                    Some(c) => hm.cbs.insert(i, c),
-                    None => hm.cbs.remove(&i),
-                };
-                match tex {
-                    Some(t) => hm.textures.insert(i, t),
-                    None => hm.textures.remove(&i),
-                };
+                hm.set_cb(i, cb);
+                hm.set_tex(i, tex);
             }
         }
     });
@@ -1020,7 +1093,7 @@ pub fn relocate_table(
                 last_sh = Some(sh);
                 from_opt = Some(handle(sh.shadow_start, sh.step, si));
                 stride = sh.strides.get(si as usize).copied().unwrap_or(0);
-                if !sh.cbs.is_empty()
+                if sh.has_cb(si)
                     && let Some(&cb) = sh.cbs.get(&si)
                 {
                     if cbs_len < cbs_stack.len() {
@@ -1031,7 +1104,7 @@ pub fn relocate_table(
                     }
                 }
                 if want_textures
-                    && !sh.textures.is_empty()
+                    && sh.has_tex(si)
                     && let Some(tex) = sh.textures.get(&si)
                 {
                     out_textures.push(tex.clone());
@@ -1043,7 +1116,7 @@ pub fn relocate_table(
             {
                 from_opt = Some(handle(h.shadow_start, h.step, ti));
                 stride = h.strides.get(ti as usize).copied().unwrap_or(0);
-                if !h.cbs.is_empty()
+                if h.has_cb(ti)
                     && let Some(&cb) = h.cbs.get(&ti)
                 {
                     if cbs_len < cbs_stack.len() {
@@ -1054,7 +1127,7 @@ pub fn relocate_table(
                     }
                 }
                 if want_textures
-                    && !h.textures.is_empty()
+                    && h.has_tex(ti)
                     && let Some(tex) = h.textures.get(&ti)
                 {
                     out_textures.push(tex.clone());
@@ -1271,10 +1344,13 @@ pub fn made(heap: This) {
         } else {
             (count, 0, 0)
         };
+        let bit_words = ((shadow_count as usize) + 63) / 64;
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
             cbs: HashMap::new(),
+            cbs_bits: vec![0; bit_words],
             textures: HashMap::new(),
+            tex_bits: vec![0; bit_words],
             title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
             title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
             kinds: vec![0; shadow_count as usize],
@@ -2116,14 +2192,8 @@ pub fn written(title_handle: u64, v: &View) {
             _ => None,
         });
         if let Some(hm) = all.get_mut(&(heap as usize)) {
-            match ring_cb {
-                Some(c) => hm.cbs.insert(index, c),
-                None => hm.cbs.remove(&index),
-            };
-            match host_tex {
-                Some(t) => hm.textures.insert(index, t),
-                None => hm.textures.remove(&index),
-            };
+            hm.set_cb(index, ring_cb);
+            hm.set_tex(index, host_tex);
         }
         let k = kind_of(v, made);
         let va = view_title_address(v);
@@ -2182,8 +2252,8 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         let words: Vec<u32> = (0..n).map(|k| s.strides.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let kinds: Vec<u8> = (0..n).map(|k| s.kinds.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let addrs: Vec<u64> = (0..n).map(|k| s.addrs.get((si + k) as usize).copied().unwrap_or(0)).collect();
-        let cbs: Vec<Option<RingRefresh>> = (0..n).map(|k| s.cbs.get(&(si + k)).copied()).collect();
-        let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| s.textures.get(&(si + k)).cloned()).collect();
+        let cbs: Vec<Option<RingRefresh>> = (0..n).map(|k| if s.has_cb(si + k) { s.cbs.get(&(si + k)).copied() } else { None }).collect();
+        let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| if s.has_tex(si + k) { s.textures.get(&(si + k)).cloned() } else { None }).collect();
         if let Some(dm) = all.get_mut(&(dh as usize)) {
             for (k, w) in words.into_iter().enumerate() {
                 dm.set_stride(di + k as u32, w);
@@ -2199,16 +2269,10 @@ pub fn copied(dst: u64, src: u64, count: u32) {
                 }
             }
             for (k, c) in cbs.into_iter().enumerate() {
-                match c {
-                    Some(c) => dm.cbs.insert(di + k as u32, c),
-                    None => dm.cbs.remove(&(di + k as u32)),
-                };
+                dm.set_cb(di + k as u32, c);
             }
             for (k, t) in texs.into_iter().enumerate() {
-                match t {
-                    Some(t) => dm.textures.insert(di + k as u32, t),
-                    None => dm.textures.remove(&(di + k as u32)),
-                };
+                dm.set_tex(di + k as u32, t);
             }
         }
     });

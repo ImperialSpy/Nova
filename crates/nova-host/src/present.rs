@@ -485,13 +485,13 @@ pub(crate) fn rtv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE
     let described = view.described != 0 || typeless;
     // SAFETY: a live texture; a slot of ours.
     unsafe { g.device.CreateRenderTargetView(&t.texture, described.then_some(&raw const desc), slot) };
-    gone_after("render target view", &t.texture, &format!("format={} dimension={} described={} record={:?}", desc.Format.0, desc.ViewDimension.0, view.described, view.desc));
+    gone_after("render target view", &t.texture, || format!("format={} dimension={} described={} record={:?}", desc.Format.0, desc.ViewDimension.0, view.described, view.desc));
     Some((slot, t.texture))
 }
 
 /// The first render target or depth view after which the device is gone, said once (the views' kind of fault,
 /// run step7).
-pub(crate) fn gone_after(what: &str, texture: &ID3D12Resource, view: &str) {
+pub(crate) fn gone_after(what: &str, texture: &ID3D12Resource, view: impl FnOnce() -> String) {
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(g) = gpu() else {
         return;
@@ -501,6 +501,7 @@ pub(crate) fn gone_after(what: &str, texture: &ID3D12Resource, view: &str) {
         && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         let d = unsafe { texture.GetDesc() };
+        let view = view();
         tracing::error!(target: "nova", error = %e, what, view, texture = ?d, "nova: the device went right after this view");
     }
 }
@@ -1548,6 +1549,11 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
 static DRAWN: Mutex<Option<HashMap<usize, (ID3D12Resource, u64)>>> = Mutex::new(None);
 
 pub(crate) fn drawn_into(t: &ID3D12Resource) {
+    // Only record target draw counts on the frame that will be logged/probed (every 150 frames) or when
+    // NOVA_SHOW=busiest is active; avoids global mutex contention across all recording threads on every draw.
+    if !show_busiest() && PRESENT_FRAME.load(std::sync::atomic::Ordering::Relaxed) % 150 != 0 {
+        return;
+    }
     let mut m = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
     m.get_or_insert_with(HashMap::new).entry(t.as_raw() as usize).or_insert_with(|| (t.clone(), 0)).1 += 1;
 }

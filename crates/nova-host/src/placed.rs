@@ -98,7 +98,7 @@ pub fn unmap_range(start: u64, len: u64) {
         for k in keys {
             if let Some(old) = all.remove(&k) {
                 LIVE_COUNT.fetch_sub(1, Relaxed);
-                LIVE_BYTES.fetch_sub(old.layout.size, Relaxed);
+                LIVE_BYTES.fetch_sub(old.vram_bytes, Relaxed);
                 EVICT_UNMAP.fetch_add(1, Relaxed);
                 unregister_pages(k, &old.pages);
                 dropped.push(old.texture);
@@ -202,6 +202,10 @@ struct Placed {
     texture: ID3D12Resource,
     /// The host texture's format (a typeless family's, when it has one).
     format: u32,
+    /// First console mip present in the host texture (`0` = full mip chain; `> 0` = top unstreamed mips trimmed).
+    base_mip: u32,
+    /// Actual VRAM bytes allocated by the host texture (for `LIVE_BYTES`).
+    vram_bytes: u64,
     mips: u32,
     /// Array slices (1 for 3D).
     slices: u32,
@@ -375,16 +379,35 @@ fn typed(family: u32) -> u32 {
     }
 }
 
-fn make_texture(d: &ResourceDesc, mips: u32) -> Option<(ID3D12Resource, u32)> {
+/// Chooses the largest safe `base_mip <= first` for a 2D/Array/Cube host texture so unstreamed top mips are not
+/// allocated in VRAM, while keeping mip 0 dimensions >= 4 and a multiple of 4 (required by D3D12 for BC formats).
+fn trim_base_mip(d: &ResourceDesc, first: u32, mips: u32) -> u32 {
+    if d.dimension != 3 || first == 0 || first >= mips {
+        return 0;
+    }
+    let mut b = first.min(mips.saturating_sub(1));
+    let h0 = u64::from(d.height.max(1));
+    while b > 0 {
+        let w = d.width >> b;
+        let h = h0 >> b;
+        if w >= 4 && h >= 4 && w % 4 == 0 && h % 4 == 0 {
+            break;
+        }
+        b -= 1;
+    }
+    b
+}
+
+fn make_texture(d: &ResourceDesc, base_mip: u32, mips: u32) -> Option<(ID3D12Resource, u32, u64)> {
     let g = gpu()?;
     let format = family(nova_d3d12x::format::pc_format(d.format));
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
         Alignment: 0,
-        Width: d.width,
-        Height: d.height.max(1),
+        Width: (d.width >> base_mip).max(1),
+        Height: (d.height.max(1) >> base_mip).max(1),
         DepthOrArraySize: d.depth_or_array_size.max(1),
-        MipLevels: mips as u16,
+        MipLevels: mips.saturating_sub(base_mip).max(1) as u16,
         Format: DXGI_FORMAT(format as i32),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -394,6 +417,7 @@ fn make_texture(d: &ResourceDesc, mips: u32) -> Option<(ID3D12Resource, u32)> {
     let _va = crate::mem::driver_allocates();
     // SAFETY: plain creation.
     unsafe {
+        let info = g.device.GetResourceAllocationInfo(0, &[desc]);
         g.device
             .CreateCommittedResource(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -404,8 +428,8 @@ fn make_texture(d: &ResourceDesc, mips: u32) -> Option<(ID3D12Resource, u32)> {
                 &mut t,
             )
             .ok()?;
+        Some((t?, format, info.SizeInBytes))
     }
-    Some((t?, format))
 }
 
 /// The view's most detailed level (word 4 of a texture view's description, after format, dimension, mapping and a
@@ -427,14 +451,16 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     if address == 0 || !(2..=4).contains(&d.dimension) || d.sample_count > 1 || d.flags & 0x7 != 0 {
         return false;
     }
+    let first = first_level(desc);
     let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_with(BTreeMap::new);
-    if all.get(&address).is_some_and(|p| p.desc != *resource) {
-        // Another texture at this memory now (streaming reuses it): the old one goes once the GPU is done with it.
+    if all.get(&address).is_some_and(|p| p.desc != *resource || first < p.base_mip) {
+        // Another texture at this memory now (or higher-detail mips streamed in): the old host copy goes once the GPU
+        // is done with it.
         if let Some(old) = all.remove(&address) {
             COUNTS[7].fetch_add(1, Relaxed);
             LIVE_COUNT.fetch_sub(1, Relaxed);
-            LIVE_BYTES.fetch_sub(old.layout.size, Relaxed);
+            LIVE_BYTES.fetch_sub(old.vram_bytes, Relaxed);
             unregister_pages(address, &old.pages);
             let keep = Keep(vec![old.texture]);
             crate::present::after_gpu(Box::new(move || drop(keep)));
@@ -446,12 +472,13 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         };
         let layout = t.planes[0].layout.clone();
         let mips = layout.desc.mips;
-        let Some((texture, format)) = make_texture(&d, mips) else {
+        let base_mip = trim_base_mip(&d, first, mips);
+        let Some((texture, format, vram_bytes)) = make_texture(&d, base_mip, mips) else {
             return false;
         };
         COUNTS[0].fetch_add(1, Relaxed);
         LIVE_COUNT.fetch_add(1, Relaxed);
-        LIVE_BYTES.fetch_add(layout.size, Relaxed);
+        LIVE_BYTES.fetch_add(vram_bytes, Relaxed);
         let three_d = d.dimension == 4;
         let pages: Vec<u64> = crate::mem::pages_of(address, layout.size).into_iter().flatten().collect();
         register_pages(address, &pages);
@@ -461,6 +488,8 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
                 desc: *resource,
                 texture,
                 format,
+                base_mip,
+                vram_bytes,
                 mips,
                 slices: if three_d { 1 } else { u32::from(d.depth_or_array_size).max(1) },
                 three_d,
@@ -474,7 +503,6 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         );
     }
     let p = all.get_mut(&address).expect("made above");
-    let first = first_level(desc);
     if first >= p.mips {
         return false;
     }
@@ -514,25 +542,58 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     let named = nova_d3d12x::format::pc_format(v.Format.0 as u32);
     v.Format = DXGI_FORMAT(if named != 0 && family(named) == p.format { named } else { typed(p.format) } as i32);
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    let base = p.base_mip;
+    let host_mips = p.mips.saturating_sub(base).max(1);
+    let adjust_mips = |most: &mut u32, count: &mut u32, min_lod: &mut f32| {
+        if base > 0 {
+            *most = most.saturating_sub(base).min(host_mips - 1);
+            if *count != u32::MAX {
+                *count = (*count).min(host_mips - *most).max(1);
+            }
+            if *min_lod > 0.0 {
+                *min_lod = (*min_lod - base as f32).max(0.0);
+            }
+        }
+    };
     let fits = match v.ViewDimension {
         D3D12_SRV_DIMENSION_TEXTURE1D | D3D12_SRV_DIMENSION_TEXTURE1DARRAY => d.dimension == 2,
         D3D12_SRV_DIMENSION_TEXTURE2D => {
             // SAFETY: the 2D member.
-            v.Anonymous.Texture2D.PlaneSlice = 0;
+            unsafe {
+                let t2 = &mut v.Anonymous.Texture2D;
+                adjust_mips(&mut t2.MostDetailedMip, &mut t2.MipLevels, &mut t2.ResourceMinLODClamp);
+                t2.PlaneSlice = 0;
+            }
             d.dimension == 3
         }
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: the 2D array member.
             unsafe {
-                v.Anonymous.Texture2DArray.PlaneSlice = 0;
                 let a = &mut v.Anonymous.Texture2DArray;
+                adjust_mips(&mut a.MostDetailedMip, &mut a.MipLevels, &mut a.ResourceMinLODClamp);
+                a.PlaneSlice = 0;
                 a.FirstArraySlice = a.FirstArraySlice.min(p.slices - 1);
                 a.ArraySize = a.ArraySize.min(p.slices - a.FirstArraySlice).max(1);
             }
             d.dimension == 3
         }
         D3D12_SRV_DIMENSION_TEXTURE3D => d.dimension == 4,
-        D3D12_SRV_DIMENSION_TEXTURECUBE | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => d.dimension == 3 && p.slices % 6 == 0,
+        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+            // SAFETY: the cube member.
+            unsafe {
+                let c = &mut v.Anonymous.TextureCube;
+                adjust_mips(&mut c.MostDetailedMip, &mut c.MipLevels, &mut c.ResourceMinLODClamp);
+            }
+            d.dimension == 3 && p.slices % 6 == 0
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            // SAFETY: the cube array member.
+            unsafe {
+                let ca = &mut v.Anonymous.TextureCubeArray;
+                adjust_mips(&mut ca.MostDetailedMip, &mut ca.MipLevels, &mut ca.ResourceMinLODClamp);
+            }
+            d.dimension == 3 && p.slices % 6 == 0
+        }
         _ => false,
     };
     if !fits {
@@ -1126,6 +1187,7 @@ fn queue(p: &Placed, from: u32) -> bool {
 
 /// Queues the detile of `p` for mip levels `from..to`.
 fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
+    let from = from.max(p.base_mip);
     let to = to.min(p.mips);
     if from >= to {
         return true;
@@ -1152,9 +1214,10 @@ fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
     let mut subs = Vec::new();
     let mut staging = 0u64;
     let mut reach = 0u64;
+    let host_mips = p.mips.saturating_sub(p.base_mip).max(1);
     for slice in 0..p.slices {
         for mip in from..to {
-            let index = mip + slice * p.mips;
+            let index = (mip - p.base_mip) + slice * host_mips;
             let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut rows = 0u32;
             let mut total = 0u64;

@@ -267,6 +267,7 @@ fn status() {
             let bindless_ms = (r_now[2] - r_then[2]) as f64 / 1e6 / df;
             let views_ms = (r_now[3] - r_then[3]) as f64 / 1e6 / df;
             let clamp_ms = (r_now[4] - r_then[4]) as f64 / 1e6 / df;
+            let targets_ms = (r_now[5] - r_then[5]) as f64 / 1e6 / df;
             (frames_then, exec_then, t_then, r_then) = (frames_now, exec_now, t_now, r_now);
             tracing::warn!(
                 target: "nova",
@@ -281,6 +282,7 @@ fn status() {
                 rec_bindless_ms = format_args!("{bindless_ms:.2}"),
                 rec_views_ms = format_args!("{views_ms:.2}"),
                 rec_clamp_ms = format_args!("{clamp_ms:.2}"),
+                rec_targets_ms = format_args!("{targets_ms:.2}"),
                 gpu_runs,
                 empty_runs,
                 frames = frames_now,
