@@ -785,6 +785,43 @@ pub fn strides_of(heap: This) -> Option<u64> {
     with_read(|all| all.get(&(heap as usize)).and_then(|h| h.strides_gpu.as_ref().map(|s| s.1)))
 }
 
+/// Resolves the host visible heap, GPU descriptor handle, and non-shader-visible CPU descriptor handle for
+/// `ClearUnorderedAccessViewUint/Float`. Returns `None` if the slot does not hold a valid host UAV (`'U'` or `'Q'`).
+pub fn uav_clear_handles(
+    gpu_handle: u64,
+    cpu_handle: u64,
+) -> Option<(ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    let (gheap, gi) = locate(gpu_handle)?;
+    ensure(gheap, gi, 1);
+    with_read(|all| {
+        let gh = all.get(&(gheap as usize))?;
+        if gh.kind != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || gi >= gh.count {
+            return None;
+        }
+        let kind = gh.kinds.get(gi as usize).copied().unwrap_or(0);
+        if kind != b'U' && kind != b'Q' {
+            return None;
+        }
+        let vis = gh.visible.as_ref()?.clone();
+        // SAFETY: live shader-visible descriptor heap.
+        let mut gpu = unsafe { vis.GetGPUDescriptorHandleForHeapStart() };
+        gpu.ptr += u64::from(gi) * u64::from(gh.step);
+        let cpu = if let Some((cheap, ci)) = locate(cpu_handle)
+            && let Some(ch) = all.get(&(cheap as usize))
+            && ch.kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            && ci < ch.shadow_count
+            && matches!(ch.kinds.get(ci as usize).copied().unwrap_or(0), b'U' | b'Q')
+        {
+            handle(ch.shadow_start, ch.step, ci)
+        } else if gi < gh.shadow_count {
+            handle(gh.shadow_start, gh.step, gi)
+        } else {
+            return None;
+        };
+        Some((vis, gpu, cpu))
+    })
+}
+
 /// The host's shader-visible heap of a title heap, for SetDescriptorHeaps.
 pub fn visible_of(heap: This) -> Option<ID3D12DescriptorHeap> {
     with_read(|all| all.get(&(heap as usize)).and_then(|h| h.visible.clone()))
@@ -1147,6 +1184,43 @@ fn make(
                 false
             }
             View::Resource { resource, desc } => {
+                // Non-RT/DS/UAV title texture backed by title memory (e.g. CPU-decoded Bink Y/Cb/Cr video planes,
+                // UI/font atlases): detile from title memory via `placed::view` so CPU/DirectStorage writes reach the GPU
+                // instead of reading an empty host texture.
+                if !resource.is_null() {
+                    let r = &*resource.cast::<Resource>();
+                    let rd = r.desc;
+                    let raddr = r.address();
+                    if (2..=4).contains(&rd.dimension) && rd.flags & 0x7 == 0 && rd.sample_count <= 1 && raddr != 0 {
+                        let mut res_bytes = [0u8; 56];
+                        std::ptr::copy_nonoverlapping((&raw const rd).cast::<u8>(), res_bytes.as_mut_ptr(), 56);
+                        let mut placed_desc = [0u8; 64];
+                        if let Some(bytes) = desc {
+                            placed_desc[..40].copy_from_slice(&bytes);
+                        } else {
+                            let slices = u32::from(rd.depth_or_array_size).max(1);
+                            let vdim: u32 = match rd.dimension {
+                                2 => if slices > 1 { 3 } else { 2 },
+                                3 => if slices > 1 { 5 } else { 4 },
+                                4 => 8,
+                                _ => 0,
+                            };
+                            placed_desc[0..4].copy_from_slice(&rd.format.to_le_bytes());
+                            placed_desc[4..8].copy_from_slice(&vdim.to_le_bytes());
+                            placed_desc[8..12].copy_from_slice(&D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING.to_le_bytes());
+                            // MostDetailedMip = 0 (offset 16), MipLevels = u32::MAX (offset 20).
+                            placed_desc[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+                            if vdim == 3 || vdim == 5 {
+                                // FirstArraySlice = 0 (offset 24), ArraySize = slices (offset 28).
+                                placed_desc[28..32].copy_from_slice(&slices.to_le_bytes());
+                            }
+                        }
+                        placed_desc[40..48].copy_from_slice(&raddr.to_le_bytes());
+                        if crate::placed::view(device, &res_bytes, &placed_desc, at) {
+                            return true;
+                        }
+                    }
+                }
                 let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
                 if let Some(bytes) = desc {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), (&raw mut d).cast::<u8>(), 40);
@@ -1399,21 +1473,67 @@ fn make(
                 device.CreateSampler(&d, at);
                 true
             }
-            View::SamplerX { .. } => {
-                COUNTS[3].fetch_add(1, Relaxed);
-                let d = D3D12_SAMPLER_DESC {
-                    Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                    MaxAnisotropy: 1,
-                    MaxLOD: f32::MAX,
-                    ..Default::default()
-                };
+            View::SamplerX { desc } => {
+                let d = decode_sampler_x(&desc);
                 device.CreateSampler(&d, at);
-                false
+                true
             }
         }
+    }
+}
+
+/// Decodes a console `D3D12XBOX_SAMPLER_DESC` (108 bytes) into a PC `D3D12_SAMPLER_DESC`.
+fn decode_sampler_x(desc: &[u8; 108]) -> D3D12_SAMPLER_DESC {
+    let u32_at = |off: usize| u32::from_le_bytes(desc[off..off + 4].try_into().unwrap_or([0; 4]));
+    let f32_at = |off: usize| f32::from_le_bytes(desc[off..off + 4].try_into().unwrap_or([0; 4]));
+    let filter_mag = u32_at(4);
+    let filter_min = u32_at(8);
+    let filter_mip = u32_at(12);
+    let filter_mode = u32_at(20);
+    let addr = |v: u32| -> D3D12_TEXTURE_ADDRESS_MODE {
+        D3D12_TEXTURE_ADDRESS_MODE(match v {
+            1..=5 => v as i32,
+            6 => 4,     // HALF_BORDER -> BORDER
+            7 | 8 => 5, // MIRROR_ONCE_*BORDER -> MIRROR_ONCE
+            _ => 3,     // CLAMP
+        })
+    };
+    let min_lod = f32_at(36);
+    let raw_max_lod = f32_at(40);
+    let mip_lod_bias = f32_at(44).clamp(-16.0, 15.99);
+    let max_aniso = u32_at(52).clamp(1, 16);
+    let cmp = u32_at(64);
+    let border = [f32_at(68), f32_at(72), f32_at(76), f32_at(80)];
+
+    let is_aniso = (filter_mag >= 2 || filter_min >= 2) && max_aniso > 1;
+    let basic: i32 = if is_aniso {
+        0x55 // D3D12_FILTER_ANISOTROPIC
+    } else {
+        let min_b = if filter_min == 1 || filter_min == 3 { 0x10 } else { 0 };
+        let mag_b = if filter_mag == 1 || filter_mag == 3 { 0x04 } else { 0 };
+        let mip_b = if filter_mip == 2 { 0x01 } else { 0 };
+        min_b | mag_b | mip_b
+    };
+    let reduction: i32 = match filter_mode {
+        1 => 0x100, // MINIMUM
+        2 => 0x180, // MAXIMUM
+        _ if (2..=7).contains(&cmp) => 0x80, // COMPARISON (LESS..=GREATER_EQUAL)
+        _ => 0,     // STANDARD
+    };
+    let max_lod = if filter_mip == 0 { min_lod } else { raw_max_lod.max(min_lod) };
+    let comparison_func = D3D12_COMPARISON_FUNC(if (1..=8).contains(&cmp) { cmp as i32 } else { 1 });
+
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(basic | reduction),
+        AddressU: addr(u32_at(24)),
+        AddressV: addr(u32_at(28)),
+        AddressW: addr(u32_at(32)),
+        MipLODBias: mip_lod_bias,
+        MaxAnisotropy: max_aniso,
+        ComparisonFunc: comparison_func,
+        BorderColor: border,
+        MinLOD: min_lod,
+        MaxLOD: max_lod,
     }
 }
 

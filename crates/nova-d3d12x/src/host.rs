@@ -123,6 +123,10 @@ pub enum Command<'a> {
     CopyTexture { dst: CopyLocation, x: u32, y: u32, z: u32, src: CopyLocation, src_box: Option<[u32; 6]> },
     /// CopyResource / CopyResourceX between textures (buffers use [`Command::Copy`]).
     CopyResourceTex { dst: This, src: This },
+    /// ClearUnorderedAccessViewUint.
+    ClearUavUint { gpu_handle: u64, cpu_handle: u64, resource: This, values: [u32; 4], rects: &'a [Rect] },
+    /// ClearUnorderedAccessViewFloat.
+    ClearUavFloat { gpu_handle: u64, cpu_handle: u64, resource: This, values: [f32; 4], rects: &'a [Rect] },
     /// A barrier the nova does not decode further: every earlier write is done before what follows.
     Barrier,
 }

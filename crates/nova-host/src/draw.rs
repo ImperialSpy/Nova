@@ -474,6 +474,12 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         Command::Copy { dst, src, len } => copy(l, dst, src, len),
         Command::CopyTexture { dst, x, y, z, src, src_box } => copy_texture(l, dst, x, y, z, src, src_box),
         Command::CopyResourceTex { dst, src } => copy_resource_tex(l, dst, src),
+        Command::ClearUavUint { gpu_handle, cpu_handle, resource, values, rects } => {
+            clear_uav(l, gpu_handle, cpu_handle, resource, ClearVal::Uint(values), rects);
+        }
+        Command::ClearUavFloat { gpu_handle, cpu_handle, resource, values, rects } => {
+            clear_uav(l, gpu_handle, cpu_handle, resource, ClearVal::Float(values), rects);
+        }
         Command::Barrier => {
             let b = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -484,6 +490,78 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             unsafe { l.list.ResourceBarrier(&[b]) };
         }
         Command::RootSignature { .. } => {}
+    }
+}
+
+enum ClearVal {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// UAV clears executed and dropped (null/non-UAV slot or missing host resource).
+pub static UAV_CLEARS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn clear_uav(l: &mut NovaList, gpu_handle: u64, cpu_handle: u64, resource: This, val: ClearVal, rects: &[Rect]) {
+    if resource.is_null() {
+        UAV_CLEARS[1].fetch_add(1, Relaxed);
+        return;
+    }
+    let Some((vis_heap, host_gpu, host_cpu)) = crate::descriptor::uav_clear_handles(gpu_handle, cpu_handle) else {
+        UAV_CLEARS[1].fetch_add(1, Relaxed);
+        return;
+    };
+    // SAFETY: one of our resource objects.
+    let r = unsafe { &*resource.cast::<nova_d3d12x::resource::Resource>() };
+    let is_buffer = r.desc.dimension == 1;
+    let res = if is_buffer {
+        let Some((buf, _, _)) = crate::mem::buffer_at(r.address()) else {
+            UAV_CLEARS[1].fetch_add(1, Relaxed);
+            return;
+        };
+        buf
+    } else {
+        let Some(tex) = crate::present::texture_of(resource) else {
+            UAV_CLEARS[1].fetch_add(1, Relaxed);
+            return;
+        };
+        if !crate::present::has_flag(&tex, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            UAV_CLEARS[1].fetch_add(1, Relaxed);
+            return;
+        }
+        l.states.want(&l.list, &tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        tex
+    };
+    let d3d_rects: Vec<windows::Win32::Foundation::RECT> = rects
+        .iter()
+        .map(|rc| windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom })
+        .collect();
+    // SAFETY: an open list; live visible heap, matching GPU/CPU UAV descriptors, and host resource in UAV state.
+    unsafe {
+        l.list.SetDescriptorHeaps(&[Some(vis_heap)]);
+        l.draw.set_heaps = [0, 0];
+        match val {
+            ClearVal::Uint(v) => l.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, &res, &v, &d3d_rects),
+            // Structured buffers are created as RAW (R32_TYPELESS) on the host; D3D12 only allows ClearUAVUint on RAW,
+            // which writes the exact same IEEE-754 float bit pattern.
+            ClearVal::Float(v) if is_buffer => {
+                let bits = v.map(f32::to_bits);
+                l.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, &res, &bits, &d3d_rects);
+            }
+            ClearVal::Float(v) => l.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, &res, &v, &d3d_rects),
+        }
+        let b = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+            ..Default::default()
+        };
+        l.list.ResourceBarrier(&[b]);
+    }
+    l.held.push(res);
+    l.draw.uav_clean = true;
+    l.work = true;
+    let n = UAV_CLEARS[0].fetch_add(1, Relaxed) + 1;
+    if n <= 4 || n == 100 || n == 1000 {
+        tracing::warn!(target: "nova", n, is_buffer, dim = r.desc.dimension, fmt = r.desc.format, "nova draws: ClearUnorderedAccessView");
     }
 }
 

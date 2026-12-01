@@ -238,6 +238,34 @@ extern "system" fn clear_target(this: This, view: u64, color: *const [f32; 4], _
     }
 }
 
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    num_rects: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes 4 uints (null tolerated).
+    let values = unsafe { values.as_ref() }.copied().unwrap_or([0; 4]);
+    record(this, Command::ClearUavUint { gpu_handle, cpu_handle, resource, values, rects: items(rects, num_rects) });
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [f32; 4],
+    num_rects: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes 4 floats (null tolerated).
+    let values = unsafe { values.as_ref() }.copied().unwrap_or([0.0; 4]);
+    record(this, Command::ClearUavFloat { gpu_handle, cpu_handle, resource, values, rects: items(rects, num_rects) });
+}
+
 extern "system" fn reset(this: This, allocator: This, _pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -609,8 +637,8 @@ const METHODS: [(usize, *const ()); 68] = [
     (50, targets as *const ()),           // 0x190
     (51, clear_depth as *const ()),       // 0x198
     (52, clear_target as *const ()),      // 0x1a0
-    (53, ignored as *const ()),           // 0x1a8 ClearUnorderedAccessViewUint (not yet)
-    (54, ignored as *const ()),           // 0x1b0 ClearUnorderedAccessViewFloat (not yet)
+    (53, clear_uav_uint as *const ()),    // 0x1a8 ClearUnorderedAccessViewUint
+    (54, clear_uav_float as *const ()),   // 0x1b0 ClearUnorderedAccessViewFloat
     (55, ignored as *const ()),           // 0x1b8 DiscardResource
     (56, ignored as *const ()),           // 0x1c0 SetMarker
     (57, ignored as *const ()),           // 0x1c8 BeginEvent

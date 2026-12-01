@@ -64,6 +64,19 @@ pub fn live_stats() -> (u64, u64) {
     (LIVE_COUNT.load(Relaxed), LIVE_BYTES.load(Relaxed) >> 20)
 }
 
+/// Returns the host texture managed by `placed` at `address`, if one exists (so `present::texture_of` reuses it
+/// instead of creating an empty duplicate host texture).
+pub fn texture_at(address: u64) -> Option<ID3D12Resource> {
+    if address == 0 {
+        return None;
+    }
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|all| all.get(&address).map(|p| p.texture.clone()))
+}
+
 /// Evicts any live placed textures whose starting address falls inside an unmapped GPU-only (`V`) range
 /// (`XMemMapPhysicalPages(..., None)` or `CopyPageMappingsBatchX(NULL_PAGES)`). Resources are dropped after the GPU
 /// finishes all already-submitted lists (`after_gpu`).
@@ -166,7 +179,7 @@ pub fn pages_written(pages: &[u64]) {
         if let Some(p) = all.get_mut(&addr)
             && p.mips == 1
             && p.slices == 1
-            && p.layout.size <= (8 << 20)
+            && p.layout.size <= (16 << 20)
             && p.detiled_from < u32::MAX
             && p.detiled_after < n
             && queue(p, 0)

@@ -515,6 +515,16 @@ pub(crate) fn has_flag(r: &ID3D12Resource, f: D3D12_RESOURCE_FLAGS) -> bool {
 
 /// The host texture of a title texture (made on first use).
 pub(crate) fn texture_of(resource: This) -> Option<ID3D12Resource> {
+    if !resource.is_null() {
+        // SAFETY: one of our resource objects.
+        let r = unsafe { &*resource.cast::<Resource>() };
+        if r.desc.flags & 0x7 == 0 {
+            let addr = r.address();
+            if let Some(t) = crate::placed::texture_at(addr) {
+                return Some(t);
+            }
+        }
+    }
     host_texture(resource).map(|t| t.texture)
 }
 
