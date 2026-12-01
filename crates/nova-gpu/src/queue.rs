@@ -207,6 +207,7 @@ mod tests {
     #[test]
     fn mirrors_are_swept_before_the_submission() {
         let mut x = XMem::new(Rec::default());
+        x.card_twins = false;
         let mut q = Queue::default();
         let c = x.virtual_alloc(0, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
         let v = x.virtual_alloc(0x20_0000_0000, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x801).unwrap();

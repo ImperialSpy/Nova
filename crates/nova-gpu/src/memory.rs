@@ -129,6 +129,19 @@ pub const PAGE_LIMIT: u64 = 1 << 25;
 
 pub const CARD_MAPPED_MAX: u64 = 1 << 30;
 
+/// NOVA_MIRRORED_NO_CARD=1 (local): mirrored windows get no reserved card buffer (`Region::card`), as upstream.
+fn mirrored_without_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_MIRRORED_NO_CARD").as_deref() == Ok("1"))
+}
+
+/// NOVA_TRACKED_IN_RAM=1 (local): non-mappable onion and cached garlic reservations stay in PC memory
+/// (`Backing::Tracked`, which has no card copy) instead of PC memory the GPU reads (`Host::cpu_cached`).
+fn tracked_in_ram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_TRACKED_IN_RAM").as_deref() == Ok("1"))
+}
+
 /// Something the PC does differently from the console for a region (reported, not an error).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compromise {
@@ -189,6 +202,9 @@ pub struct Region {
     /// Offset of the region in its block (slices of an arena).
     pub offset: u64,
     pub compromise: Option<Compromise>,
+    /// For a `MirroredForGpu` region (local): a reserved buffer on the card the size of the region, whose tiles are the
+    /// card mirror tiles of the pages mapped into the region, so that what the title places there has a GPU address.
+    pub card: Option<BlockId>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +254,9 @@ pub struct XMem<H: Host> {
     page_heap: Option<(BlockId, u32, u32)>,
     pub page_heap_tiles: u32,
     pub page_heap_cpu_view: bool,
+    /// Whether `MirroredForGpu` regions get a reserved card buffer of mirror tiles (`Region::card`; local, default on,
+    /// NOVA_MIRRORED_NO_CARD=1 turns it off).
+    pub card_twins: bool,
     /// CPU-mapped card heap of mirror tiles, its next free tile and size; and page → (PC address, block, tile).
     mirror_heap: Option<(BlockId, u32, u32)>,
     mirrors: HashMap<u64, (u64, BlockId, u32)>,
@@ -269,6 +288,7 @@ impl<H: Host> XMem<H> {
             page_heap: None,
             page_heap_tiles: 4096,
             page_heap_cpu_view: false,
+            card_twins: !mirrored_without_card(),
             mirror_heap: None,
             mirrors: HashMap::new(),
             by_cpu: HashMap::new(),
@@ -329,7 +349,7 @@ impl<H: Host> XMem<H> {
             let block = ph.block;
             self.regions.insert(
                 at,
-                Region { start: at, len, protect: p, class, backing, mappable, block, offset: at - base, compromise },
+                Region { start: at, len, protect: p, class, backing, mappable, block, offset: at - base, compromise, card: None },
             );
             return Ok(at);
         }
@@ -348,12 +368,29 @@ impl<H: Host> XMem<H> {
         let class = Class::of(p, graphics);
         let mut backing = Backing::for_class(class, mappable);
         let mut compromise = None;
+        // Graphics memory the CPU reads cached (onion, cached garlic) wants PC memory with a card copy refreshed per
+        // submission (`Backing::Tracked`), but nothing makes that copy: buffers the title placed there had no host
+        // buffer, so shaders read zeros through their views and their writes went nowhere (compute 95cc13288a27a96e's
+        // four output buffers and one input, all in the 1.2 GB onion reservation; VIctory-NVIDIA's views of the same
+        // buffers are real). As for graphics placeholders above, it lives in memory both see that the CPU reads through
+        // its cache (`Host::cpu_cached`: on Windows PC memory the GPU reads across the bus). Not card memory the CPU
+        // maps: write-combined, it broke the title in loading (a null write at image+0x2215c35, run-20261201-123345).
+        // Mappable ones keep their mirror tiles. NOVA_TRACKED_IN_RAM=1: as before (local switch).
+        let cached = backing == Backing::Tracked && !mappable && !tracked_in_ram();
+        if cached {
+            backing = Backing::CardMapped;
+            compromise = Some(Compromise::CpuReadsCrossBus);
+        }
         if backing == Backing::CardMapped && mappable && len > CARD_MAPPED_MAX {
             backing = Backing::Tracked;
             compromise = Some(Compromise::MirroredForGpu);
         }
         let hint = (at != 0).then_some(at);
         let block = match backing {
+            Backing::CardMapped if cached => {
+                self.report.ram_bytes += len;
+                self.host.cpu_cached(len, low)?
+            }
             Backing::CardMapped => {
                 self.report.card_mapped_bytes += len;
                 self.host.card_mapped(len, low)?
@@ -372,9 +409,26 @@ impl<H: Host> XMem<H> {
             }
         };
         self.count_low(low, block.at);
+        // A mappable reservation too big for card memory the CPU maps (the title's 1.88 GB garlic window, 0x2404): its
+        // pages also show in the 4 GB cached window, so they stay in PC memory, but buffers the title places here are
+        // read and written by the GPU (compute 95cc13288a27a96e's input and four outputs had no host buffer and read
+        // zeros, run-20261201-123622). A reserved buffer on the card shows each mapped page's mirror tile at the same
+        // offset (`tile_of`, refreshed when the CPU writes the page). What the GPU writes there stays on the card.
+        let card = if compromise == Some(Compromise::MirroredForGpu) && self.card_twins {
+            self.report.card_reserved_bytes += len;
+            match self.host.card_reserved(None, len) {
+                Ok(b) => Some(b.id),
+                Err(e) => {
+                    self.host.release(block.id);
+                    return Err(e.into());
+                }
+            }
+        } else {
+            None
+        };
         self.regions.insert(
             block.at,
-            Region { start: block.at, len, protect: p, class, backing, mappable, block: block.id, offset: 0, compromise },
+            Region { start: block.at, len, protect: p, class, backing, mappable, block: block.id, offset: 0, compromise, card },
         );
         Ok(block.at)
     }
@@ -421,6 +475,9 @@ impl<H: Host> XMem<H> {
                 }
             }
             None => self.host.release(r.block),
+        }
+        if let Some(card) = r.card {
+            self.host.release(card);
         }
         Ok(())
     }
@@ -616,12 +673,22 @@ impl<H: Host> XMem<H> {
                         self.by_cpu.insert(va, p);
                     }
                 }
-                Backing::Plain | Backing::Tracked => self.show_in_ram(va, page)?,
+                Backing::Plain | Backing::Tracked => {
+                    self.show_in_ram(va, page)?;
+                    if r.card.is_some() {
+                        let dest = ((va - r.start) / PAGE) as u32;
+                        let src = match page {
+                            None => None,
+                            Some(p) => Some(self.tile_of(p, None)?),
+                        };
+                        push_run(&mut runs, TileRun { dest, count: 1, src });
+                    }
+                }
             }
         }
         if !runs.is_empty() {
             self.report.tile_runs += runs.len() as u64;
-            self.host.map_tiles(r.block, &runs);
+            self.host.map_tiles(r.card.unwrap_or(r.block), &runs);
         }
         Ok(())
     }
@@ -831,7 +898,10 @@ impl<H: Host> XMem<H> {
         let offset = match r.backing {
             Backing::CardMapped => va - r.start + r.offset,
             Backing::CardReserved => va - r.start,
-            Backing::Plain | Backing::Tracked => return Err(MemError::NotOnCard(va)),
+            Backing::Plain | Backing::Tracked => match r.card {
+                Some(card) => return Ok(GpuView { at: HostAddress { resource: card, offset: va - r.start }, room: r.start + r.len - va }),
+                None => return Err(MemError::NotOnCard(va)),
+            },
         };
         Ok(GpuView { at: HostAddress { resource: r.block, offset }, room: r.start + r.len - va })
     }
@@ -1097,10 +1167,29 @@ pub(crate) mod tests {
         assert_eq!(x.virtual_alloc(c + PAGE, PAGE, MEM_COMMIT, XMEM_GRAPHICS, 0x2404), Ok(c + PAGE));
     }
 
+    /// (Local.) A mirrored window's pages show on the card at its own offsets, through their mirror tiles.
+    #[test]
+    fn a_mirrored_window_has_a_card_twin_of_mirror_tiles() {
+        let mut x = XMem::new(Rec::default());
+        let c = x.virtual_alloc(0, 2 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
+        let r = x.region(c).unwrap().clone();
+        assert_eq!((r.backing, r.compromise), (Backing::Tracked, Some(Compromise::MirroredForGpu)));
+        let card = r.card.expect("a card twin");
+        let p = x.allocate_physical_pages(1);
+        x.map_physical_pages(c + 3 * PAGE, 1, Some(&p)).unwrap();
+        assert_eq!(x.report.mirrored_pages, 1);
+        let g = x.gpu_address(c + 3 * PAGE + 16).unwrap();
+        assert_eq!((g.at.resource, g.at.offset), (card, 3 * PAGE + 16));
+        // Unmapping takes the tile away again.
+        x.map_physical_pages(c + 3 * PAGE, 1, None).unwrap();
+        assert!(x.host.log.last().unwrap().starts_with("map "));
+    }
+
     #[test]
     fn directstorage_writes_pages_wherever_they_live() {
         let mut x = XMem::new(Rec::default());
         x.page_heap_cpu_view = true;
+        x.card_twins = false;
         let pool = x.virtual_alloc(0, 64 * MB, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
         let c = x.virtual_alloc(0, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
         let v = x.virtual_alloc(0x20_0000_0000, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x801).unwrap();

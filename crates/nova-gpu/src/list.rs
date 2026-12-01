@@ -190,6 +190,7 @@ mod tests {
 
     fn memory() -> (XMem<Rec>, u64, u64) {
         let mut x = XMem::new(Rec::default());
+        x.card_twins = false;
         let a = x.virtual_alloc(0, 64 << 20, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
         let c = x.virtual_alloc(0, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
         (x, a, c)
