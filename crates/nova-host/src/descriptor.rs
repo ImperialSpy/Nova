@@ -459,17 +459,168 @@ pub fn refresh_constants(heap: This, index: u32, n: u32) {
     }
 }
 
+/// Combined single-lock hot path for `draw.rs`: optionally brings in `memcpy`-copied slots (`ensure`), collects
+/// ring-copied buffers to refresh (`refresh_constants`), and collects host-rendered textures to transition
+/// (`table_textures`) under ONE `HEAPS` lock instead of three separate locks per used resource.
+pub fn prepare_table(
+    heap: This,
+    index: u32,
+    n: u32,
+    do_ensure: bool,
+    want_textures: bool,
+) -> Vec<(ID3D12Resource, bool)> {
+    let Some(g) = gpu() else {
+        return Vec::new();
+    };
+    let mut cbs: Vec<RingRefresh> = Vec::new();
+    let mut texs: Vec<(ID3D12Resource, bool)> = Vec::new();
+    with(|all| {
+        let (title_start, title_step, count, has_visible) = {
+            let Some(h) = all.get(&(heap as usize)) else {
+                return;
+            };
+            (h.title_start, h.title_step, h.count, h.visible.is_some())
+        };
+        if do_ensure && has_visible {
+            let end = index.saturating_add(n).min(count.saturating_sub(1));
+            for i in index..end {
+                let at = title_start + u64::from(i) * title_step;
+                let Some((src, write)) = nova_d3d12x::view::tag_at(at) else {
+                    continue;
+                };
+                let h = all.get(&(heap as usize)).expect("there");
+                if src == at || h.sources.get(i as usize) == Some(&(src, write)) {
+                    continue;
+                }
+                let Some((sheap, si)) = locate(src) else {
+                    continue;
+                };
+                let Some(sh) = all.get(&(sheap as usize)) else {
+                    continue;
+                };
+                if sh.kind != h.kind || si >= sh.shadow_count {
+                    continue;
+                }
+                let (from, stride, kind, addr) = (
+                    handle(sh.shadow_start, sh.step, si),
+                    sh.strides.get(si as usize).copied().unwrap_or(0),
+                    sh.kinds.get(si as usize).copied().unwrap_or(0),
+                    sh.addrs.get(si as usize).copied().unwrap_or(0),
+                );
+                let cb = sh.cbs.get(&si).copied();
+                let tex = sh.textures.get(&si).cloned();
+                let (to_shadow, to_visible, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.kind);
+                // SAFETY: slots of our heaps, a CPU-only one as the source.
+                unsafe {
+                    g.device.CopyDescriptorsSimple(1, to_shadow, from, k);
+                    g.device.CopyDescriptorsSimple(1, to_visible, to_shadow, k);
+                }
+                ENSURED.fetch_add(1, Relaxed);
+                if let Some(hm) = all.get_mut(&(heap as usize)) {
+                    if let Some(e) = hm.sources.get_mut(i as usize) {
+                        *e = (src, write);
+                    }
+                    hm.set_stride(i, stride);
+                    if let Some(e) = hm.kinds.get_mut(i as usize) {
+                        *e = kind;
+                    }
+                    if let Some(e) = hm.addrs.get_mut(i as usize) {
+                        *e = addr;
+                    }
+                    match cb {
+                        Some(c) => hm.cbs.insert(i, c),
+                        None => hm.cbs.remove(&i),
+                    };
+                    match tex {
+                        Some(t) => hm.textures.insert(i, t),
+                        None => hm.textures.remove(&i),
+                    };
+                }
+            }
+        }
+        let Some(h) = all.get(&(heap as usize)) else {
+            return;
+        };
+        if do_ensure && !h.cbs.is_empty() {
+            for i in index..index.saturating_add(n) {
+                if let Some(&c) = h.cbs.get(&i) {
+                    cbs.push(c);
+                }
+            }
+        }
+        if want_textures {
+            if do_ensure {
+                // `ensure` above already synced `sh.textures` into `h.textures`!
+                if !h.textures.is_empty() {
+                    for i in index..index.saturating_add(n) {
+                        if let Some(t) = h.textures.get(&i) {
+                            texs.push(t.clone());
+                        }
+                    }
+                }
+            } else {
+                // Relocated table (past direct cap): follow `tag_at` to source heap.
+                for i in index..index.saturating_add(n) {
+                    let at = title_start + u64::from(i) * title_step;
+                    let found = if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
+                        && let Some((sheap, si)) = locate(src)
+                        && let Some(sh) = all.get(&(sheap as usize))
+                    {
+                        sh.textures.get(&si).cloned()
+                    } else {
+                        all.get(&(heap as usize)).and_then(|h| h.textures.get(&i).cloned())
+                    };
+                    if let Some(t) = found {
+                        texs.push(t);
+                    }
+                }
+            }
+        }
+    });
+    for r in cbs {
+        r.run();
+    }
+    texs
+}
+
 /// Brings in any bindless slots copied into a visible view heap by title `memcpy` (for shaders using SLOT_STRIDES = 255
-/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per presented frame (avoids scanning 1M slots 20x/frame).
+/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per presented frame. Scans title tags **outside** the global
+/// `HEAPS` mutex so worker command-list recording threads are never stalled during the 1M-slot scan!
 pub fn ensure_bindless(heap: This) {
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::present::PRESENT_FRAME.load(Relaxed);
     if LAST_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    let count = with(|all| all.get(&(heap as usize)).filter(|h| h.visible.is_some()).map_or(0, |h| h.count));
-    if count > 0 {
-        ensure(heap, 0, count);
+    let Some((title_start, title_step, count)) = with(|all| {
+        all.get(&(heap as usize))
+            .filter(|h| h.visible.is_some())
+            .map(|h| (h.title_start, h.title_step, h.count))
+    }) else {
+        return;
+    };
+    let limit = count.saturating_sub(1);
+    // Lock-free scan of title memory tags against a local cache of last-seen `(src, write)` per slot.
+    static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    let mut dirty: Vec<u32> = Vec::new();
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < limit as usize {
+            seen.resize(limit as usize, (0, 0));
+        }
+        for i in 0..limit {
+            let at = title_start + u64::from(i) * title_step;
+            if let Some((src, write)) = nova_d3d12x::view::tag_at(at)
+                && src != at
+                && seen[i as usize] != (src, write)
+            {
+                seen[i as usize] = (src, write);
+                dirty.push(i);
+            }
+        }
+    }
+    for i in dirty {
+        ensure(heap, i, 1);
     }
 }
 

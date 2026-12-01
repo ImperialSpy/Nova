@@ -698,12 +698,16 @@ impl HostList for NovaList {
     }
 
     fn command(&mut self, c: &nova_d3d12x::host::Command<'_>) {
+        let t0 = std::time::Instant::now();
         crate::draw::command(self, c);
+        TIMING[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// Time spent in [`execute`] (ns), executions that ran on the GPU, and those with nothing for it.
 pub static EXEC: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Per-frame timing breakdown (ns): [0] GPU wait + Present, [1] CPU mirror scan, [2] CPU texture watch, [3] command recording.
+pub static TIMING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// ExecuteCommandLists: the host sides with work, run and waited for (none: nothing to wait for).
 pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
@@ -1437,7 +1441,9 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
     let t = (frame % 180) as f32 / 180.0 * std::f32::consts::TAU;
     let color = [0.15 + 0.15 * t.sin(), 0.25 + 0.2 * (t + 2.1).sin(), 0.35 + 0.2 * (t + 4.2).sin(), 1.0];
     // (The present list is reset once its last submission ran: the frame before's.)
+    let t_wait = std::time::Instant::now();
     g.wait_for(p.last);
+    TIMING[0].fetch_add(t_wait.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: our device, list and swap chain; the list's last submission ran.
     unsafe {
         let i = p.swap.GetCurrentBackBufferIndex();
@@ -1510,7 +1516,9 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 }
             }));
         }
+        let t_pres = std::time::Instant::now();
         p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+        TIMING[0].fetch_add(t_pres.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1541,9 +1549,13 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
     // Refresh GPU mirror tiles for any CPU-written mirrored pages (e.g. Bink video planes, CPU-VA DirectStorage).
+    let t_mir = std::time::Instant::now();
     crate::mem::refresh_cpu_mirrors();
+    TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     // Refresh CPU-rewritten single-mip placed textures (e.g. Bink video planes).
+    let t_tex = std::time::Instant::now();
     crate::placed::refresh_cpu_textures();
+    TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     if PRESENT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }

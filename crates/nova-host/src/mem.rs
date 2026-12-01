@@ -154,8 +154,9 @@ pub struct CardHost {
     pub views: i64,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the pointers are addresses of memory of ours. Used under the lock.
+// SAFETY: D3D12 objects are free-threaded; the pointers are addresses of memory of ours. Used under the RwLock.
 unsafe impl Send for CardHost {}
+unsafe impl Sync for CardHost {}
 
 fn err(e: windows::core::Error) -> HostError {
     HostError(format!("{e}"))
@@ -611,10 +612,10 @@ pub fn refresh_cpu_mirrors() -> u64 {
     }
 }
 
-static MEM: Mutex<Option<XMem<CardHost>>> = Mutex::new(None);
+static MEM: std::sync::RwLock<Option<XMem<CardHost>>> = std::sync::RwLock::new(None);
 
 fn with<T>(f: impl FnOnce(&mut XMem<CardHost>) -> T) -> T {
-    let mut m = MEM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = MEM.write().unwrap_or_else(|e| e.into_inner());
     let x = m.get_or_insert_with(|| {
         let mut x = XMem::new(CardHost { next: 0, blocks: HashMap::new(), tile_calls: 0, pools: 0, views: 0 });
         // Pages first shown where only the GPU reads get tiles the CPU maps too: DirectStorage writes them.
@@ -622,6 +623,16 @@ fn with<T>(f: impl FnOnce(&mut XMem<CardHost>) -> T) -> T {
         x
     });
     f(x)
+}
+
+fn with_read<T>(f: impl FnOnce(&XMem<CardHost>) -> T) -> T {
+    {
+        let m = MEM.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = m.as_ref() {
+            return f(x);
+        }
+    }
+    with(|x| f(x))
 }
 
 fn noted(what: &str, e: &MemError) {
@@ -668,7 +679,7 @@ pub fn virtual_free(at: u64, len: u64, kind: u32) -> bool {
 
 /// Whether `at` lies in nova memory (a region or a placeholder of the nova's).
 pub fn ours(at: u64) -> bool {
-    with(|x| x.region(at).is_some() || x.placeholder_at(at))
+    with_read(|x| x.region(at).is_some() || x.placeholder_at(at))
 }
 
 pub fn allocate_physical_pages(count: u64) -> Vec<u64> {
@@ -711,7 +722,7 @@ pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
 
 /// Whether the title owns all these page numbers (DirectStorage's destination lists).
 pub fn pages_known(pages: &[u64]) -> bool {
-    with(|x| x.pages_known(pages))
+    with_read(|x| x.pages_known(pages))
 }
 
 /// DirectStorage into physical pages.
@@ -732,22 +743,22 @@ pub fn write_physical(pages: &[u64], offset: u64, data: &[u8]) -> bool {
 pub fn pages_of(at: u64, len: u64) -> Vec<Option<u64>> {
     let first = at & !0xffff;
     let n = (at + len - first).div_ceil(0x1_0000);
-    with(|x| (0..n).map(|k| x.page_at(first + k * 0x1_0000)).collect())
+    with_read(|x| (0..n).map(|k| x.page_at(first + k * 0x1_0000)).collect())
 }
 
 /// Whether the CPU can touch title memory there (deferred GPU writes and copies).
 pub fn cpu_reaches(at: u64, len: u64) -> bool {
-    with(|x| x.cpu_reaches(at, len))
+    with_read(|x| x.cpu_reaches(at, len))
 }
 
 /// A region for VirtualQuery: (start, length, protection the title asked).
 pub fn region_of(at: u64) -> Option<(u64, u64, u32)> {
-    with(|x| x.region(at).map(|r| (r.start, r.len, r.protect.0)))
+    with_read(|x| x.region(at).map(|r| (r.start, r.len, r.protect.0)))
 }
 
 /// The host GPU address of title address `at` (card memory), and the bytes of its region from there.
 pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
-    with(|x| {
+    with_read(|x| {
         let v = x.gpu_address(at).ok()?;
         let (_, base, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
         Some((base + local, v.room.min(slice_room)))
@@ -757,7 +768,7 @@ pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
 /// The host buffer behind title address `at` (card memory, or PC memory the GPU reads), the offset there, and the
 /// bytes of its region from there.
 pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
-    with(|x| {
+    with_read(|x| {
         let v = x.gpu_address(at).ok()?;
         let (res, _, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
         Some((res, local, v.room.min(slice_room)))

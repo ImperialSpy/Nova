@@ -33,6 +33,9 @@ use crate::present::{NovaList, gpu};
 /// Draws run, draws left out (no host pipeline yet), dispatches run, dispatches left out, mesh dispatches run, draws
 /// left out for missing state (viewport, a mesh pipeline drawn as vertices...), root views at no host address.
 pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Sub-breakdown of `draw::command()` recording time (ns): [0] relocate_table, [1] prepare_table+states,
+/// [2] ensure_bindless+indexed, [3] user_data+root_views, [4] clamp+indirect, [5] pso::get/set_common.
+pub static REC_TIME: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -403,6 +406,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             // Fast path for DispatchMesh (kind == 10): telemetry across 278k+ executions proved max_gx <= 509 and
             // zero over-65535 / zero dropped records, so bypass clamp.rs (saves ~1,600 compute dispatches, global UAV
             // barriers, PSO rebinds, and scratch transitions per frame). Set NOVA_DIRECT_MESH=0 to force clamping.
+            let t_ind = std::time::Instant::now();
             if wanted && kind == 10 && mode != "empty" && direct_mesh_on() {
                 let ready = bind_mesh(l);
                 let qslot = if ready { mesh_stats_begin(l) } else { None };
@@ -421,6 +425,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                     }
                     INDIRECT[1].fetch_add(1, Relaxed);
                 }
+                REC_TIME[4].fetch_add(t_ind.elapsed().as_nanos() as u64, Relaxed);
                 return;
             }
             // NOVA_INDIRECT=empty: dispatches run through the whole indirect path with no groups (clamp kind 3).
@@ -430,6 +435,7 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             } else {
                 None
             };
+            REC_TIME[4].fetch_add(t_ind.elapsed().as_nanos() as u64, Relaxed);
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
             }
@@ -1430,8 +1436,11 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             };
             // Check whether any descriptor table used by this stage lies past the 1M visible heap cap and needs
             // relocation into the dynamic ring (fixes hangs like compute 2cd36caebbbb63b7).
+            let t_rel = std::time::Instant::now();
             let mut relocated = [None::<u32>; SLOTS];
             let mut table_spans = [0u32; SLOTS];
+            let mut table_heaps: [Option<(This, u32, u32)>; SLOTS] = [None; SLOTS];
+            let mut table_want_tex = [false; SLOTS];
             for u in &t.used {
                 if !matches!(u.root, RootType::Table) {
                     continue;
@@ -1440,13 +1449,26 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 let Some(&handle) = root.tables.get(s) else {
                     continue;
                 };
-                if let Some((heap, _)) = nova_d3d12x::heap::locate(handle) {
-                    // SAFETY: one of our heaps.
-                    let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
-                    let dwords = if kind == 1 { 4 } else { 8 };
-                    let n = if u.stride > 0 { 8 } else { 1 };
-                    let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
-                    table_spans[s] = table_spans[s].max(end);
+                let (heap, index, kind) = match table_heaps[s] {
+                    Some(v) => v,
+                    None => {
+                        let Some((heap, index)) = nova_d3d12x::heap::locate(handle) else {
+                            continue;
+                        };
+                        // SAFETY: one of our heaps.
+                        let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
+                        let v = (heap, index, kind);
+                        table_heaps[s] = Some(v);
+                        v
+                    }
+                };
+                let _ = (heap, index);
+                let dwords = if kind == 1 { 4 } else { 8 };
+                let n = if u.stride > 0 { 8 } else { 1 };
+                let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
+                table_spans[s] = table_spans[s].max(end);
+                if kind == 0 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
+                    table_want_tex[s] = true;
                 }
             }
             for s in 0..SLOTS {
@@ -1454,59 +1476,51 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 if span == 0 {
                     continue;
                 }
-                if let Some((heap, index)) = nova_d3d12x::heap::locate(root.tables[s]) {
+                if let Some((heap, index, _)) = table_heaps[s] {
                     if let Some(new_idx) = crate::descriptor::relocate_table(heap, index, span) {
                         relocated[s] = Some(new_idx);
                     }
                 }
             }
-            // The slots the program reads, brought in from where their views were made (the title fills its tables
-            // by copying descriptors itself: descriptor.rs `ensure`). Also transition any host-rendered textures
-            // (G-Buffer, depth, UAV targets) out of RENDER_TARGET / DEPTH_WRITE / COMMON before the shader reads or
-            // writes them (triggers hardware DCC / Z decompression on NVIDIA).
-            for u in &t.used {
-                if !matches!(u.root, RootType::Table) {
+            REC_TIME[0].fetch_add(t_rel.elapsed().as_nanos() as u64, Relaxed);
+            // Batch `prepare_table` ONCE per table slot `s` instead of once per `u in &t.used` (~13x fewer locks!).
+            let t_prep = std::time::Instant::now();
+            for s in 0..SLOTS {
+                let span = table_spans[s];
+                if span == 0 {
                     continue;
                 }
-                let s = usize::from(u.slot);
-                let Some(&handle) = root.tables.get(s) else {
+                let Some((heap, index, _)) = table_heaps[s] else {
                     continue;
                 };
-                if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
-                    // SAFETY: one of our heaps.
-                    let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
-                    let dwords = if kind == 1 { 4 } else { 8 };
-                    let n = if u.stride > 0 { 8 } else { 1 };
-                    let start = index + u.table_offset_dwords / dwords;
-                    if relocated[s].is_none() {
-                        crate::descriptor::ensure(heap, start, n);
-                        crate::descriptor::refresh_constants(heap, start, n);
-                    }
-                    if kind == 0 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
-                        for (tex, is_uav) in crate::descriptor::table_textures(heap, start, n) {
-                            let raw = tex.as_raw();
-                            if !compute
-                                && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
-                                    || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
-                            {
-                                continue;
-                            }
-                            let wanted = if is_uav {
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                            } else if compute {
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                            } else {
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                            };
-                            l.states.want(&l.list, &tex, wanted);
+                let do_ensure = relocated[s].is_none();
+                let want_textures = table_want_tex[s];
+                if do_ensure || want_textures {
+                    for (tex, is_uav) in crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures) {
+                        let raw = tex.as_raw();
+                        if !compute
+                            && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
+                                || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
+                        {
+                            continue;
                         }
+                        let wanted = if is_uav {
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                        } else if compute {
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        } else {
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        };
+                        l.states.want(&l.list, &tex, wanted);
                     }
                 }
             }
+            REC_TIME[1].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
             // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +
             // constant << shift from the table's start; victory-gpu draw.rs brings them into its fresh tables the same
             // way). Without this a material or bindless index read whatever the slot held: null for slots the title
             // filled by memcpy.
+            let t_bl = std::time::Instant::now();
             for v in &t.host.root_indexed_views {
                 let Some(&handle) = root.tables.get(usize::from(v.table_slot)) else {
                     continue;
@@ -1526,6 +1540,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
                 crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
             }
+            REC_TIME[2].fetch_add(t_bl.elapsed().as_nanos() as u64, Relaxed);
+            let t_views = std::time::Instant::now();
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
                 MEMORY_USERS.fetch_add(1, Relaxed);
             }
@@ -1611,6 +1627,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     }
                 }
             }
+            REC_TIME[3].fetch_add(t_views.elapsed().as_nanos() as u64, Relaxed);
         }
     }
     true

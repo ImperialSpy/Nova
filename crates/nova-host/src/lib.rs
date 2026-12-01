@@ -227,22 +227,60 @@ fn status() {
     use nova_d3d12x::{frame, list, queue, resource, things};
     std::thread::spawn(|| {
         let (mut frames_then, mut exec_then) = (0u64, 0u64);
+        let mut t_then = [0u64; 4];
+        let mut r_then = [0u64; 6];
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let frames_now = frame::frames();
             #[cfg(windows)]
-            let (exec_now, gpu_runs, empty_runs) =
-                (present::EXEC[0].load(Relaxed), present::EXEC[1].load(Relaxed), present::EXEC[2].load(Relaxed));
+            let (exec_now, gpu_runs, empty_runs, t_now, r_now) = (
+                present::EXEC[0].load(Relaxed),
+                present::EXEC[1].load(Relaxed),
+                present::EXEC[2].load(Relaxed),
+                [
+                    present::TIMING[0].load(Relaxed),
+                    present::TIMING[1].load(Relaxed),
+                    present::TIMING[2].load(Relaxed),
+                    present::TIMING[3].load(Relaxed),
+                ],
+                [
+                    draw::REC_TIME[0].load(Relaxed),
+                    draw::REC_TIME[1].load(Relaxed),
+                    draw::REC_TIME[2].load(Relaxed),
+                    draw::REC_TIME[3].load(Relaxed),
+                    draw::REC_TIME[4].load(Relaxed),
+                    draw::REC_TIME[5].load(Relaxed),
+                ],
+            );
             #[cfg(not(windows))]
-            let (exec_now, gpu_runs, empty_runs) = (0u64, 0u64, 0u64);
+            let (exec_now, gpu_runs, empty_runs, t_now, r_now) = (0u64, 0u64, 0u64, [0u64; 4], [0u64; 6]);
+            let df = (frames_now - frames_then).max(1) as f64;
             let fps = (frames_now - frames_then) as f64 / 5.0;
             // Milliseconds of the title's submission thread spent in our ExecuteCommandLists, per frame.
-            let exec_ms_per_frame = (exec_now - exec_then) as f64 / 1e6 / (frames_now - frames_then).max(1) as f64;
-            (frames_then, exec_then) = (frames_now, exec_now);
+            let exec_ms_per_frame = (exec_now - exec_then) as f64 / 1e6 / df;
+            let gpu_wait_ms = (t_now[0] - t_then[0]) as f64 / 1e6 / df;
+            let mirror_ms = (t_now[1] - t_then[1]) as f64 / 1e6 / df;
+            let tex_watch_ms = (t_now[2] - t_then[2]) as f64 / 1e6 / df;
+            let record_ms = (t_now[3] - t_then[3]) as f64 / 1e6 / df;
+            let reloc_ms = (r_now[0] - r_then[0]) as f64 / 1e6 / df;
+            let prep_ms = (r_now[1] - r_then[1]) as f64 / 1e6 / df;
+            let bindless_ms = (r_now[2] - r_then[2]) as f64 / 1e6 / df;
+            let views_ms = (r_now[3] - r_then[3]) as f64 / 1e6 / df;
+            let clamp_ms = (r_now[4] - r_then[4]) as f64 / 1e6 / df;
+            (frames_then, exec_then, t_then, r_then) = (frames_now, exec_now, t_now, r_now);
             tracing::warn!(
                 target: "nova",
                 fps = format_args!("{fps:.1}"),
                 exec_ms_per_frame = format_args!("{exec_ms_per_frame:.2}"),
+                gpu_wait_ms = format_args!("{gpu_wait_ms:.2}"),
+                mirror_ms = format_args!("{mirror_ms:.2}"),
+                tex_watch_ms = format_args!("{tex_watch_ms:.2}"),
+                record_ms = format_args!("{record_ms:.2}"),
+                rec_reloc_ms = format_args!("{reloc_ms:.2}"),
+                rec_prep_ms = format_args!("{prep_ms:.2}"),
+                rec_bindless_ms = format_args!("{bindless_ms:.2}"),
+                rec_views_ms = format_args!("{views_ms:.2}"),
+                rec_clamp_ms = format_args!("{clamp_ms:.2}"),
                 gpu_runs,
                 empty_runs,
                 frames = frames_now,

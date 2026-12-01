@@ -30,12 +30,12 @@ pub struct DescriptorHeap {
 }
 
 /// Every live heap: start → (end, heap object), for [`locate`].
-static HEAPS: std::sync::Mutex<std::collections::BTreeMap<u64, (u64, usize)>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static HEAPS: std::sync::RwLock<std::collections::BTreeMap<u64, (u64, usize)>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// The heap a slot handle lies in, and the slot's index there.
 pub fn locate(handle: u64) -> Option<(This, u32)> {
-    let all = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let (&start, &(end, heap)) = all.range(..=handle).next_back()?;
     if handle >= end {
         return None;
@@ -49,7 +49,7 @@ impl Drop for DescriptorHeap {
     fn drop(&mut self) {
         let me = std::ptr::from_ref(self) as This;
         crate::device::backend().heap_gone(me);
-        let mut all = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = HEAPS.write().unwrap_or_else(|e| e.into_inner());
         if all.get(&self.start).is_some_and(|&(_, h)| h == me as usize) {
             all.remove(&self.start);
         }
@@ -93,7 +93,7 @@ pub extern "system" fn create(_: This, desc_ptr: *const HeapDesc, _iid: *const I
     if hr == crate::object::S_OK && !out.is_null() {
         // SAFETY: hand_out wrote our heap there.
         let h = unsafe { *out };
-        HEAPS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (start + size, h as usize));
+        HEAPS.write().unwrap_or_else(|e| e.into_inner()).insert(start, (start + size, h as usize));
         crate::device::backend().heap_made(h);
     }
     hr
