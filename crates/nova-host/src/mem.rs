@@ -638,41 +638,60 @@ pub fn has_mirrored_page(pages: &[u64]) -> bool {
     !pages.is_empty() && with_read(|x| x.has_mirrored_page(pages))
 }
 
-/// Periodic / per-frame scan of all mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
-/// Bink video planes) that bypassed `write_physical`. Also marks changed pages dirty for `placed.rs` texture detiles.
+/// Periodic / per-frame scan of mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
+/// Bink video planes) that bypassed `write_physical`. Hashes pages **outside** the global `MEM` write lock (and
+/// slices large mirror sets 1/4 per frame, since `placed::record()` already syncs texture mirrors on demand).
 pub fn refresh_cpu_mirrors() -> u64 {
     if mirrors_mode() < 2 {
         return 0;
     }
-    let changed = with(|x| {
+    static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (dense, candidates) = with_read(|x| {
         let dense = x.report.mirrored_pages <= 8192;
-        let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);
-        // Move the map out in O(1) so `copy_to_tile` -> `record_mirror_hash` never deadlocks on `MIRROR_HASHES`.
-        let mut prev = {
-            let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
-            if prev_dense != dense {
-                h.take();
-                HashMap::new()
-            } else {
-                h.take().unwrap_or_default()
-            }
-        };
-        let pages = x.refresh_mirrors_returning(|_page, at| {
+        let stride = if dense { 1 } else { 4 };
+        let slice = SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % stride;
+        (dense, x.collect_mirrors_slice(slice, stride))
+    });
+    if candidates.is_empty() {
+        return 0;
+    }
+    let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);
+    let mut prev = {
+        let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        if prev_dense != dense {
+            h.take();
+            HashMap::new()
+        } else {
+            h.take().unwrap_or_default()
+        }
+    };
+    let mut due = Vec::new();
+    for (page, at, block, tile, is_dirty) in candidates {
+        if is_dirty {
+            due.push((page, at, block, tile));
+        } else {
             let now = sample_page_hash(at, dense);
-            match prev.get(&at) {
+            let changed = match prev.get(&at) {
                 Some(&old) => old != now,
                 None => true,
+            };
+            if changed {
+                due.push((page, at, block, tile));
             }
-        });
-        {
-            let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(updated) = h.take() {
-                prev.extend(updated);
-            }
-            *h = Some(prev);
         }
-        pages
-    });
+    }
+    let changed = if !due.is_empty() {
+        with(|x| x.copy_mirror_tiles(&due))
+    } else {
+        Vec::new()
+    };
+    {
+        let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(updated) = h.take() {
+            prev.extend(updated);
+        }
+        *h = Some(prev);
+    }
     if !changed.is_empty() {
         let n = changed.len() as u64;
         MIRROR_CPU.fetch_add(n, std::sync::atomic::Ordering::Relaxed);

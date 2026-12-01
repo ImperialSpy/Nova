@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, PCWSTR};
@@ -32,6 +32,43 @@ struct Library {
 unsafe impl Send for Library {}
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
+static USED_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn used_set() -> Option<&'static RwLock<HashSet<u64>>> {
+    static SET: OnceLock<Option<RwLock<HashSet<u64>>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = folder()?;
+        let set: HashSet<u64> = std::fs::read_to_string(dir.join("pipelines.used"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+            .collect();
+        if !set.is_empty() {
+            tracing::warn!(target: "nova", count = set.len(), "nova pipelines: prewarm list loaded (pipelines.used)");
+        }
+        Some(RwLock::new(set))
+    })
+    .as_ref()
+}
+
+/// Whether this translator-independent console pipeline recipe was used in an earlier run (`pipelines.used`).
+pub fn used(key: u64) -> bool {
+    used_set().is_some_and(|s| s.read().unwrap_or_else(|e| e.into_inner()).contains(&key))
+}
+
+/// Records a console pipeline recipe as used by the title so future runs prewarm its shaders and PSO during loading,
+/// even across shader-translator or driver updates.
+pub fn note_used(key: u64) {
+    let Some(s) = used_set() else {
+        return;
+    };
+    if s.read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return;
+    }
+    if s.write().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        USED_DIRTY.store(true, Relaxed);
+    }
+}
 
 fn folder() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -129,6 +166,35 @@ pub fn pipeline(
 
 /// Writes the library and its names if pipelines were stored since the last save (the status tick, lib.rs).
 pub fn save() {
+    // Save the tiny translator-independent `pipelines.used` prewarm list every ~15 s when dirty.
+    static LAST_USED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if USED_DIRTY.load(Relaxed) {
+        let due = {
+            let mut last = LAST_USED.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15)) {
+                *last = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if due && USED_DIRTY.swap(false, Relaxed)
+            && let (Some(s), Some(dir)) = (used_set(), folder())
+        {
+            let mut keys: Vec<u64> = s.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+            keys.sort_unstable();
+            let mut text = String::with_capacity(keys.len() * 17);
+            for k in keys {
+                use std::fmt::Write;
+                let _ = writeln!(text, "{k:016x}");
+            }
+            let path = dir.join("pipelines.used");
+            let tmp = dir.join(format!("pipelines.used.tmp{}", std::process::id()));
+            if !(std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok()) {
+                USED_DIRTY.store(true, Relaxed);
+            }
+        }
+    }
     // At most once a minute: the library holds every pipeline's compiled code (hundreds of MB written whole).
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {

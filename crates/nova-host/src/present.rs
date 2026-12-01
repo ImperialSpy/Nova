@@ -865,9 +865,13 @@ impl HostList for NovaList {
     }
 
     fn command(&mut self, c: &nova_d3d12x::host::Command<'_>) {
-        let t0 = std::time::Instant::now();
-        crate::draw::command(self, c);
-        self.draw.rec_total_ns += t0.elapsed().as_nanos() as u64;
+        if crate::draw::profiling() {
+            let t0 = std::time::Instant::now();
+            crate::draw::command(self, c);
+            self.draw.rec_total_ns += t0.elapsed().as_nanos() as u64;
+        } else {
+            crate::draw::command(self, c);
+        }
     }
 }
 
@@ -1316,12 +1320,14 @@ fn set_window_title(hwnd: HWND, text: &str) {
 
 fn update_title_hud(hwnd: HWND, frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    static HUD: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None);
+    static HUD: Mutex<Option<(std::time::Instant, u64, u64, u64, u64)>> = Mutex::new(None);
     let mut hud = HUD.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let exec_ns = EXEC[0].load(Relaxed);
+    let psos = crate::pso::COUNTS[2].load(Relaxed);
+    let no_pso = crate::draw::COUNTS[1].load(Relaxed);
     match *hud {
-        Some((prev_t, prev_f, prev_exec)) => {
+        Some((prev_t, prev_f, prev_exec, prev_psos, prev_no_pso)) => {
             let dt = now.duration_since(prev_t).as_secs_f64();
             if dt >= 0.5 {
                 let df = frame.saturating_sub(prev_f);
@@ -1329,17 +1335,33 @@ fn update_title_hud(hwnd: HWND, frame: u64) {
                 let frame_ms = if df > 0 { (dt * 1000.0) / df as f64 } else { 0.0 };
                 let exec_ms = if df > 0 { exec_ns.saturating_sub(prev_exec) as f64 / 1e6 / df as f64 } else { 0.0 };
                 let (_, vram_mb) = crate::placed::live_stats();
-                let title = format!(
+                let shaders_done = crate::pso::COUNTS[0].load(Relaxed);
+                let shaders_refused = crate::pso::COUNTS[1].load(Relaxed);
+                let shaders_total = nova_d3d12x::pipeline::KEPT[0].load(Relaxed);
+                let building_shaders = shaders_done + shaders_refused < shaders_total;
+                let pending_psos = crate::pso::pending_count();
+                let building_psos = pending_psos > 0 || psos > prev_psos || no_pso > prev_no_pso;
+                let mut title = format!(
                     "Nova  |  {fps:.1} FPS ({frame_ms:.1} ms)  |  Exec {exec_ms:.1} ms  |  Tex VRAM {:.2} GB",
                     vram_mb as f64 / 1024.0
                 );
+                if building_shaders {
+                    title.push_str(&format!("  |  Shaders {shaders_done}/{shaders_total}"));
+                }
+                if pending_psos > 0 {
+                    title.push_str(&format!("  |  PSOs {psos} (building, {pending_psos} queued)"));
+                } else if building_psos {
+                    title.push_str(&format!("  |  PSOs {psos} (building)"));
+                } else {
+                    title.push_str(&format!("  |  PSOs {psos}"));
+                }
                 set_window_title(hwnd, &title);
-                *hud = Some((now, frame, exec_ns));
+                *hud = Some((now, frame, exec_ns, psos, no_pso));
             }
         }
         None => {
             set_window_title(hwnd, "Nova");
-            *hud = Some((now, frame, exec_ns));
+            *hud = Some((now, frame, exec_ns, psos, no_pso));
         }
     }
 }

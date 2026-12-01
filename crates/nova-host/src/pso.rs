@@ -197,9 +197,21 @@ fn configure() {
 
 /// Pipelines the title bound, made before any translation waiting (a bound pipeline's draws wait for it).
 static URGENT: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
+/// Pipelines recorded in `pipelines.used` from previous runs: shaders translated and PSOs compiled ahead of the
+/// remaining ~80k unused pipelines so the active chapter is ready right after loading, even after translator updates.
+static PREWARM: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
 
 fn urgent() -> Option<usize> {
     URGENT.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+fn prewarm() -> Option<usize> {
+    PREWARM.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+/// Number of queued host pipelines waiting to be compiled (`URGENT` + `PREWARM`), for the title HUD.
+pub fn pending_count() -> usize {
+    URGENT.lock().unwrap_or_else(|e| e.into_inner()).len() + PREWARM.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 fn workers() -> Option<&'static Mutex<Sender<Job>>> {
@@ -219,6 +231,15 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                 loop {
                     if let Some(p) = urgent() {
                         make(p as This);
+                        continue;
+                    }
+                    if let Some(p) = prewarm() {
+                        if let Some(pp) = pipeline(p as This) {
+                            for s in &pp.shaders {
+                                translated(s);
+                            }
+                            make(p as This);
+                        }
                         continue;
                     }
                     let job = take
@@ -260,8 +281,13 @@ fn send(job: Job) {
     }
 }
 
-/// The title made a pipeline: its shaders are translated in the background.
+/// The title made a pipeline: if it was used in an earlier run (`pipelines.used`), prioritize translating its shaders
+/// and compiling its host PSO ahead of the remaining unused pipelines.
 pub fn made(p: This) {
+    if pipeline(p).is_some_and(|pp| crate::library::used(console_key(pp))) && workers().is_some() {
+        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).push_back(p as usize);
+        return;
+    }
     send(Job::Translate(p as usize));
 }
 
@@ -276,8 +302,11 @@ pub fn wanted(p: This) {
     // Asked once: a flag in the pipeline would need the core's help; a set of asked ones does.
     static ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
     let fresh = ASKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p as usize);
-    if fresh && workers().is_some() {
-        URGENT.lock().unwrap_or_else(|e| e.into_inner()).push_back(p as usize);
+    if fresh {
+        crate::library::note_used(console_key(pp));
+        if workers().is_some() {
+            URGENT.lock().unwrap_or_else(|e| e.into_inner()).push_back(p as usize);
+        }
     }
 }
 
@@ -304,6 +333,22 @@ fn make(p: This) {
             }
         }
     });
+}
+
+/// Translator-independent identity of a console pipeline (its console shader hashes + fixed-function state), used for
+/// `pipelines.used` so prewarming survives shader-translator and driver updates.
+fn console_key(p: &Pipeline) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(p.kind == Kind::Compute)]);
+    for s in &p.shaders {
+        h.update(s.stage.as_bytes());
+        h.update(&s.hash.to_le_bytes());
+    }
+    if let Some(g) = &p.graphics {
+        h.update(format!("{g:?}").as_bytes());
+    }
+    let out = h.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap())
 }
 
 /// What names a pipeline in the library: the translator and its settings, our code that makes host pipelines

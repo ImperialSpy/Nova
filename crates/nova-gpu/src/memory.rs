@@ -815,6 +815,35 @@ impl<H: Host> XMem<H> {
         due.into_iter().map(|(p, ..)| p).collect()
     }
 
+    /// Collects a slice (`1 / stride`) of mirrored pages plus all explicitly `dirty` pages under a read-only borrow,
+    /// so the caller can hash CPU RAM outside the global `MEM` write lock.
+    pub fn collect_mirrors_slice(&self, slice: usize, stride: usize) -> Vec<(u64, u64, BlockId, u32, bool)> {
+        let stride = stride.max(1);
+        let mut out = Vec::with_capacity(self.mirrors.len() / stride + self.dirty.len());
+        for (idx, (&page, &(at, block, tile))) in self.mirrors.iter().enumerate() {
+            let is_dirty = self.dirty.contains(&page);
+            if is_dirty || (idx % stride == slice) {
+                out.push((page, at, block, tile, is_dirty));
+            }
+        }
+        out
+    }
+
+    /// Copies the given mirrored pages to their card tiles and removes them from `self.dirty`.
+    pub fn copy_mirror_tiles(&mut self, due: &[(u64, u64, BlockId, u32)]) -> Vec<u64> {
+        let mut refreshed = Vec::with_capacity(due.len());
+        for &(page, at, block, tile) in due {
+            // Re-check that the mirror still exists in case the page was unmapped between read and write locks.
+            if self.mirrors.get(&page) == Some(&(at, block, tile)) {
+                self.dirty.remove(&page);
+                self.host.copy_to_tile(block, tile, at);
+                refreshed.push(page);
+            }
+        }
+        self.report.mirror_refreshes += refreshed.len() as u64;
+        refreshed
+    }
+
     /// Refreshes only the mirrored pages in `pages` (if present in `self.mirrors`), copying each page's current
     /// CPU RAM contents to its card mirror tile immediately. O(`pages.len()`).
     pub fn refresh_mirrors_for_pages(&mut self, pages: &[u64]) -> u64 {

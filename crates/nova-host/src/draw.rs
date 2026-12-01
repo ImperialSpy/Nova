@@ -52,6 +52,14 @@ pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// [2] ensure_bindless+indexed, [3] user_data+root_views, [4] clamp+indirect, [5] pso::get/set_common.
 pub static REC_TIME: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// `NOVA_PROFILE=1`: enable fine-grained per-command `Instant::now()` recording timers (~130k QPC calls/frame).
+/// Off by default so CPU command recording runs without QPC overhead.
+#[inline]
+pub(crate) fn profiling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_PROFILE").is_ok_and(|v| v == "1"))
+}
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -786,14 +794,16 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 return;
             }
             // NOVA_INDIRECT=empty: dispatches run through the whole indirect path with no groups (clamp kind 3).
-            let t_ind = std::time::Instant::now();
+            let t_ind = profiling().then(std::time::Instant::now);
             let clamp_kind = if mode == "empty" && kind == 2 { 3 } else { kind };
             let clamped = if wanted {
                 crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, clamp_kind, stride, max, arguments, count)
             } else {
                 None
             };
-            l.draw.rec_ns[4] += t_ind.elapsed().as_nanos() as u64;
+            if let Some(t) = t_ind {
+                l.draw.rec_ns[4] += t.elapsed().as_nanos() as u64;
+            }
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
             }
@@ -2106,7 +2116,7 @@ fn vertex_buffers(l: &mut NovaList, start: u32, count: u32, views: Option<&[Vert
 }
 
 fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option<TargetRecord>) {
-    let t0 = std::time::Instant::now();
+    let t0 = profiling().then(std::time::Instant::now);
     // (VIctory binds targets with no barrier of their own: the textures are moved where the list wants them,
     // states.rs.)
     let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
@@ -2141,7 +2151,9 @@ fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option
             dsv.as_ref().map(|h| h as *const _),
         )
     };
-    l.draw.rec_ns[5] += t0.elapsed().as_nanos() as u64;
+    if let Some(t) = t0 {
+        l.draw.rec_ns[5] += t.elapsed().as_nanos() as u64;
+    }
 }
 
 /// The host value of a user-data dword the host computes.
@@ -2391,6 +2403,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             name_pipeline(l.draw.pipeline, &hp.pso);
             l.draw.set_pipeline = l.draw.pipeline;
         }
+        let prof = profiling();
         let r_idx = root_of(compute);
         for stage in &hp.stages {
             let Some(t) = crate::pso::translated(&stage.shader) else {
@@ -2398,7 +2411,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             };
             // Check whether any descriptor table used by this stage lies past the 1M visible heap cap and needs
             // relocation into the dynamic ring (fixes hangs like compute 2cd36caebbbb63b7).
-            let t_rel = std::time::Instant::now();
+            let t_rel = prof.then(std::time::Instant::now);
             let mut relocated = [None::<u32>; SLOTS];
             let mut table_spans = [0u32; SLOTS];
             let mut table_want_tex = [false; SLOTS];
@@ -2422,6 +2435,30 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     table_want_tex[s] = true;
                 }
             }
+            let transition_tex = |l: &mut NovaList, tex: &ID3D12Resource, is_uav: bool| {
+                let raw = tex.as_raw();
+                if !compute
+                    && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
+                        || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
+                {
+                    return;
+                }
+                if is_uav {
+                    crate::twin::use_colour(l, tex);
+                    litwatch::touch(&l.list, tex, || format!("written through unordered access by [{}]", litwatch::name_of(l.draw.pipeline)));
+                    note_writer(tex, hp);
+                } else {
+                    crate::twin::use_depth(l, tex, crate::twin::DepthUse::Read);
+                }
+                let wanted = if is_uav {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                } else if compute {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                };
+                l.states.want(&l.list, tex, wanted);
+            };
             let mut m = table_mask;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
@@ -2439,44 +2476,24 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
                     } else {
                         let want_tex = table_want_tex[s];
-                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut reloc_texs);
+                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, |tex, is_uav| {
+                            transition_tex(l, tex, is_uav);
+                        });
                         relocated[s] = res;
                         l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
                         if let Some(new_slot) = res {
                             l.draw.roots[r_idx].push_recent_reloc(handle, span, new_slot);
-                            // Textures for this relocated table were already collected in `reloc_texs`!
+                            // Textures for this relocated table were already transitioned by `relocate_table`!
                             l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_tex);
                         }
                     }
                 }
             }
-            l.draw.rec_ns[0] += t_rel.elapsed().as_nanos() as u64;
-            // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
-            let t_prep = std::time::Instant::now();
-            for (tex, is_uav) in reloc_texs.drain(..) {
-                let raw = tex.as_raw();
-                if !compute
-                    && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
-                        || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
-                {
-                    continue;
-                }
-                if is_uav {
-                    crate::twin::use_colour(l, &tex);
-                    litwatch::touch(&l.list, &tex, || format!("written through unordered access by [{}]", litwatch::name_of(l.draw.pipeline)));
-                    note_writer(&tex, hp);
-                } else {
-                    crate::twin::use_depth(l, &tex, crate::twin::DepthUse::Read);
-                }
-                let wanted = if is_uav {
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                } else if compute {
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                } else {
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                };
-                l.states.want(&l.list, &tex, wanted);
+            if let Some(t) = t_rel {
+                l.draw.rec_ns[0] += t.elapsed().as_nanos() as u64;
             }
+            // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
+            let t_prep = prof.then(std::time::Instant::now);
             let mut m = table_mask;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
@@ -2494,42 +2511,22 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 let do_ensure = relocated[s].is_none();
                 if do_ensure || want_textures {
                     reloc_texs.clear();
-                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs);
-                    for (tex, is_uav) in reloc_texs.drain(..) {
-                        let raw = tex.as_raw();
-                        if !compute
-                            && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
-                                || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
-                        {
-                            continue;
-                        }
-                        if is_uav {
-                            crate::twin::use_colour(l, &tex);
-                            litwatch::touch(&l.list, &tex, || format!("written through unordered access by [{}]", litwatch::name_of(l.draw.pipeline)));
-                            note_writer(&tex, hp);
-                        } else {
-                            crate::twin::use_depth(l, &tex, crate::twin::DepthUse::Read);
-                        }
-                        let wanted = if is_uav {
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                        } else if compute {
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                        } else {
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                        };
-                        l.states.want(&l.list, &tex, wanted);
-                    }
+                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, |tex, is_uav| {
+                        transition_tex(l, tex, is_uav);
+                    });
                 }
                 l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_textures || (ph == handle && ptex));
             }
             l.draw.reloc_texs = reloc_texs;
-            l.draw.rec_ns[1] += t_prep.elapsed().as_nanos() as u64;
+            if let Some(t) = t_prep {
+                l.draw.rec_ns[1] += t.elapsed().as_nanos() as u64;
+            }
             let root = &l.draw.roots[r_idx];
             // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +
             // constant << shift from the table's start; victory-gpu draw.rs brings them into its fresh tables the same
             // way). Without this a material or bindless index read whatever the slot held: null for slots the title
             // filled by memcpy.
-            let t_bl = std::time::Instant::now();
+            let t_bl = prof.then(std::time::Instant::now);
             for v in &t.host.root_indexed_views {
                 let Some(&handle) = root.tables.get(usize::from(v.table_slot)) else {
                     continue;
@@ -2549,8 +2546,10 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
                 crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
             }
-            l.draw.rec_ns[2] += t_bl.elapsed().as_nanos() as u64;
-            let t_views = std::time::Instant::now();
+            if let Some(t) = t_bl {
+                l.draw.rec_ns[2] += t.elapsed().as_nanos() as u64;
+            }
+            let t_views = prof.then(std::time::Instant::now);
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
                 MEMORY_USERS.fetch_add(1, Relaxed);
             }
@@ -2649,7 +2648,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     }
                 }
             }
-            l.draw.rec_ns[3] += t_views.elapsed().as_nanos() as u64;
+            if let Some(t) = t_views {
+                l.draw.rec_ns[3] += t.elapsed().as_nanos() as u64;
+            }
         }
     }
     dump::bound(l, hp, compute);

@@ -64,6 +64,8 @@ fn fingerprint() -> &'static [u8] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_NAN_GUARD",
+            "VICTORY_NAN_GUARD_STORES",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
