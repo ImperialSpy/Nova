@@ -1752,8 +1752,49 @@ fn make(
                         false
                     }
                     Behind::Texture(t) => {
+                        // A depth texture the title also writes as unordered access: its views name the colour twin.
+                        if !crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                            && crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                            && let Some(c) = crate::twin::colour_for(device, &t)
+                        {
+                            // The twin's colour format (R16_UNORM, R32_FLOAT): `view_format` takes neither for a typeless depth
+                            // family, and a typeless unordered access view removes the device.
+                            let colour = nova_d3d12x::format::depth_srv_of(c.GetDesc().Format.0 as u32, d.Format.0 as u32).map(|(f, _)| f);
+                            match (tex_uav(&c, desc.is_some().then_some(&d)).or_else(|| whole_uav(&c, DXGI_FORMAT(0))), colour) {
+                                (Some(mut w), Some(f)) => {
+                                    w.Format = DXGI_FORMAT(f as i32);
+                                    device.CreateUnorderedAccessView(&c, None::<&ID3D12Resource>, Some(&raw const w), at);
+                                }
+                                _ => {
+                                    null_uav(device, at, false);
+                                    return false;
+                                }
+                            }
+                            *out_tex = Some((c, true));
+                            return true;
+                        }
                         if !crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-                            WHY[7].fetch_add(1, Relaxed);
+                            let n = WHY[7].fetch_add(1, Relaxed);
+                            if n < 24 {
+                                // (Local diagnostic: which title textures get unordered access views without the flag.)
+                                let r = &*resource.cast::<Resource>();
+                                let h = t.GetDesc();
+                                tracing::warn!(
+                                    target: "nova",
+                                    n,
+                                    address = format_args!("{:#x}", r.address()),
+                                    dimension = r.desc.dimension,
+                                    width = r.desc.width,
+                                    height = r.desc.height,
+                                    format = r.desc.format,
+                                    title_flags = r.desc.flags,
+                                    host_format = h.Format.0,
+                                    host_flags = h.Flags.0,
+                                    view_dim = d.ViewDimension.0,
+                                    view_format = d.Format.0,
+                                    "nova descriptors: uav_no_flag"
+                                );
+                            }
                             null_uav(device, at, false);
                             return false;
                         }

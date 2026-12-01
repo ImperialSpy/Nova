@@ -71,7 +71,25 @@ directory over the host buffers themselves).
 Not yet: artifact-free textures/lighting, full depth view coverage, GPU-copy texture invalidation, VRAM eviction/LRU,
 the raytracing structure builder (off, as in VIctory), raytracing, GDS. See `docs/`.
 
-## Where it stands (2026-12-01, 3D World & Bink Video Rendering!)
+## Where it stands (2026-12-01, evening)
+
+- **Working**: the menus, the map and the in-game HUD (health, money, weapon wheel) render, and in-game textures
+  partially render: the 3D world shows lit for a while once gameplay starts.
+- **Current issue: the screen goes black after about a minute of gameplay, while the HUD keeps working.** Of the
+  three tiled lighting compute passes that write the lit scene image (VIctory names `f0c91b4d2578f5bf`,
+  `577248728544d74b`, `348e1e8c414c7eca`), only `348e1e8c` produces light (about two thirds of the pixels).
+  `f0c91b4d` overwrites the whole image with zeros, and `57724872` adds nothing. The auto exposure then averages a
+  mostly black image, collapses and resets to 1.0, and the whole scene goes black. Nothing clears or copies over the
+  lit image; the lighting passes compute zero light.
+- **Lead**: the inputs those two passes depend on are empty in Nova and full in VIctory-NVIDIA. The tile classifier
+  `a929109552ce1e84` writes an empty 80x45 tile mask, and the 1280x720 R32 depth texture it reads (through a shader
+  view) is all zero in Nova. The next step is finding why that depth texture is empty when read.
+- **Diagnostics added** (local switches, off by default): `NOVA_SNAP` (copies of the lit image after named passes,
+  with the title's submission number), `NOVA_LITWATCH` (every write, clear, copy and state change of the lit image),
+  texture probes in `NOVA_DUMP`. `NOVA_QUEUE_WAITS=1` honours the title's waits for memory values between queues
+  (experimental: it did not change the lighting and hung the GPU once).
+
+## Earlier (2026-12-01, 3D World & Bink Video Rendering!)
 
 **Full 3D cutscene/world geometry and Bink loading videos now render on screen!**
 

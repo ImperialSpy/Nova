@@ -19,6 +19,10 @@ pub struct ListStates(HashMap<usize, (D3D12_RESOURCE_STATES, D3D12_RESOURCE_STAT
 impl ListStates {
     /// `t` is to be in `wanted` from here on in `list`: a barrier if the list already used it in another state.
     pub fn want(&mut self, list: &ID3D12GraphicsCommandList, t: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        // NOVA_LITWATCH (draw/litwatch.rs): the lit target put in a state (first use in the list, or a change).
+        if crate::draw::litwatch::on() && self.0.get(&(t.as_raw() as usize)).is_none_or(|e| e.1 != wanted) {
+            crate::draw::litwatch::touch(list, t, || format!("state {:#x}", wanted.0));
+        }
         match self.0.get_mut(&(t.as_raw() as usize)) {
             None => {
                 self.0.insert(t.as_raw() as usize, (wanted, wanted, t.clone()));
@@ -30,6 +34,11 @@ impl ListStates {
             }
             Some(_) => {}
         }
+    }
+
+    /// The state `t` is in at this point of the list, if the list used it.
+    pub fn current(&self, t: &ID3D12Resource) -> Option<D3D12_RESOURCE_STATES> {
+        self.0.get(&(t.as_raw() as usize)).map(|e| e.1)
     }
 
     pub fn clear(&mut self) {

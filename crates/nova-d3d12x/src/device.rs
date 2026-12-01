@@ -62,9 +62,9 @@ pub trait Backend: Sync + Send {
     fn new_list(&self) -> Option<Box<dyn crate::host::HostList>> {
         None
     }
-    /// ExecuteCommandLists of the title's lists' host sides, in order; returns once they ran (stage 2: the title's
-    /// fences are set after the work, as the console's GPU sets them).
-    fn execute(&self, _lists: &mut [&mut Box<dyn crate::host::HostList>]) {}
+    /// ExecuteCommandLists of parts of the title's lists' host sides (the list, which part: [`crate::host::HostList::cut`]),
+    /// in order (stage 2: the title's fences are set after the work, as the console's GPU sets them).
+    fn execute(&self, _parts: &mut [(&mut Box<dyn crate::host::HostList>, usize)]) {}
     /// The title made a descriptor heap (one of ours) / released it: the host mirrors it.
     fn heap_made(&self, _heap: This) {}
     fn heap_gone(&self, _heap: This) {}

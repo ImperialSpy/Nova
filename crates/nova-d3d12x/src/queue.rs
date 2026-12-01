@@ -68,40 +68,379 @@ pub extern "system" fn create_x(_: This, desc: *const QueueDescX, _iid: *const I
     make(QueueDesc { kind: x.kind, priority: 0, flags: x.flags, nodes: 1 }, out)
 }
 
-extern "system" fn execute(_: This, count: u32, lists: *const This) {
+// ---------- waits between queues ----------
+//
+// The title keeps its queues in step with waits for memory values inside its lists (Wait32BitValueX /
+// Wait64BitValueX: a compute list's lighting waits for a value a graphics list writes when the G-buffer is done) and
+// with fence waits on queues. The host runs every queue's lists on one queue, in the order they are submitted; a
+// list run before the work it waits for reads what is not there yet (the lit scene with holes, its minimum luminance
+// 0, the title's exposure reset to 1.0: the black world). So, as VIctory's victory-gpu queue.rs does (`waits`,
+// `split`, `cuts`): lists are cut at their waits (list.rs `wait_for`, the host list goes on in a new part), and each
+// queue's work (list parts, signals, fence waits) is held in order until what it waits for is met: in title memory,
+// or written by a part already submitted (the host queue runs in submission order, so that part runs first). What is
+// still held is submitted at the present (a wait is not kept across frames), and when the title blocks on a fence,
+// up to the signal it waits for. Off unless NOVA_QUEUE_WAITS=1: everything is submitted at once, as before.
+
+/// The title's ExecuteCommandLists calls, counted.
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// While a part is given to the host: the title's call it came in (counted) and the list's place in it.
+    static SUBMITTING: std::cell::Cell<Option<(u64, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// (Diagnostics.) The title's ExecuteCommandLists call (counted) and list place of what the host is given now.
+pub fn submitting() -> Option<(u64, u32)> {
+    SUBMITTING.get()
+}
+
+/// Whether waits are honoured: NOVA_QUEUE_WAITS=1 (experimental, off by default: with it the lit passes ran in the same
+/// order and the GPU hung in a mesh draw 1.5 min into gameplay, run-20261201-180415).
+pub fn waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_QUEUE_WAITS").is_ok_and(|v| v == "1"))
+}
+
+/// For the log: lists cut at a wait, waits on lists that could not be cut, units held at submission, units submitted
+/// after being held, units forced at a present, units forced for a fence the title blocks on, the most units held at
+/// once, fence waits held.
+pub static WAIT_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+enum Unit {
+    /// Part `part` of list `list` (its host side), the wait that stands before it, its deferred work.
+    Part { list: usize, part: usize, wait: Option<crate::list::ValueWait>, deferred: Vec<crate::list::Deferred>, call: (u64, u32) },
+    /// The queue's Signal.
+    Signal { fence: usize, value: u64 },
+    /// The queue's Wait for a fence.
+    FenceWait { fence: usize, value: u64 },
+}
+
+struct Held {
+    seq: u64,
+    unit: Unit,
+}
+
+#[derive(Default)]
+struct Pending {
+    /// Per title queue, in submission order.
+    queues: Vec<(usize, std::collections::VecDeque<Held>)>,
+    next_seq: u64,
+    /// Values written by parts submitted whose writes have not landed yet (address: value, bytes).
+    promised: std::collections::HashMap<u64, u64>,
+    /// Fence values signalled by submitted signals that have not landed yet.
+    promised_fences: std::collections::HashMap<usize, u64>,
+}
+
+static PENDING: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
+/// Held while units are submitted (one thread submits at a time, in order).
+static PUMP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_pending<R>(f: impl FnOnce(&mut Pending) -> R) -> R {
+    let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Default::default))
+}
+
+fn enqueue(queue: This, units: Vec<Unit>) {
+    with_pending(|p| {
+        let q = match p.queues.iter().position(|(k, _)| *k == queue as usize) {
+            Some(i) => i,
+            None => {
+                p.queues.push((queue as usize, Default::default()));
+                p.queues.len() - 1
+            }
+        };
+        for unit in units {
+            let seq = p.next_seq;
+            p.next_seq += 1;
+            p.queues[q].1.push_back(Held { seq, unit });
+        }
+    });
+}
+
+fn ready(p: &Pending, unit: &Unit) -> bool {
+    match unit {
+        Unit::Part { wait: Some(w), .. } => {
+            w.read().is_none_or(|v| w.holds_for(v))
+                || p.promised.get(&w.address).is_some_and(|&v| w.holds_for(v))
+        }
+        Unit::Part { wait: None, .. } | Unit::Signal { .. } => true,
+        Unit::FenceWait { fence, value } => {
+            crate::fence::completed(*fence as This) >= *value || p.promised_fences.get(fence).is_some_and(|v| v >= value)
+        }
+    }
+}
+
+/// Takes the next unit to submit: the oldest queue head that is ready, or (`force`) the oldest head of all.
+fn next(force: bool) -> Option<Unit> {
+    with_pending(|p| {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, (_, q)) in p.queues.iter().enumerate() {
+            if let Some(h) = q.front()
+                && (force || ready(p, &h.unit))
+                && best.is_none_or(|(_, s)| h.seq < s)
+            {
+                best = Some((i, h.seq));
+            }
+        }
+        let (i, _) = best?;
+        let h = p.queues[i].1.pop_front()?;
+        // Promised: what it writes once it runs (later parts waiting for it may follow it on the host queue).
+        match &h.unit {
+            Unit::Part { deferred, .. } => {
+                for d in deferred {
+                    if let crate::list::Deferred::Write { at, value, bytes, what: 0 } = *d {
+                        let v = if bytes == 8 { value } else { value & 0xFFFF_FFFF };
+                        p.promised.insert(at, v);
+                    }
+                }
+            }
+            Unit::Signal { fence, value } => {
+                let e = p.promised_fences.entry(*fence).or_insert(0);
+                *e = (*e).max(*value);
+            }
+            Unit::FenceWait { .. } => {}
+        }
+        Some(h.unit)
+    })
+}
+
+fn held_count() -> usize {
+    with_pending(|p| p.queues.iter().map(|(_, q)| q.len()).sum())
+}
+
+fn submit(unit: Unit) {
+    match unit {
+        Unit::Part { list, part, deferred, call, .. } => {
+            SUBMITTING.set(Some(call));
+            {
+                let mut host = crate::list::host_of(list as This);
+                if let Some(h) = host.as_mut() {
+                    crate::device::backend().execute(&mut [(h, part)]);
+                }
+            }
+            SUBMITTING.set(None);
+            // What the part's GPU would have written to title memory: written once the GPU ran it.
+            if !deferred.is_empty() {
+                crate::device::backend().after_gpu(Box::new(move || {
+                    crate::list::run_work(&deferred);
+                    with_pending(|p| {
+                        for d in &deferred {
+                            if let crate::list::Deferred::Write { at, what: 0, .. } = *d {
+                                p.promised.remove(&at);
+                            }
+                        }
+                    });
+                }));
+            }
+        }
+        Unit::Signal { fence, value } => {
+            crate::device::backend().after_gpu(Box::new(move || {
+                crate::fence::set(fence as This, value);
+                with_pending(|p| {
+                    if p.promised_fences.get(&fence).is_some_and(|&v| v <= value) {
+                        p.promised_fences.remove(&fence);
+                    }
+                });
+            }));
+        }
+        // (Everything submitted before it runs first on the host queue.)
+        Unit::FenceWait { .. } => {}
+    }
+}
+
+/// Submits what is ready, in order; `force`: everything held.
+fn pump(force: bool) {
+    let _one = PUMP.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let Some(unit) = next(false) else {
+            if !force {
+                break;
+            }
+            match next(true) {
+                Some(unit) => {
+                    WAIT_COUNTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    submit(unit);
+                    continue;
+                }
+                None => break,
+            }
+        };
+        submit(unit);
+    }
+}
+
+/// Forced, in order, until `until` says done (or nothing is held).
+fn force_until(mut until: impl FnMut(&Pending) -> bool, count: usize) {
+    let _one = PUMP.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if with_pending(|p| until(p)) {
+            break;
+        }
+        let unit = match next(false) {
+            Some(u) => u,
+            None => match next(true) {
+                Some(u) => {
+                    WAIT_COUNTS[count].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    u
+                }
+                None => break,
+            },
+        };
+        submit(unit);
+    }
+}
+
+/// The title resets list `list` (or releases it): its parts still held are submitted first, in order.
+pub fn flush_list(list: This) {
+    if !waits_on() {
+        return;
+    }
+    let mine = |p: &Pending| {
+        !p.queues.iter().any(|(_, q)| q.iter().any(|h| matches!(h.unit, Unit::Part { list: l, .. } if l == list as usize)))
+    };
+    if with_pending(|p| mine(p)) {
+        return;
+    }
+    force_until(mine, 5);
+}
+
+/// The title reads fence `fence`'s value: a signal of it still held is submitted (the title may poll until it moves).
+pub fn flush_signals_of(fence: This) {
+    if !waits_on() {
+        return;
+    }
+    let held = with_pending(|p| {
+        p.queues
+            .iter()
+            .flat_map(|(_, q)| q.iter())
+            .filter_map(|h| match h.unit {
+                Unit::Signal { fence: f, value } if f == fence as usize => Some(value),
+                _ => None,
+            })
+            .min()
+    });
+    if let Some(value) = held {
+        flush_for_fence(fence, value);
+    }
+}
+
+/// What became ready (a fence the CPU set): submitted.
+pub fn flush_ready() {
+    if waits_on() && held_count() > 0 {
+        pump(false);
+    }
+}
+
+/// The present: what queues still hold is submitted.
+pub fn flush_all() {
+    if waits_on() && held_count() > 0 {
+        pump(true);
+    }
+}
+
+/// The title is about to block on (or ask an event of) fence `fence` reaching `value`: the held work is submitted, in
+/// order, until a signal of that value is submitted (or nothing is held).
+pub fn flush_for_fence(fence: This, value: u64) {
+    if !waits_on() {
+        return;
+    }
+    force_until(
+        |p| p.promised_fences.get(&(fence as usize)).is_some_and(|&v| v >= value) || crate::fence::completed(fence) >= value,
+        5,
+    );
+}
+
+/// Signals / waits on a queue: held behind its earlier work.
+fn queue_unit(queue: This, unit: Unit) {
+    enqueue(queue, vec![unit]);
+    pump(false);
+    note_held();
+}
+
+fn note_held() {
+    let n = held_count() as u64;
+    WAIT_COUNTS[6].fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
     COUNTS[0].fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the title passes `count` of our lists.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    let mut held: Vec<_> = lists.iter().filter(|l| !l.is_null()).map(|&l| crate::list::host_of(l)).collect();
-    let mut hosts: Vec<&mut Box<dyn crate::host::HostList>> = held.iter_mut().filter_map(|h| h.as_mut()).collect();
-    if !hosts.is_empty() {
-        crate::device::backend().execute(&mut hosts);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !waits_on() {
+        SUBMITTING.set(Some((call, 0)));
+        let mut held: Vec<_> = lists.iter().filter(|l| !l.is_null()).map(|&l| crate::list::host_of(l)).collect();
+        let mut hosts: Vec<(&mut Box<dyn crate::host::HostList>, usize)> =
+            held.iter_mut().filter_map(|h| h.as_mut()).map(|h| (h, 0)).collect();
+        if !hosts.is_empty() {
+            crate::device::backend().execute(&mut hosts);
+        }
+        SUBMITTING.set(None);
+        drop(hosts);
+        drop(held);
+        // What the lists' GPU would have written to title memory: taken now, written once the GPU ran them.
+        let work: Vec<crate::list::Deferred> =
+            lists.iter().filter(|l| !l.is_null()).flat_map(|&l| crate::list::take_deferred(l)).collect();
+        if !work.is_empty() {
+            crate::device::backend().after_gpu(Box::new(move || {
+                crate::list::run_work(&work);
+            }));
+        }
+        return;
     }
-    drop(hosts);
-    drop(held);
-    // What the lists' GPU would have written to title memory: taken now, written once the GPU ran them.
-    let work: Vec<crate::list::Deferred> = lists.iter().filter(|l| !l.is_null()).flat_map(|&l| crate::list::take_deferred(l)).collect();
-    if !work.is_empty() {
-        crate::device::backend().after_gpu(Box::new(move || {
-            crate::list::run_work(&work);
-        }));
+    // Each list's parts, each behind the wait it was cut at, with the deferred work recorded before the next cut.
+    let mut units = Vec::new();
+    for (place, &l) in lists.iter().enumerate().filter(|(_, l)| !l.is_null()) {
+        let call = (call, place as u32);
+        let cuts = crate::list::take_cuts(l);
+        let mut deferred = crate::list::take_deferred(l);
+        let parts = crate::list::host_of(l).as_mut().map_or(1, |h| h.parts());
+        if parts != cuts.len() + 1 {
+            // (Not expected: the host cut where the list noted a cut.) One unit, no waits.
+            units.push(Unit::Part { list: l as usize, part: 0, wait: None, deferred, call });
+            for p in 1..parts {
+                units.push(Unit::Part { list: l as usize, part: p, wait: None, deferred: Vec::new(), call });
+            }
+            continue;
+        }
+        let mut taken = 0;
+        for p in 0..parts {
+            let end = if p < cuts.len() { cuts[p].deferred_before.min(deferred.len()) } else { deferred.len() };
+            let mine: Vec<_> = deferred.drain(..end.saturating_sub(taken).min(deferred.len())).collect();
+            taken = taken.max(end);
+            let wait = if p == 0 { None } else { Some(cuts[p - 1].wait) };
+            units.push(Unit::Part { list: l as usize, part: p, wait, deferred: mine, call });
+        }
     }
+    let n = units.len() as u64;
+    enqueue(this, units);
+    pump(false);
+    let held = held_count() as u64;
+    if held > 0 {
+        WAIT_COUNTS[2].fetch_add(held.min(n), std::sync::atomic::Ordering::Relaxed);
+    }
+    note_held();
 }
 
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
     execute(this, count, lists);
 }
 
-extern "system" fn signal(_: This, fence: This, value: u64) -> HRESULT {
+extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
     COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Once the GPU ran what the queue was given before (at once without a GPU).
     let fence = fence as usize;
+    if waits_on() {
+        // Behind the queue's held work.
+        queue_unit(this, Unit::Signal { fence, value });
+        return S_OK;
+    }
     crate::device::backend().after_gpu(Box::new(move || crate::fence::set(fence as This, value)));
     S_OK
 }
@@ -111,10 +450,17 @@ extern "system" fn signal2_x(this: This, fence: This, value: u64, _bottom: *cons
     signal(this, fence, value)
 }
 
-/// The GPU waits for the fence: with nothing on a GPU, nothing waits (stage 1).
-extern "system" fn wait(_: This, fence: This, _value: u64) -> HRESULT {
+/// The GPU waits for the fence: the queue's later work is held until a signal of that value was submitted (waits_on).
+extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    if waits_on() {
+        let pending = crate::fence::completed(fence) < value;
+        if pending {
+            WAIT_COUNTS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        queue_unit(this, Unit::FenceWait { fence: fence as usize, value });
     }
     S_OK
 }
@@ -229,6 +575,8 @@ extern "system" fn present(_: This, planes: u32, plane: *const Plane, _parameter
             seen.push((r, (*r.cast::<crate::resource::Resource>()).desc, rect, p.flags));
         }
     }
+    // What the queues still hold runs before the present (a wait is not kept across frames).
+    flush_all();
     crate::device::backend().planes_seen(frame, &seen);
     crate::device::backend().present(back, frame);
     S_OK

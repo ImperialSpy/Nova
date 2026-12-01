@@ -55,6 +55,86 @@ pub struct List {
     host: std::sync::Mutex<Option<Box<dyn crate::host::HostList>>>,
     /// What runs on the CPU when the list has run, in order: the title's memory writes and copies.
     deferred: std::sync::Mutex<Vec<Deferred>>,
+    /// Where the list was cut at a wait for a memory value (queue.rs): the wait, and how many deferred entries came
+    /// before it (they belong to the parts before the cut).
+    cuts: std::sync::Mutex<Vec<Cut>>,
+}
+
+/// A wait for a memory value (Wait32BitValueX / Wait64BitValueX): the comparison codes are taken to be the
+/// comparison functions' (1 never .. 8 always, the value against the reference), as VIctory's victory-gpu list.rs
+/// `ValueWait` takes them; one not known counts as met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueWait {
+    pub address: u64,
+    pub comparison: u32,
+    pub reference: u64,
+    pub wide: bool,
+}
+
+impl ValueWait {
+    /// Whether `value` (the memory's) meets the wait.
+    pub fn holds_for(&self, value: u64) -> bool {
+        let (value, reference) =
+            if self.wide { (value, self.reference) } else { (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF) };
+        match self.comparison {
+            1 => false,
+            2 => value < reference,
+            3 => value == reference,
+            4 => value <= reference,
+            5 => value > reference,
+            6 => value != reference,
+            7 => value >= reference,
+            _ => true,
+        }
+    }
+
+    /// The value in title memory now (None: the CPU does not reach it).
+    pub fn read(&self) -> Option<u64> {
+        let bytes = if self.wide { 8 } else { 4 };
+        if self.address == 0 || !crate::device::backend().cpu_reaches(self.address, bytes) {
+            return None;
+        }
+        // SAFETY: title memory the CPU reaches (checked).
+        Some(unsafe {
+            if self.wide { (self.address as *const u64).read_unaligned() } else { u64::from((self.address as *const u32).read_unaligned()) }
+        })
+    }
+}
+
+/// A list cut: the wait that stands before the next part, and the deferred entries of the parts before it.
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    pub wait: ValueWait,
+    pub deferred_before: usize,
+}
+
+/// The list's cuts since its reset, taken at submission.
+pub fn take_cuts(this: This) -> Vec<Cut> {
+    std::mem::take(&mut *list(this).cuts.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Wait32BitValueX / Wait64BitValueX: the list is cut here (queue.rs holds what follows until the value is met).
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    if !crate::queue::waits_on() {
+        return;
+    }
+    let wait = ValueWait { address, comparison, reference, wide };
+    let cut = host_of(this).as_mut().is_some_and(|h| h.cut());
+    if cut {
+        let before = list(this).deferred.lock().unwrap_or_else(|e| e.into_inner()).len();
+        list(this).cuts.lock().unwrap_or_else(|e| e.into_inner()).push(Cut { wait, deferred_before: before });
+        crate::queue::WAIT_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        crate::queue::WAIT_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    wait_for(this, address, comparison, reference, false);
+}
+
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    wait_for(this, address, comparison, reference, true);
 }
 
 /// Work of a list the nova does on the CPU after the list ran (the GPU's own writes and copies of title memory, which
@@ -158,6 +238,7 @@ fn new_list(kind: u32, allocator: This, out: *mut This) -> HRESULT {
         uploads: std::sync::Mutex::new(Vec::new()),
         host: std::sync::Mutex::new(crate::device::backend().new_list()),
         deferred: std::sync::Mutex::new(Vec::new()),
+        cuts: std::sync::Mutex::new(Vec::new()),
     });
     hand_out(list, out)
 }
@@ -271,8 +352,11 @@ extern "system" fn reset(this: This, allocator: This, _pipeline: This) -> HRESUL
         return E_INVALIDARG;
     }
     COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Parts of it a queue still holds (queue.rs) run before it is recorded again.
+    crate::queue::flush_list(this);
     list(this).uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     list(this).deferred.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    list(this).cuts.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(h) = host_of(this).as_mut() {
         h.reset();
     }
@@ -648,8 +732,8 @@ const METHODS: [(usize, *const ()); 68] = [
     (68, depth_bounds as *const ()),      // 0x220
     (69, write32 as *const ()),           // 0x228
     (70, write64 as *const ()),           // 0x230
-    (71, ignored as *const ()),           // 0x238 wait value (lists run in order, synchronously)
-    (72, ignored as *const ()),           // 0x240 wait value, 64 bits
+    (71, wait_value as *const ()),        // 0x238 wait value (0x248 newer): the list is cut, queue.rs holds the rest
+    (72, wait_value64 as *const ()),      // 0x240 wait value, 64 bits (0x250 newer)
     (73, ignored as *const ()),           // 0x248 pixel shader depth order
     (78, dispatch_x as *const ()),        // 0x270
     (83, copy_texture_region_x as *const ()), // 0x298 CopyTextureRegionX

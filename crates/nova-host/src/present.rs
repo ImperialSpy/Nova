@@ -533,6 +533,8 @@ pub fn forget(resource: usize) {
     if let Some(all) = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         && let Some(t) = all.remove(&resource)
     {
+        crate::twin::forget(&t.texture);
+        crate::draw::forget_writers(&t.texture);
         crate::states::forget(&t.texture);
     }
 }
@@ -566,6 +568,68 @@ pub struct NovaList {
     /// Its last Close succeeded and it was not reset since: only such a list is run (running one D3D12 did not close
     /// removes the device: the debug layer's "Command lists must be successfully closed before execution").
     closed_ok: bool,
+    /// The parts recorded before the title's waits for memory values (`cut`), each its own closed host list, run
+    /// apart (nova-d3d12x queue.rs); what is recorded now is the last part.
+    parts: Vec<Part>,
+    /// Host lists of parts, to record parts into again.
+    spare: Vec<ID3D12GraphicsCommandList>,
+}
+
+/// A part of a title's list cut at a wait (`NovaList::cut`): what it recorded, closed.
+struct Part {
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    work: bool,
+    closed_ok: bool,
+    held: Vec<ID3D12Resource>,
+    states: crate::states::ListStates,
+    last: u64,
+    marks: Vec<String>,
+    times: crate::gputime::ListTimes,
+    readbacks: Vec<crate::draw::Readback>,
+}
+
+/// One part of a list as `execute` runs it.
+struct Piece<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    work: &'a mut bool,
+    closed_ok: bool,
+    open: bool,
+    states: &'a crate::states::ListStates,
+    last: &'a mut u64,
+    marks: &'a Vec<String>,
+    times: &'a crate::gputime::ListTimes,
+    readbacks: &'a mut Vec<crate::draw::Readback>,
+}
+
+impl NovaList {
+    /// Part `i` (the last: what is being recorded).
+    fn piece(&mut self, i: usize) -> Piece<'_> {
+        match self.parts.get_mut(i) {
+            Some(p) => Piece {
+                list: &p.list,
+                work: &mut p.work,
+                closed_ok: p.closed_ok,
+                open: false,
+                states: &p.states,
+                last: &mut p.last,
+                marks: &p.marks,
+                times: &p.times,
+                readbacks: &mut p.readbacks,
+            },
+            None => Piece {
+                list: &self.list,
+                work: &mut self.work,
+                closed_ok: self.closed_ok,
+                open: self.open,
+                states: &self.states,
+                last: &mut self.last,
+                marks: &self.marks,
+                times: &self.times,
+                readbacks: &mut self.readbacks,
+            },
+        }
+    }
 }
 
 /// Lists the title ran that were not closed successfully (left out), and Resets D3D12 refused.
@@ -621,6 +685,8 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
             readbacks: Vec::new(),
             recent_compute: [0; 4],
             closed_ok: false,
+            parts: Vec::new(),
+            spare: Vec::new(),
         }))
     }
 }
@@ -639,6 +705,17 @@ impl HostList for NovaList {
         self.readbacks.clear();
         self.recent_compute = [0; 4];
         let done = gpu().map_or(u64::MAX, |g| g.done());
+        // The parts: their allocators wait for their submissions with what they name; their lists are kept.
+        for mut p in std::mem::take(&mut self.parts) {
+            let mut held = std::mem::take(&mut p.held);
+            held.extend(p.states.take_textures());
+            if p.last > done {
+                self.retired.push((p.alloc, p.last, held));
+            } else {
+                self.retired.push((p.alloc, 0, Vec::new()));
+            }
+            self.spare.push(p.list);
+        }
         let mut held = std::mem::take(&mut self.held);
         held.extend(self.states.take_textures());
         for r in self.retired.iter_mut().filter(|r| r.1 <= done) {
@@ -704,6 +781,7 @@ impl HostList for NovaList {
             return;
         };
         self.states.want(&self.list, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        crate::draw::litwatch::touch(&self.list, &texture, || format!("clear render target to {color:?}"));
         // NOVA_CLEAR_TEST=1: the title's clears in magenta (whether a cleared target reaches the screen at all).
         static TEST: OnceLock<bool> = OnceLock::new();
         let color = if *TEST.get_or_init(|| std::env::var("NOVA_CLEAR_TEST").is_ok_and(|v| v == "1")) { [1.0, 0.0, 1.0, 1.0] } else { color };
@@ -715,6 +793,70 @@ impl HostList for NovaList {
 
     fn clear_depth(&mut self, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
         crate::draw::clear_depth(self, view, flags, depth, stencil);
+    }
+
+    fn cut(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        let Some(g) = gpu() else {
+            return false;
+        };
+        let done = g.done();
+        // An allocator the GPU is done with, or a new one, and a host list on it.
+        let alloc = match self.retired.iter().position(|r| r.1 <= done) {
+            Some(i) => self.retired.swap_remove(i).0,
+            None => {
+                let _va = crate::mem::driver_allocates();
+                // SAFETY: plain creation.
+                match unsafe { g.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) } {
+                    Ok(a) => a,
+                    Err(_) => return false,
+                }
+            }
+        };
+        // SAFETY: an allocator the GPU is done with; a closed list of ours (spare) or a new one.
+        let list = unsafe {
+            let _ = alloc.Reset();
+            match self.spare.pop() {
+                Some(l) if l.Reset(&alloc, None).is_ok() => Some(l),
+                _ => {
+                    let _va = crate::mem::driver_allocates();
+                    g.device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()
+                }
+            }
+        };
+        let Some(list) = list else {
+            self.retired.push((alloc, 0, Vec::new()));
+            return false;
+        };
+        // What was recorded so far: closed, a part of its own.
+        crate::draw::closing(self);
+        crate::gputime::closing(&self.list, &mut self.times);
+        // SAFETY: an open list of ours.
+        let closed_ok = unsafe { self.list.Close() }.is_ok();
+        let part = Part {
+            alloc: std::mem::replace(&mut self.alloc, alloc),
+            list: std::mem::replace(&mut self.list, list),
+            work: std::mem::take(&mut self.work) && closed_ok,
+            closed_ok,
+            held: std::mem::take(&mut self.held),
+            states: std::mem::take(&mut self.states),
+            last: 0,
+            marks: std::mem::take(&mut self.marks),
+            times: std::mem::take(&mut self.times),
+            readbacks: std::mem::take(&mut self.readbacks),
+        };
+        self.parts.push(part);
+        self.closed_ok = false;
+        self.open = true;
+        // The title's state, set again on the new list.
+        crate::draw::after_cut(self);
+        true
+    }
+
+    fn parts(&mut self) -> usize {
+        self.parts.len() + 1
     }
 
     fn as_any(&mut self) -> &mut dyn std::any::Any {
@@ -733,28 +875,35 @@ pub static EXEC: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// Per-frame timing breakdown (ns): [0] GPU wait + Present, [1] CPU mirror scan, [2] CPU texture watch, [3] command recording.
 pub static TIMING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// ExecuteCommandLists: the host sides with work, run and waited for (none: nothing to wait for).
-pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
+/// ExecuteCommandLists: the host sides with work (parts of them: `NovaList::cut`), run and waited for (none: nothing
+/// to wait for).
+pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(g) = gpu() else {
         return;
     };
     let started = std::time::Instant::now();
     let mut run: Vec<(ID3D12CommandList, &crate::states::ListStates)> = Vec::new();
-    for l in lists.iter_mut() {
+    for (l, i) in lists.iter_mut() {
         if let Some(n) = l.as_any().downcast_mut::<NovaList>() {
-            n.close();
-            if n.work && !n.closed_ok {
+            if *i >= n.parts.len() {
+                n.close();
+            }
+            let p = n.piece(*i);
+            if *p.work && !p.closed_ok {
                 let k = UNCLOSED[0].fetch_add(1, Relaxed);
                 if k < 8 {
-                    tracing::error!(target: "nova", open = n.open, "nova: the title ran a host list that was not closed successfully; left out");
+                    tracing::error!(target: "nova", open = p.open, "nova: the title ran a host list that was not closed successfully; left out");
                 }
                 continue;
             }
-            if n.work
-                && let Ok(c) = n.list.cast::<ID3D12CommandList>()
+            if *p.work
+                && let Ok(c) = p.list.cast::<ID3D12CommandList>()
             {
-                run.push((c, &n.states));
+                // NOVA_SNAP (draw/snap.rs): its copies get their place in the GPU's order.
+                crate::draw::snap_submitted(p.list.as_raw() as usize);
+                crate::draw::litwatch::submitted(p.list.as_raw() as usize);
+                run.push((c, p.states));
             }
         }
     }
@@ -763,7 +912,12 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
     // When mirrored page count is small (menu / Bink video playback, ~4k pages), sweep CPU mirrors once per frame
     // right BEFORE `placed::record()` and execution so Y/Cb/Cr video planes are detiled in the same frame they are
     // drawn (and `present()` skips the duplicate sweep for that frame).
-    if crate::mem::mirrored_page_count() <= 8192 {
+    // NOVA_SWEEP_EACH_SUBMIT=1 (local test): the CPU mirror sweep before every submission, so constants the title
+    // writes after recording and before submitting reach the card before the constant copies read it.
+    static SWEEP_EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SWEEP_EACH.get_or_init(|| std::env::var("NOVA_SWEEP_EACH_SUBMIT").is_ok_and(|v| v == "1")) {
+        crate::mem::refresh_cpu_mirrors();
+    } else if crate::mem::mirrored_page_count() <= 8192 {
         let f = PRESENT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
         if MIRROR_SWEEP_FRAME.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
             crate::mem::refresh_cpu_mirrors();
@@ -816,16 +970,18 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
     drop(run);
     if let Ok(v) = result {
         let mut readbacks = Vec::new();
-        for l in lists.iter_mut() {
+        for (l, i) in lists.iter_mut() {
             if let Some(n) = l.as_any().downcast_mut::<NovaList>()
-                && n.work
+                && let p = n.piece(*i)
+                && *p.work
             {
-                n.last = v;
-                readbacks.append(&mut n.readbacks);
-                crate::gputime::submitted(v, &n.times);
+                // (A part's allocator: the main one's `last` is the list's, a part's its own.)
+                *p.last = v;
+                readbacks.append(p.readbacks);
+                crate::gputime::submitted(v, p.times);
                 if crate::draw::dred_on() {
                     let mut s = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-                    s.push_back((n.list.as_raw() as usize, n.marks.clone()));
+                    s.push_back((p.list.as_raw() as usize, p.marks.clone()));
                     while s.len() > 1024 {
                         s.pop_front();
                     }
@@ -1378,9 +1534,11 @@ fn planes_on() -> bool {
 static BUSIEST: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
 /// Top render targets (>= 1280x720) drawn into in the probed frame (G-Buffer / lighting diagnostics).
 static EXTRA_PROBES: Mutex<Vec<(String, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// The render targets of NOVA_DUMP's draws (draw/dump.rs), probed with the rest every 150 frames.
+pub(crate) static DUMP_PROBES: Mutex<Vec<(String, ID3D12Resource)>> = Mutex::new(Vec::new());
 
-struct Probe {
-    name: String,
+pub(crate) struct Probe {
+    pub(crate) name: String,
     buffer: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     rows: u32,
@@ -1392,7 +1550,7 @@ struct Probe {
 unsafe impl Send for Probe {}
 
 /// Records a copy of `t`'s first level into a readback buffer (`list` open; `t` in COPY_SOURCE by then).
-fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: impl Into<String>, t: &ID3D12Resource) -> Option<Probe> {
+pub(crate) fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: impl Into<String>, t: &ID3D12Resource) -> Option<Probe> {
     // SAFETY (all): plain queries and creation; a copy into a buffer of ours.
     unsafe {
         let d = t.GetDesc();
@@ -1487,7 +1645,7 @@ fn f10_to_f32(bits: u32) -> f32 {
 }
 
 /// What a probe saw: pixels with any byte not zero, RGB not zero, and mean colour (0..255 scale for UNORM, float for HDR).
-fn probe_report(p: Probe, frame: u64) {
+pub(crate) fn probe_report(p: Probe, frame: u64) {
     // SAFETY: a readback buffer the GPU finished writing; read within its size.
     unsafe {
         let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -1499,6 +1657,14 @@ fn probe_report(p: Probe, frame: u64) {
         let bpp = (p.row_bytes as usize / p.width.max(1) as usize).max(1);
         let (mut seen, mut lit, mut rgb_lit, mut alpha) = (0u64, 0u64, 0u64, 0u64);
         let mut sum_f = [0.0f64; 3];
+        // A large R16G16B16A16_FLOAT target (the lit scene): a 40x18 map of where its RGB is exactly zero.
+        const MAP_W: usize = 40;
+        const MAP_H: usize = 18;
+        let mapping = p.format == 10 && bpp == 8 && p.width >= 1280;
+        let mut cells = vec![(0u32, 0u32); MAP_W * MAP_H];
+        // With the map: the mean luminance in full precision, and a sum of the sampled pixels' bits (any change to
+        // what a pass leaves shows as a different sum).
+        let (mut lum_sum, mut bits_sum) = (0.0f64, 0u64);
         for y in (0..p.rows as usize).step_by(4) {
             let row = base.add(y * pitch);
             for x in (0..p.width as usize).step_by(4) {
@@ -1544,6 +1710,17 @@ fn probe_report(p: Probe, frame: u64) {
                         let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
                         let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
                         let a = f16_to_f32(u16::from_le_bytes([px[6], px[7]]));
+                        if mapping {
+                            let c = &mut cells[(y * MAP_H / p.rows as usize) * MAP_W + x * MAP_W / p.width as usize];
+                            c.0 += 1;
+                            if px[..6].iter().all(|&b| b == 0) {
+                                c.1 += 1;
+                            }
+                            if r.is_finite() && g.is_finite() && b.is_finite() {
+                                lum_sum += 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+                            }
+                            bits_sum = bits_sum.wrapping_mul(31).wrapping_add(u64::from_le_bytes([px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7]]));
+                        }
                         if r.abs() > 1e-5 || g.abs() > 1e-5 || b.abs() > 1e-5 {
                             rgb_lit += 1;
                         }
@@ -1586,7 +1763,58 @@ fn probe_report(p: Probe, frame: u64) {
                 }
             }
         }
+        // Small R11G11B10 / R16_FLOAT targets (NOVA_DUMP's, the exposure chain's): every pixel, the black ones and where.
+        if u64::from(p.width) * u64::from(p.rows) <= 1 << 17 && matches!((p.format, bpp), (26, 4) | (54, 2)) {
+            let (mut zero, mut special, mut min_lit) = (0u64, 0u64, f32::MAX);
+            let mut boxed = (u32::MAX, u32::MAX, 0u32, 0u32);
+            let mut first = Vec::new();
+            for y in 0..p.rows as usize {
+                let row = base.add(y * pitch);
+                for x in 0..p.width as usize {
+                    let px = std::slice::from_raw_parts(row.add(x * bpp), bpp);
+                    let (v, odd) = if p.format == 26 {
+                        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                        let odd = (w >> 6) & 0x1F == 31 || (w >> 17) & 0x1F == 31 || (w >> 27) & 0x1F == 31;
+                        (0.2126 * f11_to_f32(w & 0x7FF) + 0.7152 * f11_to_f32((w >> 11) & 0x7FF) + 0.0722 * f10_to_f32((w >> 22) & 0x3FF), odd)
+                    } else {
+                        let h = u16::from_le_bytes([px[0], px[1]]);
+                        (f16_to_f32(h), (h >> 10) & 0x1F == 31)
+                    };
+                    if odd {
+                        special += 1;
+                    } else if v <= 0.0 {
+                        zero += 1;
+                        let (x, y) = (x as u32, y as u32);
+                        boxed = (boxed.0.min(x), boxed.1.min(y), boxed.2.max(x), boxed.3.max(y));
+                        if first.len() < 8 {
+                            first.push((x, y));
+                        }
+                    } else {
+                        min_lit = min_lit.min(v);
+                    }
+                }
+            }
+            tracing::warn!(target: "nova", frame, what = %p.name, width = p.width, height = p.rows, format = p.format, zero, inf_or_nan = special, min_not_zero = min_lit, zero_box = ?boxed, ?first, "nova probe: black pixels of a small target");
+        }
         p.buffer.Unmap(0, None);
+        if mapping {
+            // ' ' under 10% of the cell's pixels zero, '.' under 50%, '+' under 90%, '#' the rest.
+            let rows: Vec<String> = cells
+                .chunks(MAP_W)
+                .map(|row| {
+                    row.iter()
+                        .map(|&(n, z)| {
+                            let f = f64::from(z) / f64::from(n.max(1));
+                            if f < 0.1 { ' ' } else if f < 0.5 { '.' } else if f < 0.9 { '+' } else { '#' }
+                        })
+                        .collect::<String>()
+                })
+                .map(|r| format!("|{r}|"))
+                .collect();
+            let mean_lum = lum_sum / f64::from(cells.iter().map(|c| c.0).sum::<u32>().max(1));
+            tracing::warn!(target: "nova", frame, what = %p.name, mean_lum = %format!("{mean_lum:.3e}"), bits = %format!("{bits_sum:016x}"), map = %rows.join("
+"), "nova probe: where the lit target's RGB is zero");
+        }
         let denom = seen.max(1) as f64;
         let mean: Vec<i64> = sum_f.iter().map(|s| (*s / denom).round() as i64).collect();
         tracing::warn!(
@@ -1608,6 +1836,13 @@ fn probe_report(p: Probe, frame: u64) {
 }
 
 fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
+    // NOVA_SNAP (draw/snap.rs): mid-frame copies whose lists ran by now are reported.
+    crate::draw::snap_flush();
+    // Every 150 frames: the title's waits between queues (nova-d3d12x queue.rs) as honoured since the start.
+    if frame % 150 == 2 && nova_d3d12x::queue::waits_on() {
+        let w: Vec<u64> = nova_d3d12x::queue::WAIT_COUNTS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        tracing::info!(target: "nova", frame, cut = w[0], uncut = w[1], held = w[2], forced_present = w[4], forced_fence = w[5], most_held = w[6], fence_waits = w[7], "nova queue waits");
+    }
     // Every 150 frames: what the planes and the top render targets hold.
     let probing = frame % 150 == 1;
     let probe_back = back.as_ref().map(|b| b.texture.clone()).filter(|_| probing);
@@ -1683,7 +1918,12 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 probes.extend(probe(g, &p.list, name, &t));
             }
         }
-        for (name, t) in probe_extra {
+        // NOVA_PROBE_DUMP_EVERY=n (local): the dumped passes' textures every n frames, not every 150.
+        static DUMP_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let dump_every = *DUMP_EVERY.get_or_init(|| std::env::var("NOVA_PROBE_DUMP_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(150));
+        let probing_dumped = probing || frame % dump_every == 1;
+        let probe_dumped: Vec<(String, ID3D12Resource)> = if probing_dumped { DUMP_PROBES.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { Vec::new() };
+        for (name, t) in probe_extra.into_iter().chain(probe_dumped) {
             states.want(&p.list, &t, D3D12_RESOURCE_STATE_COPY_SOURCE);
             probes.extend(probe(g, &p.list, name, &t));
         }

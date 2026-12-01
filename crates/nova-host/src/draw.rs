@@ -32,6 +32,18 @@ use crate::present::{NovaList, gpu};
 
 /// NOVA_DUMP (local diagnostic): what a pipeline's draws read (draw/dump.rs).
 mod dump;
+mod snap;
+pub(crate) mod litwatch;
+
+/// NOVA_SNAP (snap.rs): reports the mid-frame copies whose lists have run.
+pub(crate) fn snap_flush() {
+    snap::flush();
+}
+
+/// NOVA_SNAP (snap.rs): list `key` is being submitted.
+pub(crate) fn snap_submitted(key: usize) {
+    snap::submitted(key);
+}
 
 /// Draws run, draws left out (no host pipeline yet), dispatches run, dispatches left out, mesh dispatches run, draws
 /// left out for missing state (viewport, a mesh pipeline drawn as vertices...), root views at no host address.
@@ -154,7 +166,9 @@ pub struct State {
     topology: u32,
     index: Option<IndexView>,
     /// The bound depth texture (in DEPTH_WRITE until unbound) and colour targets (RENDER_TARGET until unbound).
-    depth: Option<ID3D12Resource>,
+    pub(crate) depth: Option<ID3D12Resource>,
+    /// The state the bound depth texture is in for the draws (twin.rs puts it back there after a copy).
+    pub(crate) depth_state: D3D12_RESOURCE_STATES,
     colour: Vec<ID3D12Resource>,
     viewports: bool,
     /// The last viewport and scissor set (for the log of the first draws, `told`).
@@ -164,6 +178,108 @@ pub struct State {
     budget_slot: Option<u32>,
     /// Whether a UAV barrier already ran since the start of this list / last compute dispatch.
     uav_clean: bool,
+    /// The fixed-function state the title set, set again on the host list after a cut (`after_cut`).
+    replay: Replay,
+}
+
+/// What a list cut (nova-d3d12x queue.rs: the title's waits for memory values) sets again on the new host list: the
+/// state the title set before the wait holds after it.
+#[derive(Default)]
+struct Replay {
+    viewports: Option<Vec<Viewport>>,
+    scissors: Option<Vec<Rect>>,
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+    bounds: Option<(f32, f32)>,
+    index_set: bool,
+    /// Per input slot, the vertex view the title set (None: set without a view).
+    vertex: Vec<Option<Option<VertexView>>>,
+    targets: Option<(Vec<Option<TargetRecord>>, Option<TargetRecord>)>,
+}
+
+fn replay_on() -> bool {
+    nova_d3d12x::queue::waits_on()
+}
+
+/// Notes the fixed-function state `c` sets (for `after_cut`).
+fn note_replay(l: &mut NovaList, c: &Command<'_>) {
+    let r = &mut l.draw.replay;
+    match *c {
+        Command::Viewports(v) => {
+            let x = r.viewports.get_or_insert_with(Vec::new);
+            x.clear();
+            x.extend_from_slice(v);
+        }
+        Command::Scissors(v) => {
+            let x = r.scissors.get_or_insert_with(Vec::new);
+            x.clear();
+            x.extend_from_slice(v);
+        }
+        Command::BlendFactor(f) => r.blend = Some(f),
+        Command::StencilRef(v) => r.stencil = Some(v),
+        Command::DepthBounds(a, b) => r.bounds = Some((a, b)),
+        Command::IndexBuffer(_) => r.index_set = true,
+        Command::VertexBuffers { start, count, views } => {
+            let n = views.map_or(count as usize, |v| v.len());
+            let end = (start as usize + n).min(32);
+            if r.vertex.len() < end {
+                r.vertex.resize(end, None);
+            }
+            for i in start as usize..end {
+                r.vertex[i] = Some(views.and_then(|v| v.get(i - start as usize).copied()));
+            }
+        }
+        Command::Targets { targets, depth } => r.targets = Some((targets.to_vec(), depth)),
+        _ => {}
+    }
+}
+
+/// After a cut (present.rs `NovaList::cut`): the new host list gets the title's state again. The pipeline, heaps and
+/// root parameters are set again by the next draw's `set_common` (its caches say nothing was set on this list).
+pub fn after_cut(l: &mut NovaList) {
+    l.draw.set_pipeline = 0;
+    l.draw.set_heaps = [0, 0];
+    l.draw.uav_clean = false;
+    l.draw.roots[0].clear_table_cache();
+    l.draw.roots[1].clear_table_cache();
+    if !on() || !l.open {
+        return;
+    }
+    let r = std::mem::take(&mut l.draw.replay);
+    // SAFETY (all): an open list.
+    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(l.draw.topology) as i32)) };
+    if let Some(v) = &r.viewports {
+        viewports(l, v);
+    }
+    if let Some(v) = &r.scissors {
+        scissors(l, v);
+    }
+    if let Some(f) = r.blend {
+        unsafe { l.list.OMSetBlendFactor(Some(&f)) };
+    }
+    if let Some(v) = r.stencil {
+        unsafe { l.list.OMSetStencilRef(v) };
+    }
+    if let Some((a, b)) = r.bounds
+        && let Ok(l1) = l.list.cast::<ID3D12GraphicsCommandList1>()
+    {
+        unsafe { l1.OMSetDepthBounds(a, b) };
+    }
+    if r.index_set {
+        index_buffer(l, l.draw.index);
+    }
+    for (i, v) in r.vertex.iter().enumerate() {
+        if let Some(v) = v {
+            match v {
+                Some(view) => vertex_buffers(l, i as u32, 1, Some(std::slice::from_ref(view))),
+                None => vertex_buffers(l, i as u32, 1, None),
+            }
+        }
+    }
+    if let Some((targets, depth)) = &r.targets {
+        set_targets(l, targets, *depth);
+    }
+    l.draw.replay = r;
 }
 
 fn direct_mesh_on() -> bool {
@@ -331,6 +447,7 @@ pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32
     let Some((slot, t, _)) = dsv_of(view) else {
         return;
     };
+    crate::twin::use_depth(l, &t, if flags & 1 != 0 { crate::twin::DepthUse::Overwrite } else { crate::twin::DepthUse::Write });
     l.states.want(&l.list, &t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     // SAFETY: an open list, the texture in DEPTH_WRITE from here on (states.rs), our slot.
     unsafe { l.list.ClearDepthStencilView(slot, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, None) };
@@ -339,6 +456,21 @@ pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32
 }
 
 pub fn command(l: &mut NovaList, c: &Command<'_>) {
+    if replay_on() {
+        note_replay(l, c);
+    }
+    command_inner(l, c);
+    // NOVA_SNAP (snap.rs): a copy of the lit target right after a named pass's draw or dispatch.
+    if matches!(
+        c,
+        Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. } | Command::DispatchMesh { .. } | Command::Indirect { .. }
+    ) {
+        litwatch::after_draw(l, c);
+        snap::after(l);
+    }
+}
+
+fn command_inner(l: &mut NovaList, c: &Command<'_>) {
     if let Command::Pipeline(p) = c {
         crate::pso::wanted(*p);
     }
@@ -667,10 +799,16 @@ fn clear_uav(l: &mut NovaList, gpu_handle: u64, cpu_handle: u64, resource: This,
             UAV_CLEARS[1].fetch_add(1, Relaxed);
             return;
         };
-        if !crate::present::has_flag(&tex, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        let tex = if crate::present::has_flag(&tex, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            tex
+        } else if let Some(t) = crate::twin::twin_of(&tex) {
+            t
+        } else {
             UAV_CLEARS[1].fetch_add(1, Relaxed);
             return;
-        }
+        };
+        crate::twin::use_colour(l, &tex);
+        litwatch::touch(&l.list, &tex, || format!("unordered access clear to {}", match &val { ClearVal::Uint(v) => format!("{v:?}"), ClearVal::Float(v) => format!("{v:?}") }));
         l.states.want(&l.list, &tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         tex
     };
@@ -1329,6 +1467,16 @@ fn copy_texture_to_buffer(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z
         };
         l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
         mark_as(l, crate::gputime::KEY_COPY);
+        if writers_on() {
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+            let first = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(src_tex.as_raw() as usize);
+            static WRITERS_SAID: AtomicU64 = AtomicU64::new(0);
+            if first && WRITERS_SAID.fetch_add(1, Relaxed) < 64 {
+                // SAFETY: a live texture.
+                let d = unsafe { src_tex.GetDesc() };
+                tracing::warn!(target: "nova", width = d.Width, height = d.Height, format = d.Format.0, at = format_args!("{addr:#x}"), writers = ?writers_of(&src_tex), "nova copies: a read-back texture and the pipelines that wrote it");
+            }
+        }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 24 {
             READBACK_LOGS_LEFT.fetch_sub(1, Relaxed);
@@ -1567,8 +1715,12 @@ pub(crate) fn is_skipped_shaders(shaders: &[std::sync::Arc<nova_d3d12x::pipeline
     if list.is_empty() {
         return false;
     }
+    // Both names of each shader: Nova's (FNV) and VIctory's (BLAKE3, as VICTORY_LEAVE_OUT writes them). With the
+    // FNV name alone, the default list's two VIctory hashes (face relocation, heat haze) never matched.
     let name = format!("{shaders:?}");
-    let hit = list.iter().any(|h| name.contains(h.as_str()));
+    let both: Vec<String> = shaders.iter().map(|s| format!("{s:?} victory {}", dump::victory_name(&s.bytes))).collect();
+    let both = both.join(", ");
+    let hit = list.iter().any(|h| both.contains(h.as_str()));
     if hit {
         static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1873,9 +2025,12 @@ fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option
     }
     let new_depth = depth.as_ref().and_then(dsv_of);
     if let Some((_, t, state)) = &new_depth {
+        let how = if *state == D3D12_RESOURCE_STATE_DEPTH_WRITE { crate::twin::DepthUse::Write } else { crate::twin::DepthUse::Read };
+        crate::twin::use_depth(l, t, how);
         l.states.want(&l.list, t, *state);
     }
     l.draw.depth = new_depth.as_ref().map(|(_, t, _)| t.clone());
+    l.draw.depth_state = new_depth.as_ref().map_or(D3D12_RESOURCE_STATE_COMMON, |(_, _, s)| *s);
     let dsv = new_depth.as_ref().map(|(h, _, _)| *h);
     // SAFETY: an open list; our slots.
     unsafe {
@@ -2206,6 +2361,13 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 {
                     continue;
                 }
+                if is_uav {
+                    crate::twin::use_colour(l, &tex);
+                    litwatch::touch(&l.list, &tex, || format!("written through unordered access by [{}]", litwatch::name_of(l.draw.pipeline)));
+                    note_writer(&tex, hp);
+                } else {
+                    crate::twin::use_depth(l, &tex, crate::twin::DepthUse::Read);
+                }
                 let wanted = if is_uav {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                 } else if compute {
@@ -2239,6 +2401,13 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                                 || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
                         {
                             continue;
+                        }
+                        if is_uav {
+                            crate::twin::use_colour(l, &tex);
+                            litwatch::touch(&l.list, &tex, || format!("written through unordered access by [{}]", litwatch::name_of(l.draw.pipeline)));
+                            note_writer(&tex, hp);
+                        } else {
+                            crate::twin::use_depth(l, &tex, crate::twin::DepthUse::Read);
                         }
                         let wanted = if is_uav {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -2382,6 +2551,12 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
         }
     }
     dump::bound(l, hp, compute);
+    snap::bound(l, hp);
+    if !compute && writers_on() {
+        for c in l.draw.colour.clone() {
+            note_writer(&c, hp);
+        }
+    }
     if compute && let Some(st) = hp.stages.first() {
         l.recent_compute.rotate_left(1);
         l.recent_compute[3] = st.shader.hash;
@@ -2400,4 +2575,88 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
 }
 
 static RECENT_COMPUTE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// NOVA_WRITERS=1 (local diagnostic): the pipelines that wrote each host texture (through unordered access, or as a
+/// render target), for the readback copies' log: which pass made what the title reads back.
+fn writers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NOVA_WRITERS").is_ok_and(|v| v == "1"))
+}
+
+static WRITERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> = std::sync::Mutex::new(None);
+
+fn note_writer(tex: &ID3D12Resource, hp: &crate::pso::HostPipeline) {
+    if !writers_on() {
+        return;
+    }
+    let Some(st) = hp.stages.last() else {
+        return;
+    };
+    let name = format!("{} {:016x}", st.shader.stage, st.shader.hash);
+    snap::note_written(tex);
+    note_lit_writer(tex, &name, &st.shader.bytes);
+    let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = w.get_or_insert_with(Default::default).entry(tex.as_raw() as usize).or_default();
+    if v.last() != Some(&name) {
+        v.retain(|n| n != &name);
+        if v.len() >= 6 {
+            v.remove(0);
+        }
+        v.push(name);
+    }
+}
+
+/// Every 300th frame, in order, the pipelines that write a large R16G16B16A16_FLOAT texture (the lit scene), with how
+/// many binds in a row: which passes make the lit image ("nova writers: the lit target's writers in one frame").
+static LIT_WRITERS: std::sync::Mutex<(u64, Vec<(usize, String, u32)>)> = std::sync::Mutex::new((0, Vec::new()));
+
+fn note_lit_writer(tex: &ID3D12Resource, name: &str, bytes: &[u8]) {
+    let frame = nova_d3d12x::frame::frames();
+    let mut g = LIT_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != frame {
+        if g.0 % 300 == 0 && !g.1.is_empty() {
+            let list: Vec<String> = g.1.iter().map(|(t, n, k)| format!("{n} x{k} @{:x}", t & 0xffff)).collect();
+            tracing::warn!(target: "nova", frame = g.0, writers = ?list, "nova writers: the lit target's writers in one frame");
+        }
+        *g = (frame, Vec::new());
+    }
+    if frame % 300 != 0 {
+        return;
+    }
+    // SAFETY: a live texture.
+    let d = unsafe { tex.GetDesc() };
+    if d.Format.0 != 10 || d.Width < 1280 {
+        return;
+    }
+    let raw = tex.as_raw() as usize;
+    match g.1.last_mut() {
+        Some((t, n, k)) if *t == raw && n.starts_with(name) => *k += 1,
+        // With VIctory's name (BLAKE3), to match the reference's capture ops; hashed once per shader.
+        _ => {
+            static NAMES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+            let full = NAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .entry(name.to_string())
+                .or_insert_with(|| format!("{name} victory {}", dump::victory_name(bytes)))
+                .clone();
+            g.1.push((raw, full, 1));
+        }
+    }
+}
+
+/// A host texture released (present.rs `forget`): its writers go too, so a later texture at the same pointer starts
+/// with none.
+pub(crate) fn forget_writers(tex: &ID3D12Resource) {
+    if writers_on()
+        && let Some(w) = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        w.remove(&(tex.as_raw() as usize));
+    }
+}
+
+fn writers_of(tex: &ID3D12Resource) -> Vec<String> {
+    WRITERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.get(&(tex.as_raw() as usize)).cloned()).unwrap_or_default()
+}
 static READBACK_LOGS_LEFT: AtomicU64 = AtomicU64::new(24);

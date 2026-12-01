@@ -39,7 +39,17 @@ pub extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 
+/// GetCompletedValue as the title calls it: a signal of this fence a queue still holds (queue.rs) is submitted first.
+extern "system" fn completed_query(this: This) -> u64 {
+    crate::queue::flush_signals_of(this);
+    completed(this)
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    // Work the queues hold (queue.rs) is submitted up to the signal of this value: the title waits for it.
+    if fence(this).value.load(Ordering::Acquire) < value {
+        crate::queue::flush_for_fence(this, value);
+    }
     let f = fence(this);
     let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if f.value.load(Ordering::Acquire) >= value {
@@ -80,6 +90,8 @@ extern "system" fn signal(this: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     set(this, value);
+    // (A queue may hold a wait for this fence: queue.rs.)
+    crate::queue::flush_ready();
     S_OK
 }
 
@@ -94,7 +106,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
 /// IUnknown 3, object 4, device child 1, fence 3 (+ Fence1's flags), then the console's GPU address.
 static FUNCTIONS: Table<24> = {
     let mut f = child_table::<Fence, FENCE, 24>();
-    f[8] = completed as *const (); // 0x40
+    f[8] = completed_query as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58

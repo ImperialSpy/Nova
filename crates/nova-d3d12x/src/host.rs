@@ -18,6 +18,16 @@ pub trait HostList: Send {
     fn clear_depth(&mut self, _view: &TargetRecord, _flags: u32, _depth: f32, _stencil: u8) {}
     /// The rest of the list's state and work, as the title records it (decoded; addresses are title addresses).
     fn command(&mut self, _c: &Command<'_>) {}
+    /// A wait for a memory value follows (queue.rs): what was recorded so far becomes a part of its own, run before
+    /// the wait is met, and recording goes on in a new part with the same state. False: the list cannot be cut (the
+    /// wait is then not honoured).
+    fn cut(&mut self) -> bool {
+        false
+    }
+    /// How many parts the list has: its cuts plus one.
+    fn parts(&mut self) -> usize {
+        1
+    }
 }
 
 /// D3D12_VIEWPORT.

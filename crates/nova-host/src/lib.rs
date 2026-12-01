@@ -33,6 +33,8 @@ mod placed;
 mod ambient;
 #[cfg(windows)]
 mod gputime;
+#[cfg(windows)]
+mod twin;
 
 use nova_d3d12x::device::{self, Backend};
 use nova_d3d12x::object::{HRESULT, Iid, NOTE, REPORT, This};
@@ -96,7 +98,7 @@ impl Backend for Host {
         None
     }
 
-    fn execute(&self, lists: &mut [&mut Box<dyn nova_d3d12x::host::HostList>]) {
+    fn execute(&self, lists: &mut [(&mut Box<dyn nova_d3d12x::host::HostList>, usize)]) {
         #[cfg(windows)]
         present::execute(lists);
         #[cfg(not(windows))]
@@ -437,6 +439,10 @@ fn status() {
                     pipeline_waits = draw::WAITED[0].load(Relaxed),
                     pipeline_wait_ms = draw::WAITED[1].load(Relaxed),
                     pipeline_waits_given_up = draw::WAITED[2].load(Relaxed),
+                    depth_twins = twin::COUNTS[0].load(Relaxed),
+                    twin_copies_in = twin::COUNTS[1].load(Relaxed),
+                    twin_copies_out = twin::COUNTS[2].load(Relaxed),
+                    twin_left_null = twin::COUNTS[3].load(Relaxed),
                     dispatches_run = w(2),
                     dispatches_left_out = w(3),
                     mesh_run = w(4),
