@@ -570,7 +570,7 @@ impl Host for CardHost {
 
     fn copy_to_tile(&mut self, block: BlockId, tile: u32, from: u64) {
         let dense = MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some((_, sample)) = self.copy_tile_hashed(block, tile, from, dense) {
+        if let Some(sample) = self.copy_tile_sampled(block, tile, from, dense, |_| {}) {
             record_mirror_hash_value(from, sample);
         }
     }
@@ -578,8 +578,16 @@ impl Host for CardHost {
 
 impl CardHost {
     /// Copies one 64 KiB CPU-RAM page into `block:tile` through a 4 KiB stack snapshot, returning
-    /// `(full_page_hash, sample_page_hash)` computed over the exact bytes written to the mirror tile.
-    fn copy_tile_hashed(&self, block: BlockId, tile: u32, from: u64, dense: bool) -> Option<(u128, u64)> {
+    /// the sampled hash over the bytes written to the tile. The submitting texture path can also
+    /// hash each snapshot to deduplicate later detiles.
+    fn copy_tile_sampled(
+        &self,
+        block: BlockId,
+        tile: u32,
+        from: u64,
+        dense: bool,
+        observe_chunk: impl FnMut(&[u8]),
+    ) -> Option<u64> {
         let dst = match self.blocks.get(&block)? {
             Blk::Ram { va } => {
                 // SAFETY: `tile` is inside our RAM block.
@@ -592,7 +600,7 @@ impl CardHost {
             _ => return None,
         };
         // SAFETY: `from` is a committed 64 KiB `Blk::Pool` page; `dst` is a 64 KiB tile.
-        Some(unsafe { copy_page_and_hash(from as *const u8, dst, dense) })
+        Some(unsafe { copy_page_sampled(from as *const u8, dst, dense, observe_chunk) })
     }
 }
 
@@ -669,13 +677,12 @@ unsafe fn full_page_hash(at: u64) -> u128 {
 }
 
 /// Single-pass 64 KiB page copy through a 4 KiB L1-resident stack buffer.
-/// Computes both the full 128-bit digest and the legacy sparse/dense `sample_page_hash` from the exact bytes written
-/// to `dst`, eliminating the copy-then-rehash race window and avoiding readback from write-combined VRAM.
+/// Hashes the sparse/dense sample from the exact bytes written to `dst`. The optional work
+/// performed on each chunk sees the same snapshot used for the copy.
 /// SAFETY: `src` and `dst` must be valid, non-overlapping 64 KiB regions.
-unsafe fn copy_page_and_hash(src: *const u8, dst: *mut u8, dense: bool) -> (u128, u64) {
+unsafe fn copy_page_sampled(src: *const u8, dst: *mut u8, dense: bool, mut observe_chunk: impl FnMut(&[u8])) -> u64 {
     const CHUNK: usize = 4096;
     let mut buf = [0u8; CHUNK];
-    let mut full = FullHasher::new();
     let mut s_h = 0xcbf2_9ce4_8422_2325u64;
     let mut s_h2 = 0x8422_2325_cbf2_9ce4u64;
     let mut off = 0usize;
@@ -684,7 +691,7 @@ unsafe fn copy_page_and_hash(src: *const u8, dst: *mut u8, dense: bool) -> (u128
         unsafe {
             std::ptr::copy_nonoverlapping(src.add(off), buf.as_mut_ptr(), CHUNK);
         }
-        full.update(&buf);
+        observe_chunk(&buf);
         if dense {
             let mut inner = 0usize;
             while inner < CHUNK {
@@ -704,14 +711,13 @@ unsafe fn copy_page_and_hash(src: *const u8, dst: *mut u8, dense: bool) -> (u128
         }
         off += CHUNK;
     }
-    let sample = if dense { s_h ^ s_h2.rotate_left(17) } else { s_h };
-    (full.finish(), sample)
+    if dense { s_h ^ s_h2.rotate_left(17) } else { s_h }
 }
 
 /// Page hash across a 64 KiB `Blk::Pool` page.
-/// When `dense` is true (menu / Bink video, <= 8192 mirrored pages), hashes one `u64` per 64 bytes (1024 words =
-/// every cache line) so small bright sprites/logos never fall between sample points; otherwise hashes 4 words (16 KiB
-/// stride) to keep gameplay overhead low.
+/// The dense sample hashes two `u64` per 256 bytes. The sparse sample hashes four words
+/// over the page (one per 16 KiB). Submission-time consumers that need exact byte change
+/// detection use `full_page_hash`.
 /// SAFETY: `at` is always inside a live `Blk::Pool` view (`MapViewOfFile3`, `SEC_COMMIT | PAGE_READWRITE`),
 /// which stays mapped for the lifetime of the process.
 fn sample_page_hash(at: u64, dense: bool) -> u64 {
@@ -832,7 +838,9 @@ pub fn sync_mirror_pages(
     let dense = MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed);
     let copied = with(|x| {
         x.copy_validated_mirrors(&due, |host, block, tile, at| {
-            host.copy_tile_hashed(block, tile, at, dense).map(|(full, sample)| (at, full, sample))
+            let mut full = FullHasher::new();
+            host.copy_tile_sampled(block, tile, at, dense, |bytes| full.update(bytes))
+                .map(|sample| (at, full.finish(), sample))
         })
     });
     let mut updated_samples: Vec<(u64, u64)> = Vec::with_capacity(copied.len());
@@ -922,9 +930,9 @@ pub fn refresh_cpu_mirrors() -> u64 {
     static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let (dense, candidates) = with_read(|x| {
         let dense = x.report.mirrored_pages <= 8192;
-        let stride = if dense { 1 } else { 4 };
-        let slice = SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % stride;
-        (dense, x.collect_mirrors_slice(slice, stride))
+        let scan = SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let shard = (!dense).then_some(scan % MIRROR_SCAN_SHARDS);
+        (dense, x.collect_mirrors_slice(shard))
     });
     if candidates.is_empty() {
         return 0;
@@ -1265,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_page_and_hash_matches_copied_bytes_for_both_densities() {
+    fn copy_page_hashes_match_copied_bytes_for_both_densities() {
         let mut src = vec![0u8; TILE as usize];
         for (i, b) in src.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8;
@@ -1274,11 +1282,18 @@ mod tests {
         for dense in [false, true] {
             dst.fill(0);
             // SAFETY: non-overlapping 64 KiB buffers.
-            let (full, sample) = unsafe { copy_page_and_hash(src.as_ptr(), dst.as_mut_ptr(), dense) };
+            let mut full = FullHasher::new();
+            let sample =
+                unsafe { copy_page_sampled(src.as_ptr(), dst.as_mut_ptr(), dense, |bytes| full.update(bytes)) };
             assert_eq!(dst, src);
             // SAFETY: `dst` is 64 KiB readable memory.
-            assert_eq!(full, unsafe { full_page_hash(dst.as_ptr() as u64) });
+            assert_eq!(full.finish(), unsafe { full_page_hash(dst.as_ptr() as u64) });
             assert_eq!(sample, sample_page_hash(dst.as_ptr() as u64, dense));
+            dst.fill(0);
+            // SAFETY: non-overlapping 64 KiB buffers.
+            let sample_only = unsafe { copy_page_sampled(src.as_ptr(), dst.as_mut_ptr(), dense, |_| {}) };
+            assert_eq!(dst, src);
+            assert_eq!(sample_only, sample);
         }
     }
 }

@@ -235,9 +235,11 @@ fn status() {
     use nova_d3d12x::{frame, list, queue, resource, things};
     std::thread::spawn(|| {
         let (mut frames_then, mut exec_then) = (0u64, 0u64);
-        let mut t_then = [0u64; 4];
+        let mut t_then = [0u64; 5];
         let mut r_then = [0u64; 6];
         let mut ep_then = [0u64; 3];
+        #[cfg(windows)]
+        let mut detile_then = placed::DetileProfile::default();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let frames_now = frame::frames();
@@ -251,6 +253,7 @@ fn status() {
                     present::TIMING[1].load(Relaxed),
                     present::TIMING[2].load(Relaxed),
                     present::TIMING[3].load(Relaxed),
+                    present::TIMING[4].load(Relaxed),
                 ],
                 [
                     draw::REC_TIME[0].load(Relaxed),
@@ -267,7 +270,7 @@ fn status() {
                 ],
             );
             #[cfg(not(windows))]
-            let (exec_now, gpu_runs, empty_runs, t_now, r_now, ep_now) = (0u64, 0u64, 0u64, [0u64; 4], [0u64; 6], [0u64; 3]);
+            let (exec_now, gpu_runs, empty_runs, t_now, r_now, ep_now) = (0u64, 0u64, 0u64, [0u64; 5], [0u64; 6], [0u64; 3]);
             let df = (frames_now - frames_then).max(1) as f64;
             let fps = (frames_now - frames_then) as f64 / 5.0;
             // Milliseconds of the title's submission thread spent in our ExecuteCommandLists, per frame.
@@ -275,7 +278,9 @@ fn status() {
             let exec_detile_ms = (ep_now[0] - ep_then[0]) as f64 / 1e6 / df;
             let exec_submit_ms = (ep_now[1] - ep_then[1]) as f64 / 1e6 / df;
             let exec_mirror_ms = (ep_now[2] - ep_then[2]) as f64 / 1e6 / df;
-            let gpu_wait_ms = (t_now[0] - t_then[0]) as f64 / 1e6 / df;
+            let present_fence_ms = (t_now[0] - t_then[0]) as f64 / 1e6 / df;
+            let dxgi_present_ms = (t_now[4] - t_then[4]) as f64 / 1e6 / df;
+            let gpu_wait_ms = present_fence_ms + dxgi_present_ms;
             let mirror_ms = (t_now[1] - t_then[1]) as f64 / 1e6 / df;
             let tex_watch_ms = (t_now[2] - t_then[2]) as f64 / 1e6 / df;
             let record_ms = (t_now[3] - t_then[3]) as f64 / 1e6 / df;
@@ -294,6 +299,8 @@ fn status() {
                 exec_submit_ms = format_args!("{exec_submit_ms:.2}"),
                 exec_mirror_ms = format_args!("{exec_mirror_ms:.2}"),
                 gpu_wait_ms = format_args!("{gpu_wait_ms:.2}"),
+                present_fence_ms = format_args!("{present_fence_ms:.2}"),
+                dxgi_present_ms = format_args!("{dxgi_present_ms:.2}"),
                 mirror_ms = format_args!("{mirror_ms:.2}"),
                 tex_watch_ms = format_args!("{tex_watch_ms:.2}"),
                 record_ms = format_args!("{record_ms:.2}"),
@@ -322,6 +329,37 @@ fn status() {
                 pipelines = things::PIPELINES.load(Relaxed),
                 "nova (stage 1): status"
             );
+            #[cfg(windows)]
+            if draw::profiling() {
+                let now = placed::detile_profile();
+                let ms = |value: u64, previous: u64| value.saturating_sub(previous) as f64 / 1e6 / df;
+                tracing::warn!(
+                    target: "nova",
+                    frames = frames_now,
+                    prepare_ms = format_args!("{:.2}", ms(now.prepare_ns, detile_then.prepare_ns)),
+                    pool_ms = format_args!("{:.2}", ms(now.pool_ns, detile_then.pool_ns)),
+                    record_ms = format_args!("{:.2}", ms(now.record_ns, detile_then.record_ns)),
+                    "nova detile profile: CPU phases per frame"
+                );
+                for (class, current, previous) in [
+                    ("urgent", now.urgent, detile_then.urgent),
+                    ("background", now.background, detile_then.background),
+                ] {
+                    tracing::warn!(
+                        target: "nova",
+                        frames = frames_now,
+                        class,
+                        sync_ms = format_args!("{:.2}", ms(current.sync_ns, previous.sync_ns)),
+                        fence_ms = format_args!("{:.2}", ms(current.wait_ns, previous.wait_ns)),
+                        waits = current.wait_count - previous.wait_count,
+                        mirror_slots = current.mirror_slots - previous.mirror_slots,
+                        selected_jobs = current.selected_jobs - previous.selected_jobs,
+                        selected_staging_bytes = current.selected_staging_bytes - previous.selected_staging_bytes,
+                        "nova detile profile: per-frame time and interval work counts"
+                    );
+                }
+                detile_then = now;
+            }
             #[cfg(windows)]
             tracing::warn!(target: "nova", "nova memory: {}", mem::report());
             #[cfg(windows)]

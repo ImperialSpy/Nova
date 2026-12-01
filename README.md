@@ -236,6 +236,12 @@ Nova's own switches default to the working configuration above. To change the de
 | `NOVA_DRED` | off | `1`: name the pipeline the GPU hung in |
 | `NOVA_D3D12_DEBUG`, `NOVA_GBV` | off | debug layer, GPU-based validation (very slow) |
 
+### Timing and presentation controls
+
+- `NOVA_PROFILE=1` adds CPU timing for detile preparation, pooled buffer setup, and command-list recording. The urgent and background lines break out mirror synchronization and fence waits. Job and byte counts cover the reporting interval and describe selected work. Timing fields are milliseconds per guest frame.
+- `NOVA_VSYNC=0` selects DXGI sync interval zero for the flip-model swapchain. The default is interval one. `present_fence_ms` measures waiting for the previous composition submission, and `dxgi_present_ms` measures the native Present call. These sum to `gpu_wait_ms`.
+- `NOVA_STARTUP_PREWARM=0` bypasses the startup prompt for unattended captures. Use `shaders` to pre-translate known priority recipes before their PSOs compile in the background.
+
 ## Copyright and license
 
 Copyright (C) 2026 ImperialSpy (https://github.com/ImperialSpy).

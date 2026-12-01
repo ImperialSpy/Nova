@@ -243,7 +243,7 @@ impl Gpu {
 
     /// Runs `lists` with their textures' preludes (states.rs, VIctory's): in submission order, each list preceded by
     /// a list of ours that brings its textures to the states it starts with.
-    fn run_tracked(&self, lists: &[(ID3D12CommandList, &crate::states::ListStates)]) -> windows::core::Result<u64> {
+    fn run_tracked(&self, lists: &[(&ID3D12CommandList, &crate::states::ListStates)]) -> windows::core::Result<u64> {
         self.run_tracked_after(None, lists)
     }
 
@@ -252,7 +252,7 @@ impl Gpu {
     fn run_tracked_after(
         &self,
         first: Option<&ID3D12CommandList>,
-        lists: &[(ID3D12CommandList, &crate::states::ListStates)],
+        lists: &[(&ID3D12CommandList, &crate::states::ListStates)],
     ) -> windows::core::Result<u64> {
         // Prelude lists and the fence value of their last submission (reused once the GPU passed it).
         static PRELUDES: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>> = Mutex::new(Vec::new());
@@ -261,9 +261,10 @@ impl Gpu {
         let next = *order + 1;
         let done = self.done();
         let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all: Vec<Option<ID3D12CommandList>> = Vec::new();
-        for (list, states) in lists {
-            let barriers = crate::states::prelude(states);
+        let mut all = Vec::new();
+        let mut barriers = Vec::new();
+        for &(list, states) in lists {
+            crate::states::prelude(states, &mut barriers);
             if !barriers.is_empty() {
                 let free = match pool.iter().position(|p| p.2 <= done) {
                     Some(i) => i,
@@ -288,7 +289,7 @@ impl Gpu {
                     l.ResourceBarrier(&barriers);
                     l.Close()?;
                 }
-                all.push(Some(l.cast()?));
+                all.push(Some(ID3D12CommandList::clone(l)));
             }
             all.push(Some(list.clone()));
         }
@@ -905,8 +906,8 @@ pub static EXEC: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// Sub-timings inside `execute()` (nanoseconds, only populated when `NOVA_PROFILE=1`):
 /// `[0]` = `placed::record_for_submit`, `[1]` = `run_tracked_after`, `[2]` = mirror refresh inside `execute()`.
 pub static EXEC_PROF: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-/// Per-frame timing breakdown (ns): [0] GPU wait + Present, [1] CPU mirror scan, [2] CPU texture watch, [3] command recording.
-pub static TIMING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// CPU timing (ns): [0] previous compose fence, [1] mirror scan, [2] texture watch, [3] recording, [4] DXGI Present.
+pub static TIMING: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// ExecuteCommandLists: the host sides with work (parts of them: `NovaList::cut`), run and waited for (none: nothing
 /// to wait for).
@@ -916,7 +917,7 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
         return;
     };
     let started = std::time::Instant::now();
-    let mut run: Vec<(ID3D12CommandList, &crate::states::ListStates)> = Vec::new();
+    let mut run: Vec<(&ID3D12CommandList, &crate::states::ListStates)> = Vec::new();
     let mut used_placed: Vec<u64> = Vec::new();
     for (l, i) in lists.iter_mut() {
         if let Some(n) = l.as_any().downcast_mut::<NovaList>() {
@@ -931,9 +932,7 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
                 }
                 continue;
             }
-            if *p.work
-                && let Ok(c) = p.list.cast::<ID3D12CommandList>()
-            {
+            if *p.work {
                 // NOVA_SNAP (draw/snap.rs): its copies get their place in the GPU's order.
                 crate::draw::snap_submitted(p.list.as_raw() as usize);
                 crate::draw::litwatch::submitted(p.list.as_raw() as usize);
@@ -942,7 +941,9 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
                         used_placed.push(addr);
                     }
                 }
-                run.push((c, p.states));
+                // GraphicsCommandList dereferences to its base interface. The piece owns it until submission,
+                // so only the native batch needs an owned reference and no QueryInterface is needed.
+                run.push((p.list, p.states));
             }
         }
     }
@@ -1901,9 +1902,28 @@ pub(crate) fn probe_report(p: Probe, frame: u64) {
     }
 }
 
+fn sync_interval() -> u32 {
+    static INTERVAL: OnceLock<u32> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let interval = u32::from(!std::env::var("NOVA_VSYNC").is_ok_and(|v| v == "0"));
+        tracing::info!(target: "nova", interval, "nova present: DXGI sync interval");
+        interval
+    })
+}
+
 fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
     // Live F11 borderless fullscreen toggle + saved preference restore.
     crate::splash::poll_hotkeys(p.hwnd);
+    let interval = sync_interval();
+    let startup_overlay = if crate::splash::active() {
+        let overlay = overlay(g).and_then(|o| overlay_pso(g, o, p.format).map(|pso| (o, pso)));
+        if overlay.is_none() {
+            crate::splash::dismiss();
+        }
+        overlay
+    } else {
+        None
+    };
     // NOVA_SNAP (draw/snap.rs): mid-frame copies whose lists ran by now are reported.
     crate::draw::snap_flush();
     // Every 150 frames: the title's waits between queues (nova-d3d12x queue.rs) as honoured since the start.
@@ -1979,10 +1999,8 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             p.list.DrawInstanced(3, 1, 0, 0);
         }
         // Startup shader/pipeline pre-build prompt & progress screen (before the menu).
-        if crate::splash::active()
+        if let Some((o, pso)) = &startup_overlay
             && let Some(stex) = crate::splash::step_and_upload(g, &p.list)
-            && let Some(o) = overlay(g)
-            && let Some(pso) = overlay_pso(g, o, p.format)
         {
             if now != D3D12_RESOURCE_STATE_RENDER_TARGET {
                 p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
@@ -2002,7 +2020,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             g.device.CreateShaderResourceView(&stex, Some(&raw const srv), cpu);
             p.list.SetDescriptorHeaps(&[Some(o.heap.clone())]);
             p.list.SetGraphicsRootSignature(&o.root);
-            p.list.SetPipelineState(&pso);
+            p.list.SetPipelineState(pso);
             p.list.SetGraphicsRootDescriptorTable(0, gpu_at);
             p.list.RSSetViewports(&[D3D12_VIEWPORT { Width: p.width as f32, Height: p.height as f32, MaxDepth: 1.0, ..Default::default() }]);
             p.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: p.width as i32, bottom: p.height as i32 }]);
@@ -2028,7 +2046,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             probes.extend(probe(g, &p.list, name, &t));
         }
         p.list.Close()?;
-        p.last = g.run_tracked(&[(p.list.cast()?, &states)])?;
+        p.last = g.run_tracked(&[(&p.list, &states)])?;
         if !probes.is_empty() {
             after_gpu(Box::new(move || {
                 for pr in probes {
@@ -2037,8 +2055,9 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             }));
         }
         let t_pres = std::time::Instant::now();
-        p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-        TIMING[0].fetch_add(t_pres.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let presented = p.swap.Present(interval, DXGI_PRESENT(0));
+        TIMING[4].fetch_add(t_pres.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        presented.ok()?;
     }
     // If the user chose to pre-build pipelines before the menu, keep refreshing the progress bar
     // at ~30 Hz until the queues drain or ESC is pressed.
@@ -2056,9 +2075,8 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 let handle = g.slot(TARGET_VIEWS + i);
                 g.device.CreateRenderTargetView(&buffer, None, handle);
                 p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                if let Some(stex) = crate::splash::step_and_upload(g, &p.list)
-                    && let Some(o) = overlay(g)
-                    && let Some(pso) = overlay_pso(g, o, p.format)
+                if let Some((o, pso)) = &startup_overlay
+                    && let Some(stex) = crate::splash::step_and_upload(g, &p.list)
                 {
                     let k = (64 + (tick % 64) as usize) * o.step as usize;
                     let mut cpu = o.heap.GetCPUDescriptorHandleForHeapStart();
@@ -2074,7 +2092,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                     g.device.CreateShaderResourceView(&stex, Some(&raw const srv), cpu);
                     p.list.SetDescriptorHeaps(&[Some(o.heap.clone())]);
                     p.list.SetGraphicsRootSignature(&o.root);
-                    p.list.SetPipelineState(&pso);
+                    p.list.SetPipelineState(pso);
                     p.list.SetGraphicsRootDescriptorTable(0, gpu_at);
                     p.list.RSSetViewports(&[D3D12_VIEWPORT { Width: p.width as f32, Height: p.height as f32, MaxDepth: 1.0, ..Default::default() }]);
                     p.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: p.width as i32, bottom: p.height as i32 }]);
@@ -2085,8 +2103,8 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 p.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
                 p.list.Close()?;
                 let states = crate::states::ListStates::default();
-                p.last = g.run_tracked(&[(p.list.cast()?, &states)])?;
-                p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+                p.last = g.run_tracked(&[(&p.list, &states)])?;
+                p.swap.Present(interval, DXGI_PRESENT(0)).ok()?;
             }
             tick = tick.wrapping_add(1);
         }
@@ -2263,6 +2281,7 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     update_title_hud(p.hwnd, frame);
     if let Err(e) = show(g, p, texture, ui, frame) {
         tracing::error!(target: "nova", error = %e, "nova: a present failed; nothing more will be shown");
+        crate::splash::dismiss();
         PRESENT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

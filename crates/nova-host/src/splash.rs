@@ -722,6 +722,15 @@ pub fn is_building() -> bool {
     guard.as_ref().is_some_and(|s| matches!(s.phase, Phase::Building(_) | Phase::Complete(_)))
 }
 
+/// Allow background PSO building when presentation cannot continue showing the splash.
+pub(crate) fn dismiss() {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        s.phase = Phase::Done;
+    }
+    crate::pso::set_shaders_only(false);
+}
+
 fn format_num(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -1070,6 +1079,8 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
         s.gpu = GpuSurface::new(g);
     }
     let (Some(canvas), Some(surface)) = (s.canvas.as_mut(), s.gpu.as_ref()) else {
+        // A dismissed splash must let priority PSOs compile, including when surface allocation failed.
+        crate::pso::set_shaders_only(false);
         s.phase = Phase::Done;
         return None;
     };

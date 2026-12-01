@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use nova_d3d12x::resource::ResourceDesc;
 use victory_formats::texture::{Dimension, Layout, Swizzle, Texture, TextureDesc};
@@ -340,9 +341,6 @@ struct SourceTrack {
     cpu_content_hash: Option<u128>,
     /// Fence value of the last successfully submitted detile reading/writing this texture.
     last_detile_fence: u64,
-    /// `present::PRESENT_FRAME` in which `prepare_urgent_jobs` last checked this texture (avoids re-hashing
-    /// static UI/LUT pages 15+ times across multiple submissions within the same frame).
-    last_checked_frame: u64,
 }
 
 impl SourceTrack {
@@ -354,7 +352,6 @@ impl SourceTrack {
             page_hashes: Vec::new(),
             cpu_content_hash: None,
             last_detile_fence: 0,
-            last_checked_frame: u64::MAX,
         }
     }
 
@@ -1469,8 +1466,8 @@ struct Job {
     page_hashes: Option<Vec<Option<u128>>>,
     /// Exact CPU-only content digest copied into `CPU_RING` for this job (committed on successful submit).
     cpu_content_hash: Option<u128>,
-    /// True when mirrored pages were already synchronized for this job before `record_for_submit`.
-    mirrors_synced: bool,
+    /// True when this job was prepared for an immediate consumer and needs no background mirror sync.
+    urgent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1829,7 +1826,7 @@ fn build_job(
     from: u32,
     to: u32,
     page_hashes: Option<Vec<Option<u128>>>,
-    mirrors_synced: bool,
+    urgent: bool,
 ) -> Option<Option<Job>> {
     let from = from.max(p.base_mip);
     let to = to.min(p.mips);
@@ -1909,7 +1906,7 @@ fn build_job(
         detiled_from: from,
         page_hashes,
         cpu_content_hash,
-        mirrors_synced,
+        urgent,
     }))
 }
 
@@ -2099,23 +2096,107 @@ pub struct Detiles {
     commits: Vec<SourceCommit>,
 }
 
-fn wait_for_detile_fence(fence: u64) {
+/// Cumulative CPU time and planned work for one detile job class.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DetileSourceProfile {
+    /// Time in mirror synchronization, excluding the fence wait below.
+    pub(crate) sync_ns: u64,
+    pub(crate) wait_ns: u64,
+    /// Calls to wait on an incomplete detile fence.
+    pub(crate) wait_count: u64,
+    /// Ordered page slots examined by mirror sync, including holes and slots without mirrors.
+    pub(crate) mirror_slots: u64,
+    pub(crate) selected_jobs: u64,
+    /// Sum of selected detile footprints. The staging buffer is reused across jobs.
+    pub(crate) selected_staging_bytes: u64,
+}
+
+impl DetileSourceProfile {
+    fn add(&mut self, sample: Self) {
+        self.sync_ns += sample.sync_ns;
+        self.wait_ns += sample.wait_ns;
+        self.wait_count += sample.wait_count;
+        self.mirror_slots += sample.mirror_slots;
+        self.selected_jobs += sample.selected_jobs;
+        self.selected_staging_bytes += sample.selected_staging_bytes;
+    }
+}
+
+/// Exclusive CPU phases within `record_for_submit`, collected only with `NOVA_PROFILE=1`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DetileProfile {
+    /// Queue selection, texture lookup and job preparation, including CPU-only source hashes and copies.
+    pub(crate) prepare_ns: u64,
+    /// Detile list slot and staging/table buffer preparation.
+    pub(crate) pool_ns: u64,
+    /// Native list reset, recording and close, including debug-message handling.
+    pub(crate) record_ns: u64,
+    pub(crate) urgent: DetileSourceProfile,
+    pub(crate) background: DetileSourceProfile,
+}
+
+static DETILE_PROFILE: OnceLock<Mutex<DetileProfile>> = OnceLock::new();
+
+pub(crate) fn detile_profile() -> DetileProfile {
+    DETILE_PROFILE.get().map_or_else(DetileProfile::default, |p| *p.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+struct PoolTimer<'a> {
+    start: Instant,
+    ns: &'a mut u64,
+}
+
+impl Drop for PoolTimer<'_> {
+    fn drop(&mut self) {
+        *self.ns = elapsed_ns(self.start);
+    }
+}
+
+fn wait_for_detile_fence(fence: u64, profile: bool) -> Option<u64> {
     if fence > 0
         && let Some(g) = gpu()
         && g.done() < fence
     {
+        let started = profile.then(Instant::now);
         g.wait_for(fence);
+        started.map(elapsed_ns)
+    } else {
+        None
     }
+}
+
+fn sync_detile_mirrors(
+    pages: &[Option<u64>],
+    hashes: &[Option<u128>],
+    fence: u64,
+    profile: Option<&mut DetileSourceProfile>,
+) -> crate::mem::MirrorSyncResult {
+    let started = profile.is_some().then(Instant::now);
+    let mut wait_ns = None;
+    let sync = crate::mem::sync_mirror_pages(pages, hashes, || {
+        wait_ns = wait_for_detile_fence(fence, started.is_some());
+    });
+    if let (Some(p), Some(started)) = (profile, started) {
+        let wait = wait_ns.unwrap_or(0);
+        p.wait_ns += wait;
+        p.wait_count += u64::from(wait_ns.is_some());
+        p.sync_ns += elapsed_ns(started).saturating_sub(wait);
+        p.mirror_slots += pages.len() as u64;
+    }
+    sync
 }
 
 /// Checks CPU-backed placed textures actually consumed by the submitting command list(s) and builds urgent detile
 /// jobs for any whose physical mapping or source bytes changed since their last successfully submitted detile.
-fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
+fn prepare_urgent_jobs(used_addrs: &[u64], mut profile: Option<&mut DetileSourceProfile>) -> Vec<Job> {
     if used_addrs.is_empty() {
         return Vec::new();
     }
     let cur_epoch = crate::mem::mapping_epoch();
-    let cur_frame = crate::present::PRESENT_FRAME.load(Relaxed);
     let mut urgent = Vec::new();
     for &addr in used_addrs {
         // Snapshot the placed entry under `TEXTURES`, updating its ordered mapping if `mapping_epoch` advanced.
@@ -2152,14 +2233,8 @@ fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
             if !p.track.cpu_backed && !mapping_changed {
                 continue;
             }
-            if cur_frame > 0
-                && !mapping_changed
-                && p.detiled_from != u32::MAX
-                && p.track.last_checked_frame == cur_frame
-            {
-                continue;
-            }
-            p.track.last_checked_frame = cur_frame;
+            // A CPU producer can write again between two submissions within one present interval.
+            // Use the last committed digests instead of marking an entire frame current.
             (
                 p.texture.as_raw() as usize,
                 p.layout.size,
@@ -2172,9 +2247,12 @@ fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
         SUBMIT_SYNC[0].fetch_add(1, Relaxed);
         // Perform full-page hashing and mirror copies outside `TEXTURES` lock so worker recording threads never stall.
         if !track.mapped_pages.is_empty() {
-            let sync = crate::mem::sync_mirror_pages(&track.mapped_pages, &track.page_hashes, || {
-                wait_for_detile_fence(track.last_detile_fence);
-            });
+            let sync = sync_detile_mirrors(
+                &track.mapped_pages,
+                &track.page_hashes,
+                track.last_detile_fence,
+                profile.as_deref_mut(),
+            );
             if sync.any_mirrored {
                 if !track.needs_mirror_detile(sync.changed, mapping_changed, detiled_from) {
                     continue;
@@ -2210,13 +2288,34 @@ fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
 
 /// Synchronizes any CPU-backed placed textures referenced by the submitting command list(s) (`used_addrs`), then
 /// records urgent and queued detiles into a list of ours submitted immediately before those command lists.
-/// Urgent jobs for `used_addrs` are always scheduled ahead of the 256 MiB background staging budget.
+/// Urgent jobs for `used_addrs` are always scheduled ahead of the background staging budget.
 pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
+    if !crate::draw::profiling() {
+        return prepare_detile_batch(used_addrs, None);
+    }
+    let started = Instant::now();
+    let mut sample = DetileProfile::default();
+    let detiles = prepare_detile_batch(used_addrs, Some(&mut sample));
+    sample.prepare_ns = elapsed_ns(started).saturating_sub(
+        sample.pool_ns + sample.record_ns + sample.urgent.sync_ns + sample.urgent.wait_ns
+            + sample.background.sync_ns + sample.background.wait_ns,
+    );
+    let mut totals = DETILE_PROFILE.get_or_init(|| Mutex::new(DetileProfile::default()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    totals.prepare_ns += sample.prepare_ns;
+    totals.pool_ns += sample.pool_ns;
+    totals.record_ns += sample.record_ns;
+    totals.urgent.add(sample.urgent);
+    totals.background.add(sample.background);
+    detiles
+}
+
+fn prepare_detile_batch(used_addrs: &[u64], mut profile: Option<&mut DetileProfile>) -> Option<Detiles> {
     if let Some(q) = CPU_QUEUED.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         q.clear();
     }
     fonts_check();
-    let urgent = prepare_urgent_jobs(used_addrs);
+    let urgent = prepare_urgent_jobs(used_addrs, profile.as_deref_mut().map(|p| &mut p.urgent));
     let copies = {
         let mut q = QUEUED.write().unwrap_or_else(|e| e.into_inner());
         let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2247,7 +2346,12 @@ pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
     // Sync CPU-RAM mirrored pages for any non-urgent queued jobs not already synced in `prepare_urgent_jobs`,
     // waiting on any still-in-flight detile fence before overwriting mirror tiles in place.
     for j in &mut jobs {
-        if j.mirrors_synced || j.mapped_pages.is_empty() {
+        if let Some(p) = profile.as_deref_mut() {
+            let class = if j.urgent { &mut p.urgent } else { &mut p.background };
+            class.selected_jobs += 1;
+            class.selected_staging_bytes += j.staging;
+        }
+        if j.urgent || j.mapped_pages.is_empty() {
             continue;
         }
         let (prev_hashes, last_fence) = {
@@ -2258,14 +2362,26 @@ pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
                 .filter(|p| p.texture.as_raw() == j.texture.as_raw())
                 .map_or_else(|| (Vec::new(), 0), |p| (p.track.page_hashes.clone(), p.track.last_detile_fence))
         };
-        let sync = crate::mem::sync_mirror_pages(&j.mapped_pages, &prev_hashes, || {
-            wait_for_detile_fence(last_fence);
-        });
+        let sync = sync_detile_mirrors(
+            &j.mapped_pages,
+            &prev_hashes,
+            last_fence,
+            profile.as_deref_mut().map(|p| &mut p.background),
+        );
         if sync.any_mirrored {
             j.page_hashes = Some(sync.hashes);
         }
-        j.mirrors_synced = true;
     }
+    let started = profile.is_some().then(Instant::now);
+    let detiles = record_detile_batch(jobs, copies, profile.as_deref_mut().map(|p| &mut p.pool_ns));
+    if let (Some(p), Some(started)) = (profile, started) {
+        p.record_ns = elapsed_ns(started).saturating_sub(p.pool_ns);
+    }
+    detiles
+}
+
+fn record_detile_batch(mut jobs: Vec<Job>, copies: Vec<CbCopy>, pool_ns: Option<&mut u64>) -> Option<Detiles> {
+    let pool_timer = pool_ns.map(|ns| PoolTimer { start: Instant::now(), ns });
     let g = gpu()?;
     let pass = pass()?;
     let done = g.done();
@@ -2307,7 +2423,7 @@ pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
                 }
             }
         }
-        lists[slot].tables.as_ref().map(|(r, p, va, _)| (r.clone(), *p, *va))
+        lists[slot].tables.as_ref().filter(|t| t.3 >= total_tables).map(|(r, p, va, _)| (r.clone(), *p, *va))
     } else {
         None
     };
@@ -2324,17 +2440,30 @@ pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
                 }
             }
         }
-        lists[slot].staging.as_ref().map(|(r, va, _)| (r.clone(), *va))
+        lists[slot].staging.as_ref().filter(|s| s.2 >= max_staging).map(|(r, va, _)| (r.clone(), *va))
     } else {
         None
     };
     let (a, l) = (lists[slot].alloc.clone(), lists[slot].list.clone());
     drop(lists);
+    drop(pool_timer);
     let unused = |slot: usize| {
         if let Some(e) = LISTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot) {
             e.fence = 0;
         }
     };
+    if !jobs.is_empty() && (pooled_tables.is_none() || pooled_staging.is_none()) {
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Relaxed) < 8 {
+            tracing::warn!(target: "nova", total_tables, max_staging, "nova: detile pool cannot fit this batch");
+        }
+        // A failed growth can leave an undersized buffer in the slot. The capacity checks
+        // above keep the detile loop out of that buffer. Constant-buffer copies can still run.
+        if copies.is_empty() {
+            unused(slot);
+            return None;
+        }
+    }
     // SAFETY (all): a list of ours the GPU is done with; resources kept until the GPU passes this submission.
     unsafe {
         let _ = a.Reset();

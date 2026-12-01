@@ -28,12 +28,84 @@ pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// A translated shader.
 pub struct Translated {
     pub host: HostShader,
-    /// The descriptors the console program reads (root parameter, offset in its table): the slots a draw brings in
-    /// before it runs (descriptor.rs `ensure`).
+    /// The descriptors the console program reads (root parameter, offset in its table), for diagnostics.
     pub used: Vec<victory_shader::native::UsedResource>,
+    /// Immutable table requirements, in root-slot order. Recording still resolves the live descriptors.
+    pub(crate) tables: Box<[TableUse]>,
     /// A compute program of the ray-tracing structure builder (a spilled user-data table, as victory-gpu pipeline.rs
     /// `of_builder`): off unless NOVA_BVH_BUILDER=1 (draw.rs `builder_off`).
     pub builder: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TableUse {
+    pub(crate) slot: u8,
+    view_span: u8,
+    sampler_span: u8,
+    has_texture: bool,
+}
+
+impl TableUse {
+    pub(crate) fn for_heap(self, kind: u32) -> (u32, bool) {
+        let span = if kind == 1 { self.sampler_span } else { self.view_span };
+        (u32::from(span), kind == 0 && self.has_texture)
+    }
+}
+
+fn table_uses(used: &[victory_shader::native::UsedResource]) -> Box<[TableUse]> {
+    use victory_shader::{ResourceType, RootType};
+    let mut tables = [TableUse::default(); crate::draw::SLOTS];
+    for u in used.iter().filter(|u| matches!(u.root, RootType::Table)) {
+        let Some(table) = tables.get_mut(usize::from(u.slot)) else {
+            continue;
+        };
+        let n = if u.stride > 0 { 8 } else { 1 };
+        // A guest root can bind either heap kind. Resolve the appropriate descriptor width when recording.
+        let span = |dwords: u32| (u.table_offset_dwords / dwords).saturating_add(n).min(128) as u8;
+        table.slot = u.slot;
+        table.view_span = table.view_span.max(span(8));
+        table.sampler_span = table.sampler_span.max(span(4));
+        table.has_texture |= matches!(u.kind, ResourceType::Srv | ResourceType::Uav);
+    }
+    tables.into_iter().filter(|table| table.view_span != 0).collect()
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use victory_shader::native::UsedResource;
+    use victory_shader::{ResourceType, RootType};
+
+    #[test]
+    fn table_uses_compact_ranges_in_slot_order_for_both_heap_widths() {
+        let uses = |slot, kind, table_offset_dwords, stride| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let mut constant = uses(3, ResourceType::Cbv, 0, 0);
+        constant.root = RootType::Constants;
+        let tables = table_uses(&[
+            uses(4, ResourceType::Uav, u32::MAX, 8),
+            uses(2, ResourceType::Srv, 0, 8),
+            uses(2, ResourceType::Cbv, 32, 0),
+            uses(0, ResourceType::Sampler, 4, 0),
+            uses(64, ResourceType::Srv, 0, 0),
+            constant,
+        ]);
+        assert_eq!(tables.iter().map(|t| t.slot).collect::<Vec<_>>(), [0, 2, 4]);
+        assert_eq!(tables[0].for_heap(0), (1, false));
+        assert_eq!(tables[0].for_heap(1), (2, false));
+        assert_eq!(tables[1].for_heap(0), (8, true));
+        assert_eq!(tables[1].for_heap(1), (9, false));
+        assert_eq!(tables[2].for_heap(0), (128, true));
+        assert_eq!(tables[2].for_heap(1), (128, false));
+    }
 }
 
 /// Whether the container is a compute program of the structure builder (victory-gpu pipeline.rs `of_builder`).
@@ -103,7 +175,9 @@ pub fn translated(s: &Shader) -> Option<&Translated> {
             match done {
                 Ok(Ok(host)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
-                    Some(Box::new(Translated { host, used: used_of(bytes), builder: builder_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
+                    let used = used_of(bytes);
+                    let tables = table_uses(&used);
+                    Some(Box::new(Translated { host, used, tables, builder: builder_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
                 }
                 Ok(Err(e)) => {
                     note_refused(&format!("{s:?} does not translate: {e}"));
@@ -199,19 +273,35 @@ fn configure() {
 static URGENT: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
 /// Pipelines recorded in `pipelines.used` from previous runs: shaders translated and PSOs compiled ahead of the
 /// remaining ~80k unused pipelines so the active chapter is ready right after loading, even after translator updates.
-static PREWARM: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collections::VecDeque::new());
+static PREWARM: Mutex<Prewarm> = Mutex::new(Prewarm::new());
+
+struct Prewarm {
+    untranslated: std::collections::VecDeque<usize>,
+    translated: std::collections::VecDeque<usize>,
+}
+
+impl Prewarm {
+    const fn new() -> Self {
+        Self { untranslated: std::collections::VecDeque::new(), translated: std::collections::VecDeque::new() }
+    }
+
+    fn take(&mut self, shaders_only: bool) -> Option<Job> {
+        if !shaders_only && let Some(p) = self.translated.pop_front() {
+            return Some(Job::Make(p));
+        }
+        self.untranslated.pop_front().map(Job::Translate)
+    }
+}
 
 fn urgent() -> Option<usize> {
     URGENT.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
-fn prewarm() -> Option<usize> {
-    PREWARM.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-}
-
 /// Number of queued host pipelines waiting to be compiled (`URGENT` + `PREWARM`), for the title HUD.
 pub fn pending_count() -> usize {
-    URGENT.lock().unwrap_or_else(|e| e.into_inner()).len() + PREWARM.lock().unwrap_or_else(|e| e.into_inner()).len()
+    let urgent = URGENT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+    urgent + prewarm.untranslated.len() + prewarm.translated.len()
 }
 
 /// Counts for the startup pre-build progress screen:
@@ -229,6 +319,7 @@ pub fn set_shaders_only(on: bool) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub pending_pipelines: u64,
+    pub pending_priority_translations: u64,
     pub translate_queued: u64,
     pub translate_done: u64,
     pub in_flight: u64,
@@ -246,14 +337,17 @@ impl Progress {
 
     /// Pending shader-translation jobs (for "Pre-translate Shaders Only" mode).
     pub fn remaining_shaders(&self) -> u64 {
-        self.translate_queued.saturating_sub(self.translate_done) + self.in_flight
+        self.pending_priority_translations + self.translate_queued.saturating_sub(self.translate_done) + self.in_flight
     }
 }
 
 /// Current snapshot of Nova's shader/pipeline queues and worker activity.
 pub fn progress() -> Progress {
+    let urgent = URGENT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
     Progress {
-        pending_pipelines: pending_count() as u64,
+        pending_pipelines: (urgent + prewarm.untranslated.len() + prewarm.translated.len()) as u64,
+        pending_priority_translations: prewarm.untranslated.len() as u64,
         translate_queued: PROGRESS[0].load(Relaxed),
         translate_done: PROGRESS[1].load(Relaxed),
         in_flight: PROGRESS[2].load(Relaxed),
@@ -284,13 +378,29 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                         PROGRESS[2].fetch_sub(1, Relaxed);
                         continue;
                     }
-                    if !shaders_only && let Some(p) = prewarm() {
-                        PROGRESS[2].fetch_add(1, Relaxed);
-                        if let Some(pp) = pipeline(p as This) {
-                            for s in &pp.shaders {
-                                translated(s);
+                    let priority = {
+                        let mut queue = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+                        let job = queue.take(shaders_only);
+                        if job.is_some() {
+                            PROGRESS[2].fetch_add(1, Relaxed);
+                        }
+                        job
+                    };
+                    if let Some(job) = priority {
+                        match job {
+                            Job::Translate(p) => {
+                                if let Some(pp) = pipeline(p as This) {
+                                    for s in &pp.shaders {
+                                        translated(s);
+                                    }
+                                    if SHADERS_ONLY.load(Relaxed) {
+                                        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).translated.push_back(p);
+                                    } else {
+                                        make(p as This);
+                                    }
+                                }
                             }
-                            make(p as This);
+                            Job::Make(p) => make(p as This),
                         }
                         PROGRESS[2].fetch_sub(1, Relaxed);
                         continue;
@@ -312,8 +422,12 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                                     translated(s);
                                 }
                                 // Used in an earlier run (its recipe is on disk): made now, loaded from the library.
-                                if !SHADERS_ONLY.load(Relaxed) && crate::library::known(&pipeline_name(pp)) {
-                                    make(p as This);
+                                if crate::library::known(&pipeline_name(pp)) {
+                                    if SHADERS_ONLY.load(Relaxed) {
+                                        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).translated.push_back(p);
+                                    } else {
+                                        make(p as This);
+                                    }
                                 }
                             }
                             PROGRESS[1].fetch_add(1, Relaxed);
@@ -344,11 +458,36 @@ fn send(job: Job) {
     }
 }
 
+#[cfg(test)]
+mod startup_tests {
+    use super::{Job, Prewarm, Progress};
+
+    #[test]
+    fn shaders_only_keeps_priority_translations_and_defers_their_psos() {
+        let mut queue = Prewarm::new();
+        queue.untranslated.push_back(1);
+        queue.translated.push_back(2);
+        assert!(matches!(queue.take(true), Some(Job::Translate(1))));
+        queue.translated.push_back(1);
+        assert!(queue.take(true).is_none());
+        assert!(matches!(queue.take(false), Some(Job::Make(2))));
+        assert!(matches!(queue.take(false), Some(Job::Make(1))));
+        assert!(queue.take(false).is_none());
+    }
+
+    #[test]
+    fn shaders_only_progress_counts_priority_translations_before_they_start() {
+        let progress = Progress { pending_pipelines: 7, pending_priority_translations: 2, ..Progress::default() };
+        assert_eq!(progress.remaining_shaders(), 2);
+        assert_eq!(progress.remaining(), 7);
+    }
+}
+
 /// The title made a pipeline: if it was used in an earlier run (`pipelines.used`), prioritize translating its shaders
 /// and compiling its host PSO ahead of the remaining unused pipelines.
 pub fn made(p: This) {
     if pipeline(p).is_some_and(|pp| crate::library::used(console_key(pp))) && workers().is_some() {
-        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).push_back(p as usize);
+        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).untranslated.push_back(p as usize);
         return;
     }
     send(Job::Translate(p as usize));

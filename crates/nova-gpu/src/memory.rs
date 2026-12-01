@@ -230,11 +230,24 @@ pub struct Report {
     pub tile_runs: u64,
     /// Tile mappings whose source is a CPU-mapped tile (needs T2's GPU_UPLOAD pool).
     pub tiles_from_cpu_mapped: u64,
-    /// Pages in PC memory given a card mirror tile, and mirror copies made again after a CPU write.
+    /// Live pages in PC memory with a mirror tile.
     pub mirrored_pages: u64,
+    /// Backing capacity allocated for mirror heaps, including free and never-used tiles.
+    /// Placement and residency depend on the host. This counter measures capacity.
+    pub mirror_heap_bytes: u64,
     pub mirror_refreshes: u64,
     /// PC memory pools made for physical pages.
     pub ram_pool_bytes: u64,
+}
+
+pub const MIRROR_SCAN_SHARDS: usize = 4;
+
+fn mirror_shard(page: u64) -> usize {
+    const { assert!(MIRROR_SCAN_SHARDS.is_power_of_two()); }
+    // Use the high bits of a multiplicative hash so regular strides in PFN allocation
+    // also spread across scan phases. A live page keeps its phase as peers come and go.
+    let hash = (page / FRAMES).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (hash >> (u64::BITS - MIRROR_SCAN_SHARDS.ilog2())) as usize
 }
 
 /// The title's memory, call by call.
@@ -261,7 +274,7 @@ pub struct XMem<H: Host> {
     /// CPU-mapped card heap of mirror tiles, its next free tile, recycled mirror tiles, and page → (PC address, block, tile).
     mirror_heap: Option<(BlockId, u32, u32)>,
     mirror_free: Vec<(BlockId, u32)>,
-    mirrors: HashMap<u64, (u64, BlockId, u32)>,
+    mirrors: [HashMap<u64, (u64, BlockId, u32)>; MIRROR_SCAN_SHARDS],
     /// CPU address → the physical page mapped there (CardMapped and PC memory regions).
     by_cpu: HashMap<u64, u64>,
     /// GPU-only reserved address (64 KiB aligned) → the physical page mapped there (`V`).
@@ -296,7 +309,7 @@ impl<H: Host> XMem<H> {
             card_twins: !mirrored_without_card(),
             mirror_heap: None,
             mirror_free: Vec::new(),
-            mirrors: HashMap::new(),
+            mirrors: Default::default(),
             by_cpu: HashMap::new(),
             by_gpu: HashMap::new(),
             cpu_base: HashMap::new(),
@@ -559,7 +572,7 @@ impl<H: Host> XMem<H> {
                     }
                     Storage::Nowhere => {}
                 }
-                if let Some((_, block, tile)) = self.mirrors.remove(p) {
+                if let Some((_, block, tile)) = self.mirrors[mirror_shard(*p)].remove(p) {
                     self.mirror_free.push((block, tile));
                     self.report.mirrored_pages = self.report.mirrored_pages.saturating_sub(1);
                 }
@@ -767,12 +780,13 @@ impl<H: Host> XMem<H> {
             }
             // In PC memory: the GPU reads its card mirror tile, made (and filled) on first need.
             Storage::Ram { at, .. } => {
-                if let Some(&(_, block, tile)) = self.mirrors.get(&page) {
+                let shard = mirror_shard(page);
+                if let Some(&(_, block, tile)) = self.mirrors[shard].get(&page) {
                     return Ok((block, tile));
                 }
                 let (block, tile) = self.mirror_tile()?;
                 self.host.copy_to_tile(block, tile, at);
-                self.mirrors.insert(page, (at, block, tile));
+                self.mirrors[shard].insert(page, (at, block, tile));
                 self.report.mirrored_pages += 1;
                 Ok((block, tile))
             }
@@ -793,6 +807,7 @@ impl<H: Host> XMem<H> {
                 let h = self.host.page_heap(self.page_heap_tiles, true)?;
                 self.cpu_base.insert(h.id, h.at);
                 self.mirror_heap = Some((h.id, 1, self.page_heap_tiles));
+                self.report.mirror_heap_bytes += h.bytes;
                 Ok((h.id, 0))
             }
         }
@@ -805,6 +820,7 @@ impl<H: Host> XMem<H> {
         let due: Vec<(u64, BlockId, u32)> = self
             .mirrors
             .iter()
+            .flat_map(|shard| shard.iter())
             .filter(|&(page, &(at, _, _))| dirty.contains(page) || written(at))
             .map(|(_, &m)| m)
             .collect();
@@ -824,7 +840,7 @@ impl<H: Host> XMem<H> {
         let dirty = std::mem::take(&mut self.dirty);
         let mut refreshed = 0u64;
         for page in dirty {
-            if let Some(&(at, block, tile)) = self.mirrors.get(&page) {
+            if let Some(&(at, block, tile)) = self.mirrors[mirror_shard(page)].get(&page) {
                 self.host.copy_to_tile(block, tile, at);
                 refreshed += 1;
             }
@@ -838,7 +854,7 @@ impl<H: Host> XMem<H> {
     pub fn refresh_mirrors_returning(&mut self, mut changed: impl FnMut(u64, u64) -> bool) -> Vec<u64> {
         let dirty = std::mem::take(&mut self.dirty);
         let mut due: Vec<(u64, u64, BlockId, u32)> = Vec::new();
-        for (&page, &(at, block, tile)) in &self.mirrors {
+        for (&page, &(at, block, tile)) in self.mirrors.iter().flat_map(|shard| shard.iter()) {
             if dirty.contains(&page) || changed(page, at) {
                 due.push((page, at, block, tile));
             }
@@ -850,15 +866,26 @@ impl<H: Host> XMem<H> {
         due.into_iter().map(|(p, ..)| p).collect()
     }
 
-    /// Collects a slice (`1 / stride`) of mirrored pages plus all explicitly `dirty` pages under a read-only borrow,
-    /// so the caller can hash CPU RAM outside the global `MEM` write lock.
-    pub fn collect_mirrors_slice(&self, slice: usize, stride: usize) -> Vec<(u64, u64, BlockId, u32, bool)> {
-        let stride = stride.max(1);
-        let mut out = Vec::with_capacity(self.mirrors.len() / stride + self.dirty.len());
-        for (idx, (&page, &(at, block, tile))) in self.mirrors.iter().enumerate() {
-            let is_dirty = self.dirty.contains(&page);
-            if is_dirty || (idx % stride == slice) {
-                out.push((page, at, block, tile, is_dirty));
+    /// Collects either a single mirror shard or every shard, and includes every explicitly dirty page.
+    /// A sparse sweep visits only its chosen shard and the dirty set under the read lock.
+    pub fn collect_mirrors_slice(&self, shard: Option<usize>) -> Vec<(u64, u64, BlockId, u32, bool)> {
+        let count = shard.map_or(self.report.mirrored_pages as usize, |i| self.mirrors[i].len() + self.dirty.len());
+        let mut out = Vec::with_capacity(count);
+        for (index, entries) in self.mirrors.iter().enumerate() {
+            if shard.is_none_or(|i| i == index) {
+                out.extend(entries.iter().map(|(&page, &(at, block, tile))| {
+                    (page, at, block, tile, self.dirty.contains(&page))
+                }));
+            }
+        }
+        if let Some(index) = shard {
+            for &page in &self.dirty {
+                let bucket = mirror_shard(page);
+                if bucket != index
+                    && let Some(&(at, block, tile)) = self.mirrors[bucket].get(&page)
+                {
+                    out.push((page, at, block, tile, true));
+                }
             }
         }
         out
@@ -869,7 +896,7 @@ impl<H: Host> XMem<H> {
         let mut refreshed = Vec::with_capacity(due.len());
         for &(page, at, block, tile) in due {
             // Re-check that the mirror still exists in case the page was unmapped between read and write locks.
-            if self.mirrors.get(&page) == Some(&(at, block, tile)) {
+            if self.mirrors[mirror_shard(page)].get(&page) == Some(&(at, block, tile)) {
                 self.dirty.remove(&page);
                 self.host.copy_to_tile(block, tile, at);
                 refreshed.push(page);
@@ -882,12 +909,12 @@ impl<H: Host> XMem<H> {
     /// Refreshes only the mirrored pages in `pages` (if present in `self.mirrors`), copying each page's current
     /// CPU RAM contents to its card mirror tile immediately. O(`pages.len()`).
     pub fn refresh_mirrors_for_pages(&mut self, pages: &[u64]) -> u64 {
-        if self.mirrors.is_empty() || pages.is_empty() {
+        if self.report.mirrored_pages == 0 || pages.is_empty() {
             return 0;
         }
         let mut count = 0u64;
         for &page in pages {
-            if let Some(&(at, block, tile)) = self.mirrors.get(&page) {
+            if let Some(&(at, block, tile)) = self.mirrors[mirror_shard(page)].get(&page) {
                 self.dirty.remove(&page);
                 self.host.copy_to_tile(block, tile, at);
                 count += 1;
@@ -899,12 +926,12 @@ impl<H: Host> XMem<H> {
 
     /// Whether any page in `pages` is backed by a CPU-RAM mirror (`MirroredForGpu`).
     pub fn has_mirrored_page(&self, pages: &[u64]) -> bool {
-        !self.mirrors.is_empty() && pages.iter().any(|p| self.mirrors.contains_key(p))
+        self.report.mirrored_pages != 0 && pages.iter().any(|p| self.mirrors[mirror_shard(*p)].contains_key(p))
     }
 
     /// Looks up the current mirror entry `(cpu_pool_va, block, tile, is_dirty)` for physical page `page`.
     pub fn mirror_info(&self, page: u64) -> Option<(u64, BlockId, u32, bool)> {
-        let &(at, block, tile) = self.mirrors.get(&page)?;
+        let &(at, block, tile) = self.mirrors[mirror_shard(page)].get(&page)?;
         Some((at, block, tile, self.dirty.contains(&page)))
     }
 
@@ -917,7 +944,7 @@ impl<H: Host> XMem<H> {
     ) -> Vec<(usize, u64, T)> {
         let mut out = Vec::with_capacity(due.len());
         for &(idx, page, at, block, tile) in due {
-            if self.mirrors.get(&page) == Some(&(at, block, tile)) {
+            if self.mirrors[mirror_shard(page)].get(&page) == Some(&(at, block, tile)) {
                 self.dirty.remove(&page);
                 let res = copy(&mut self.host, block, tile, at);
                 out.push((idx, page, res));
@@ -954,7 +981,7 @@ impl<H: Host> XMem<H> {
             let at = self.page_cpu(page)?;
             let n = ((PAGE - within) as usize).min(data.len() - done);
             self.host.write(at + within, &data[done..done + n]);
-            if self.mirrors.contains_key(&page) {
+            if self.mirrors[mirror_shard(page)].contains_key(&page) {
                 self.dirty.insert(page);
             }
             done += n;
@@ -1296,6 +1323,43 @@ pub(crate) mod tests {
         // Unmapping takes the tile away again.
         x.map_physical_pages(c + 3 * PAGE, 1, None).unwrap();
         assert!(x.host.log.last().unwrap().starts_with("map "));
+    }
+
+    #[test]
+    fn sparse_mirror_scan_keeps_page_phases_and_includes_dirty_pages_once() {
+        let mut x = XMem::new(Rec::default());
+        x.card_twins = true;
+        let c = x.virtual_alloc(0, 2 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
+        let pages = x.allocate_physical_pages(8);
+        x.map_physical_pages(c, 8, Some(&pages)).unwrap();
+        let heap_bytes = x.report.mirror_heap_bytes;
+        assert_eq!(heap_bytes, u64::from(x.page_heap_tiles) * PAGE);
+
+        let dirty = pages[5];
+        x.write_physical(&[dirty], 0, &[42]).unwrap();
+        for shard in 0..MIRROR_SCAN_SHARDS {
+            let candidates = x.collect_mirrors_slice(Some(shard));
+            let mut observed = candidates.iter().map(|entry| (entry.0, entry.4)).collect::<Vec<_>>();
+            observed.sort_unstable();
+            let expected = pages.iter().copied()
+                .filter(|&page| mirror_shard(page) == shard || page == dirty)
+                .map(|page| (page, page == dirty))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+        }
+
+        let retired = pages[0];
+        let keep = pages[4];
+        let phase = mirror_shard(keep);
+        x.map_physical_pages(c, 1, None).unwrap();
+        x.free_physical_pages(&[retired]);
+        let replacement = x.allocate_physical_pages(1);
+        x.map_physical_pages(c, 1, Some(&replacement)).unwrap();
+        let candidates = x.collect_mirrors_slice(Some(phase));
+        assert!(candidates.iter().any(|entry| entry.0 == keep));
+        assert!(!x.collect_mirrors_slice(None).iter().any(|entry| entry.0 == retired));
+        assert_eq!(x.report.mirror_heap_bytes, heap_bytes);
+        assert_eq!(x.report.mirrored_pages, 8);
     }
 
     #[test]

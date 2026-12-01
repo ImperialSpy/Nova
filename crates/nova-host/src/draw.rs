@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use nova_d3d12x::host::{Command, CopyLocation, IndexView, Rect, RootView, TargetRecord, VertexView, Viewport};
 use nova_d3d12x::object::This;
-use victory_shader::{ResourceType, RootType};
+use victory_shader::RootType;
 use victory_shader::emit::{
     SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
     USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -82,7 +82,7 @@ fn skips(c: char) -> bool {
     .contains(c)
 }
 
-const SLOTS: usize = 64;
+pub(crate) const SLOTS: usize = 64;
 
 /// One root (graphics or compute) as the title set it, by root parameter.
 pub struct Root {
@@ -1165,19 +1165,50 @@ fn tex_pair_dropped(why: &str, dst: This, src: This, dst_sub: u64, src_sub: u64)
         let r = unsafe { &*r.cast::<nova_d3d12x::resource::Resource>() };
         let d = &r.desc;
         format!(
-            "{}x{}x{} mips {} dim {} format {} flags {:#x} at {:#x} host {}",
+            "{}x{}x{} mips {} dim {} format {} mapped format {} layout {:#x} flags {:#x} samples {}:{} at {:#x}",
             d.width,
             d.height,
             d.depth_or_array_size,
             d.mip_levels,
             d.dimension,
+            d.format,
             nova_d3d12x::format::pc_format(d.format),
+            d.layout,
             d.flags,
-            r.address(),
-            crate::present::texture_of(std::ptr::from_ref(r).cast_mut().cast()).is_some()
+            d.sample_count,
+            d.sample_quality,
+            r.address()
         )
     };
     tracing::warn!(target: "nova", why, dst = %describe(dst), src = %describe(src), dst_sub, src_sub, "nova copies: a texture copy left out");
+}
+
+/// Resolve the source before asking the existing texture path to allocate the destination. A source
+/// failure otherwise creates a destination that the copy cannot use.
+fn texture_copy_endpoints(
+    dst: This,
+    src: This,
+    subresources: Option<(u64, u64)>,
+) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    let (dst_sub, src_sub) = subresources.unwrap_or_default();
+    let report = |source| {
+        let why = match (subresources.is_some(), source) {
+            (true, true) => "CopyTextureRegion: no host source texture",
+            (true, false) => "CopyTextureRegion: no host destination texture",
+            (false, true) => "CopyResource: no host source texture",
+            (false, false) => "CopyResource: no host destination texture",
+        };
+        tex_pair_dropped(why, dst, src, dst_sub, src_sub);
+    };
+    let Some(src_tex) = (!src.is_null()).then(|| crate::present::texture_of(src)).flatten() else {
+        report(true);
+        return None;
+    };
+    let Some(dst_tex) = (!dst.is_null()).then(|| crate::present::texture_of(dst)).flatten() else {
+        report(false);
+        return None;
+    };
+    Some((dst_tex, src_tex))
 }
 
 /// A buffer-to-texture copy left out: counted, and the first 60 logged with why and what (local diagnostic).
@@ -1344,17 +1375,24 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
     }
     // Texture (SUBRESOURCE_INDEX = 0) -> Texture (SUBRESOURCE_INDEX = 0).
     if src.kind == 0 && dst.kind == 0 {
-        let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst.resource), crate::present::texture_of(src.resource)) else {
-            tex_pair_dropped("no host texture", dst.resource, src.resource, dst.offset, src.offset);
+        let Some((dst_tex, src_tex)) = texture_copy_endpoints(dst.resource, src.resource, Some((dst.offset, src.offset))) else {
             return;
         };
         let (dst_sub, src_sub) = (dst.offset as u32, src.offset as u32);
-        if dst_tex == src_tex && dst_sub == src_sub {
+        if dst_tex == src_tex {
+            if dst_sub != src_sub {
+                // ListStates transitions whole resources, so it cannot put these two subresources in different states.
+                tex_pair_dropped("same image requires per-subresource states", dst.resource, src.resource, dst.offset, src.offset);
+            }
             return;
         }
         // SAFETY: live host textures.
         let (dd, sd) = unsafe { (dst_tex.GetDesc(), src_tex.GetDesc()) };
-        if dst_sub >= subresource_count(&dd) || src_sub >= subresource_count(&sd) || dd.SampleDesc.Count != sd.SampleDesc.Count {
+        if dst_sub >= subresource_count(&dd)
+            || src_sub >= subresource_count(&sd)
+            || dd.SampleDesc.Count != sd.SampleDesc.Count
+            || dd.SampleDesc.Quality != sd.SampleDesc.Quality
+        {
             tex_pair_dropped("subresource or samples", dst.resource, src.resource, dst.offset, src.offset);
             return;
         }
@@ -1686,8 +1724,7 @@ fn copy_texture_to_buffer(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z
 }
 
 fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
-    let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst), crate::present::texture_of(src)) else {
-        tex_pair_dropped("CopyResource: no host texture", dst, src, 0, 0);
+    let Some((dst_tex, src_tex)) = texture_copy_endpoints(dst, src, None) else {
         return;
     };
     if dst_tex == src_tex {
@@ -1701,6 +1738,7 @@ fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
         || dd.DepthOrArraySize != sd.DepthOrArraySize
         || dd.MipLevels != sd.MipLevels
         || dd.SampleDesc.Count != sd.SampleDesc.Count
+        || dd.SampleDesc.Quality != sd.SampleDesc.Quality
     {
         tex_pair_dropped("CopyResource: shapes differ", dst, src, 0, 0);
         return;
@@ -2450,28 +2488,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             // relocation into the dynamic ring (fixes hangs like compute 2cd36caebbbb63b7).
             let t_rel = prof.then(std::time::Instant::now);
             let mut relocated = [None::<u32>; SLOTS];
-            let mut table_spans = [0u32; SLOTS];
-            let mut table_want_tex = [false; SLOTS];
-            let mut table_mask = 0u64;
             let mut reloc_texs = std::mem::take(&mut l.draw.reloc_texs);
             reloc_texs.clear();
-            for u in &t.used {
-                if !matches!(u.root, RootType::Table) {
-                    continue;
-                }
-                let s = usize::from(u.slot);
-                let Some((_, _, kind, _)) = l.draw.roots[r_idx].table_loc.get(s).copied().flatten() else {
-                    continue;
-                };
-                let dwords = if kind == 1 { 4 } else { 8 };
-                let n = if u.stride > 0 { 8 } else { 1 };
-                let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
-                table_spans[s] = table_spans[s].max(end);
-                table_mask |= 1u64 << s;
-                if kind == 0 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
-                    table_want_tex[s] = true;
-                }
-            }
             let transition_tex = |l: &mut NovaList, tex: &ID3D12Resource, is_uav: bool| {
                 let raw = tex.as_raw();
                 if !compute
@@ -2496,35 +2514,33 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 };
                 l.states.want(&l.list, tex, wanted);
             };
-            let mut m = table_mask;
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let span = table_spans[s];
+            for &table in t.tables.iter() {
+                let s = usize::from(table.slot);
+                let Some((heap, index, kind, direct_cap)) = l.draw.roots[r_idx].table_loc[s] else {
+                    continue;
+                };
+                let (span, want_tex) = table.for_heap(kind);
                 let handle = l.draw.roots[r_idx].tables[s];
                 let (ch, cspan, cres) = l.draw.roots[r_idx].table_reloc[s];
                 if ch == handle && span <= cspan {
                     relocated[s] = cres;
-                } else if let Some((heap, index, _, direct_cap)) = l.draw.roots[r_idx].table_loc[s] {
-                    if index.saturating_add(span) <= direct_cap {
-                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, None);
-                    } else if let Some(cached_slot) = l.draw.roots[r_idx].find_recent_reloc(handle, span) {
-                        relocated[s] = Some(cached_slot);
-                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
-                    } else {
-                        let want_tex = table_want_tex[s];
-                        let mut placed_uses = std::mem::take(&mut l.placed_uses);
-                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, |tex, is_uav| {
-                            transition_tex(l, tex, is_uav);
-                        });
-                        l.placed_uses = placed_uses;
-                        relocated[s] = res;
-                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
-                        if let Some(new_slot) = res {
-                            l.draw.roots[r_idx].push_recent_reloc(handle, span, new_slot);
-                            // Textures for this relocated table were already transitioned by `relocate_table`!
-                            l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_tex);
-                        }
+                } else if index.saturating_add(span) <= direct_cap {
+                    l.draw.roots[r_idx].table_reloc[s] = (handle, span, None);
+                } else if let Some(cached_slot) = l.draw.roots[r_idx].find_recent_reloc(handle, span) {
+                    relocated[s] = Some(cached_slot);
+                    l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
+                } else {
+                    let mut placed_uses = std::mem::take(&mut l.placed_uses);
+                    let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, |tex, is_uav| {
+                        transition_tex(l, tex, is_uav);
+                    });
+                    l.placed_uses = placed_uses;
+                    relocated[s] = res;
+                    l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
+                    if let Some(new_slot) = res {
+                        l.draw.roots[r_idx].push_recent_reloc(handle, span, new_slot);
+                        // Textures for this relocated table were already transitioned by `relocate_table`.
+                        l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_tex);
                     }
                 }
             }
@@ -2533,20 +2549,17 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             }
             // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
             let t_prep = prof.then(std::time::Instant::now);
-            let mut m = table_mask;
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let span = table_spans[s];
+            for &table in t.tables.iter() {
+                let s = usize::from(table.slot);
+                let Some((heap, index, kind, _)) = l.draw.roots[r_idx].table_loc[s] else {
+                    continue;
+                };
+                let (span, want_textures) = table.for_heap(kind);
                 let handle = l.draw.roots[r_idx].tables[s];
-                let want_textures = table_want_tex[s];
                 let (ph, pspan, ptex) = l.draw.roots[r_idx].table_prepped[s];
                 if ph == handle && span <= pspan && (!want_textures || ptex) {
                     continue;
                 }
-                let Some((heap, index, _, _)) = l.draw.roots[r_idx].table_loc[s] else {
-                    continue;
-                };
                 let do_ensure = relocated[s].is_none();
                 if do_ensure || want_textures {
                     reloc_texs.clear();

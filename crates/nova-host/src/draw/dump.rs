@@ -9,6 +9,7 @@
 //! there is not visible from here).
 
 use super::*;
+use victory_shader::ResourceType;
 
 fn wanted() -> &'static [String] {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();

@@ -136,11 +136,14 @@ impl ListStates {
 static NOW: Mutex<Option<FastMap<usize, (D3D12_RESOURCE_STATES, ID3D12Resource)>>> = Mutex::new(None);
 
 /// The barriers that bring `states`' textures to where the list starts, and the states it leaves; called in
-/// submission order, under the queue's lock.
-pub fn prelude(states: &ListStates) -> Vec<D3D12_RESOURCE_BARRIER> {
+/// submission order, under the queue's lock. Reuse the barrier buffer across lists in the batch.
+pub fn prelude(states: &ListStates, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    barriers.clear();
+    if states.is_empty() {
+        return;
+    }
     let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
     let now = now.get_or_insert_with(FastMap::default);
-    let mut barriers = Vec::new();
     for (&key, (first, last, t)) in &states.map {
         if let Some(e) = now.get_mut(&key) {
             if e.0 != *first {
@@ -154,7 +157,6 @@ pub fn prelude(states: &ListStates) -> Vec<D3D12_RESOURCE_BARRIER> {
             now.insert(key, (*last, t.clone()));
         }
     }
-    barriers
 }
 
 /// The title let a texture go: its state is no longer kept (a texture made later at the same address starts in
@@ -162,5 +164,18 @@ pub fn prelude(states: &ListStates) -> Vec<D3D12_RESOURCE_BARRIER> {
 pub fn forget(t: &ID3D12Resource) {
     if let Some(now) = NOW.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         now.remove(&(t.as_raw() as usize));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stateless_prelude_clears_the_previous_lists_barriers() {
+        let mut barriers = vec![D3D12_RESOURCE_BARRIER::default()];
+        prelude(&ListStates::default(), &mut barriers);
+        assert!(barriers.is_empty());
+        assert!(barriers.capacity() >= 1);
     }
 }
