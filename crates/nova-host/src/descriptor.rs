@@ -507,6 +507,26 @@ pub fn ensure(heap: This, index: u32, n: u32) {
     });
 }
 
+/// Returns the host-rendered texture bound at `(heap, index)` (following `tag_at` for `memcpy`-copied slots), if any.
+pub fn texture_at_slot(heap: This, index: u32) -> Option<ID3D12Resource> {
+    with_read(|all| {
+        let h = all.get(&(heap as usize))?;
+        let at = h.title_start + u64::from(index) * h.title_step;
+        if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
+            && let Some((sh, si)) = locate_in_all(all, src, Some(h))
+            && sh.has_tex(si)
+            && let Some((t, _)) = sh.textures.get(&si)
+        {
+            return Some(t.clone());
+        }
+        if h.has_tex(index) {
+            h.textures.get(&index).map(|(t, _)| t.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// Host-rendered textures (and whether UAV) bound in slots `index..index + n` of `heap` (following `tag_at` for
 /// `memcpy`-copied slots), so `draw.rs` transitions them to SRV/UAV state before a draw or dispatch.
 pub fn table_textures(heap: This, index: u32, n: u32) -> Vec<(ID3D12Resource, bool)> {
@@ -1672,7 +1692,7 @@ fn make(
                             null_srv(device, at, false);
                             return false;
                         }
-                        match whole_srv(&t, d.Format) {
+                        match tex_srv(&t, desc.is_some().then_some(&d)) {
                             Some(w) => device.CreateShaderResourceView(&t, Some(&raw const w), at),
                             None => device.CreateShaderResourceView(&t, None, at),
                         }
@@ -1721,7 +1741,7 @@ fn make(
                             null_uav(device, at, false);
                             return false;
                         }
-                        match whole_uav(&t, d.Format) {
+                        match tex_uav(&t, desc.is_some().then_some(&d)) {
                             Some(w) => device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, Some(&raw const w), at),
                             None => device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, None, at),
                         }
@@ -2005,6 +2025,149 @@ fn depth_srv(t: &ID3D12Resource, wanted_format: DXGI_FORMAT, wanted_dim: D3D12_S
         d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: u32::MAX, ArraySize: layers, PlaneSlice: plane, ..Default::default() };
     }
     Some(d)
+}
+
+/// Builds a host SRV description for a GPU-rendered texture `t`, preserving the title's `ViewDimension` (e.g.
+/// `TEXTURECUBE`, `TEXTURE2DARRAY`), `MostDetailedMip`, `MipLevels`, `FirstArraySlice` and `ArraySize` while clamping
+/// them safely against `t`'s actual D3D12 desc (critical for Hi-Z pyramids, auto-exposure, bloom, and cubemap probes).
+fn tex_srv(t: &ID3D12Resource, title: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let Some(src) = title else {
+        return whole_srv(t, DXGI_FORMAT(0));
+    };
+    // SAFETY: a live resource.
+    let r = unsafe { t.GetDesc() };
+    let mips = u32::from(r.MipLevels.max(1));
+    let layers = u32::from(r.DepthOrArraySize.max(1));
+    let msaa = r.SampleDesc.Count > 1;
+    let fmt = if typeless(r.Format.0) {
+        view_format(src.Format.0, r.Format.0)
+    } else {
+        r.Format
+    };
+    let mut d = *src;
+    d.Format = fmt;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    let clamp_mips = |most: &mut u32, count: &mut u32| {
+        *most = (*most).min(mips - 1);
+        if *count != u32::MAX {
+            *count = (*count).min(mips - *most).max(1);
+        }
+    };
+    let ok = unsafe {
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                clamp_mips(&mut d.Anonymous.Texture1D.MostDetailedMip, &mut d.Anonymous.Texture1D.MipLevels);
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                let a = &mut d.Anonymous.Texture1DArray;
+                clamp_mips(&mut a.MostDetailedMip, &mut a.MipLevels);
+                a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !msaa => {
+                let t2 = &mut d.Anonymous.Texture2D;
+                clamp_mips(&mut t2.MostDetailedMip, &mut t2.MipLevels);
+                t2.PlaneSlice = 0;
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !msaa => {
+                let a = &mut d.Anonymous.Texture2DArray;
+                clamp_mips(&mut a.MostDetailedMip, &mut a.MipLevels);
+                a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                a.PlaneSlice = 0;
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && msaa => true,
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && msaa => {
+                let a = &mut d.Anonymous.Texture2DMSArray;
+                a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                clamp_mips(&mut d.Anonymous.Texture3D.MostDetailedMip, &mut d.Anonymous.Texture3D.MipLevels);
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !msaa && layers >= 6 => {
+                clamp_mips(&mut d.Anonymous.TextureCube.MostDetailedMip, &mut d.Anonymous.TextureCube.MipLevels);
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !msaa && layers >= 6 => {
+                let a = &mut d.Anonymous.TextureCubeArray;
+                clamp_mips(&mut a.MostDetailedMip, &mut a.MipLevels);
+                a.First2DArrayFace = a.First2DArrayFace.min(layers - 6);
+                let max_cubes = (layers - a.First2DArrayFace) / 6;
+                a.NumCubes = a.NumCubes.min(max_cubes).max(1);
+                true
+            }
+            _ => false,
+        }
+    };
+    if ok { Some(d) } else { whole_srv(t, src.Format) }
+}
+
+/// Builds a host UAV description for a GPU-rendered texture `t`, preserving `MipSlice`, `FirstArraySlice`,
+/// `ArraySize`, `FirstWSlice`, and `WSize` so mip-chain compute passes (Hi-Z, exposure, bloom, screen probes) write to
+/// the exact mip/slice requested instead of overwriting mip 0.
+fn tex_uav(t: &ID3D12Resource, title: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    let Some(src) = title else {
+        return whole_uav(t, DXGI_FORMAT(0));
+    };
+    // SAFETY: a live resource.
+    let r = unsafe { t.GetDesc() };
+    let mips = u32::from(r.MipLevels.max(1));
+    let layers = u32::from(r.DepthOrArraySize.max(1));
+    let fmt = if typeless(r.Format.0) {
+        DXGI_FORMAT(nova_d3d12x::format::linear(view_format(src.Format.0, r.Format.0).0 as u32) as i32)
+    } else {
+        DXGI_FORMAT(nova_d3d12x::format::linear(r.Format.0 as u32) as i32)
+    };
+    let mut d = *src;
+    d.Format = fmt;
+    let ok = unsafe {
+        match d.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE1D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                d.Anonymous.Texture1D.MipSlice = d.Anonymous.Texture1D.MipSlice.min(mips - 1);
+                true
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+                let a = &mut d.Anonymous.Texture1DArray;
+                a.MipSlice = a.MipSlice.min(mips - 1);
+                a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                true
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let t2 = &mut d.Anonymous.Texture2D;
+                t2.MipSlice = t2.MipSlice.min(mips - 1);
+                t2.PlaneSlice = 0;
+                true
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                let a = &mut d.Anonymous.Texture2DArray;
+                a.MipSlice = a.MipSlice.min(mips - 1);
+                a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                a.PlaneSlice = 0;
+                true
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                let t3 = &mut d.Anonymous.Texture3D;
+                t3.MipSlice = t3.MipSlice.min(mips - 1);
+                let depth_at_mip = (layers >> t3.MipSlice).max(1);
+                t3.FirstWSlice = t3.FirstWSlice.min(depth_at_mip - 1);
+                if t3.WSize != u32::MAX {
+                    t3.WSize = t3.WSize.min(depth_at_mip - t3.FirstWSlice).max(1);
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    if ok { Some(d) } else { whole_uav(t, src.Format) }
 }
 
 /// For a typeless texture: the whole texture in the format the title's view names (None: the default view does).

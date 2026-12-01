@@ -228,7 +228,12 @@ fn sample_hash(address: u64, len: u64) -> Option<u64> {
         return None;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let step = (len / 64).max(8);
+    // Only sample densely when the texture lives in CPU-cached RAM (not WC/ReBAR VRAM, where CPU reads are ~100x slower).
+    let step = if crate::mem::gpu_address(address).is_none() && len <= (4 << 20) {
+        512
+    } else {
+        (len / 64).max(8)
+    };
     let mut off = 0u64;
     // SAFETY: `cpu_reaches(address, len)` checked above.
     unsafe {

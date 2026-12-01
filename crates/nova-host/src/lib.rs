@@ -29,6 +29,8 @@ mod shader_cache;
 mod library;
 #[cfg(windows)]
 mod placed;
+#[cfg(windows)]
+mod ambient;
 
 use nova_d3d12x::device::{self, Backend};
 use nova_d3d12x::object::{HRESULT, Iid, NOTE, REPORT, This};

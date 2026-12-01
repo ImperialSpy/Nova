@@ -778,6 +778,16 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
             }
         }
     }
+    // Refresh CPU-rewritten single-mip placed textures (UI/glyph atlases, video planes) once per frame right BEFORE
+    // `placed::record()` so glyphs uploaded by the CPU land in the same frame they are drawn.
+    {
+        let f = PRESENT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        if TEX_WATCH_FRAME.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
+            let t_tex = std::time::Instant::now();
+            crate::placed::refresh_cpu_textures();
+            TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // Textures to detile before these lists read them (placed.rs).
     let detiles = crate::placed::record();
     if run.is_empty() && detiles.is_none() {
@@ -1345,9 +1355,11 @@ fn planes_on() -> bool {
 
 /// The target drawn into most in the frame (present), probed with the planes.
 static BUSIEST: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+/// Top render targets (>= 1280x720) drawn into in the probed frame (G-Buffer / lighting diagnostics).
+static EXTRA_PROBES: Mutex<Vec<(String, ID3D12Resource)>> = Mutex::new(Vec::new());
 
 struct Probe {
-    name: &'static str,
+    name: String,
     buffer: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     rows: u32,
@@ -1359,13 +1371,19 @@ struct Probe {
 unsafe impl Send for Probe {}
 
 /// Records a copy of `t`'s first level into a readback buffer (`list` open; `t` in COPY_SOURCE by then).
-fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: &'static str, t: &ID3D12Resource) -> Option<Probe> {
+fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: impl Into<String>, t: &ID3D12Resource) -> Option<Probe> {
     // SAFETY (all): plain queries and creation; a copy into a buffer of ours.
     unsafe {
         let d = t.GetDesc();
+        if d.SampleDesc.Count != 1 {
+            return None;
+        }
         let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
         g.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+        if total == 0 || total == u64::MAX || rows == 0 || row_bytes == 0 {
+            return None;
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: total.max(256),
@@ -1399,11 +1417,55 @@ fn probe(g: &Gpu, list: &ID3D12GraphicsCommandList, name: &'static str, t: &ID3D
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-        Some(Probe { name, buffer: b, footprint: fp, rows, row_bytes, width: d.Width as u32, format: d.Format.0 })
+        Some(Probe { name: name.into(), buffer: b, footprint: fp, rows, row_bytes, width: d.Width as u32, format: d.Format.0 })
     }
 }
 
-/// What a probe saw: pixels with any byte not zero, and for 4-byte pixels those with alpha, and the mean colour.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x3FF);
+    let f = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal
+            let val = (mant as f32) * (2.0f32).powi(-24);
+            return if sign != 0 { -val } else { val };
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f)
+}
+
+fn f11_to_f32(bits: u32) -> f32 {
+    let exp = (bits >> 6) & 0x1F;
+    let mant = bits & 0x3F;
+    if exp == 0 {
+        (mant as f32) * (2.0f32).powi(-20)
+    } else if exp == 31 {
+        0.0
+    } else {
+        f32::from_bits(((exp + 112) << 23) | (mant << 17))
+    }
+}
+
+fn f10_to_f32(bits: u32) -> f32 {
+    let exp = (bits >> 5) & 0x1F;
+    let mant = bits & 0x1F;
+    if exp == 0 {
+        (mant as f32) * (2.0f32).powi(-19)
+    } else if exp == 31 {
+        0.0
+    } else {
+        f32::from_bits(((exp + 112) << 23) | (mant << 18))
+    }
+}
+
+/// What a probe saw: pixels with any byte not zero, RGB not zero, and mean colour (0..255 scale for UNORM, float for HDR).
 fn probe_report(p: Probe, frame: u64) {
     // SAFETY: a readback buffer the GPU finished writing; read within its size.
     unsafe {
@@ -1414,8 +1476,8 @@ fn probe_report(p: Probe, frame: u64) {
         let base = at.cast::<u8>().add(p.footprint.Offset as usize);
         let pitch = p.footprint.Footprint.RowPitch as usize;
         let bpp = (p.row_bytes as usize / p.width.max(1) as usize).max(1);
-        let (mut seen, mut lit, mut alpha) = (0u64, 0u64, 0u64);
-        let mut sum = [0u64; 3];
+        let (mut seen, mut lit, mut rgb_lit, mut alpha) = (0u64, 0u64, 0u64, 0u64);
+        let mut sum_f = [0.0f64; 3];
         for y in (0..p.rows as usize).step_by(4) {
             let row = base.add(y * pitch);
             for x in (0..p.width as usize).step_by(4) {
@@ -1424,26 +1486,99 @@ fn probe_report(p: Probe, frame: u64) {
                 if px.iter().any(|&b| b != 0) {
                     lit += 1;
                 }
-                if bpp == 4 {
-                    if px[3] != 0 {
-                        alpha += 1;
+                match (p.format, bpp) {
+                    // R11G11B10_FLOAT
+                    (26, 4) => {
+                        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                        let r = f11_to_f32(v & 0x7FF);
+                        let g = f11_to_f32((v >> 11) & 0x7FF);
+                        let b = f10_to_f32((v >> 22) & 0x3FF);
+                        if r > 0.0 || g > 0.0 || b > 0.0 {
+                            rgb_lit += 1;
+                        }
+                        if r.is_finite() { sum_f[0] += f64::from(r.min(100.0)) * 255.0; }
+                        if g.is_finite() { sum_f[1] += f64::from(g.min(100.0)) * 255.0; }
+                        if b.is_finite() { sum_f[2] += f64::from(b.min(100.0)) * 255.0; }
                     }
-                    for c in 0..3 {
-                        sum[c] += u64::from(px[c]);
+                    // R10G10B10A2_TYPELESS / UNORM / UINT
+                    (23 | 24 | 25, 4) => {
+                        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                        let r = v & 0x3FF;
+                        let g = (v >> 10) & 0x3FF;
+                        let b = (v >> 20) & 0x3FF;
+                        let a = (v >> 30) & 0x3;
+                        if r != 0 || g != 0 || b != 0 {
+                            rgb_lit += 1;
+                        }
+                        if a != 0 {
+                            alpha += 1;
+                        }
+                        sum_f[0] += f64::from(r) * (255.0 / 1023.0);
+                        sum_f[1] += f64::from(g) * (255.0 / 1023.0);
+                        sum_f[2] += f64::from(b) * (255.0 / 1023.0);
                     }
+                    // R16G16B16A16_FLOAT
+                    (10, 8) => {
+                        let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                        let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                        let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                        let a = f16_to_f32(u16::from_le_bytes([px[6], px[7]]));
+                        if r.abs() > 1e-5 || g.abs() > 1e-5 || b.abs() > 1e-5 {
+                            rgb_lit += 1;
+                        }
+                        if a.abs() > 1e-5 {
+                            alpha += 1;
+                        }
+                        if r.is_finite() { sum_f[0] += f64::from(r.clamp(-10.0, 100.0)) * 255.0; }
+                        if g.is_finite() { sum_f[1] += f64::from(g.clamp(-10.0, 100.0)) * 255.0; }
+                        if b.is_finite() { sum_f[2] += f64::from(b.clamp(-10.0, 100.0)) * 255.0; }
+                    }
+                    // Generic 4-byte (R8G8B8A8 / B8G8R8A8 / etc.)
+                    (_, 4) => {
+                        if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                            rgb_lit += 1;
+                        }
+                        if px[3] != 0 {
+                            alpha += 1;
+                        }
+                        for c in 0..3 {
+                            sum_f[c] += f64::from(px[c]);
+                        }
+                    }
+                    // Generic 8-byte (R16G16B16A16_UNORM etc.)
+                    (_, 8) => {
+                        let r = u16::from_le_bytes([px[0], px[1]]);
+                        let g = u16::from_le_bytes([px[2], px[3]]);
+                        let b = u16::from_le_bytes([px[4], px[5]]);
+                        let a = u16::from_le_bytes([px[6], px[7]]);
+                        if r != 0 || g != 0 || b != 0 {
+                            rgb_lit += 1;
+                        }
+                        if a != 0 {
+                            alpha += 1;
+                        }
+                        sum_f[0] += f64::from(r) / 257.0;
+                        sum_f[1] += f64::from(g) / 257.0;
+                        sum_f[2] += f64::from(b) / 257.0;
+                    }
+                    _ => {}
                 }
             }
         }
         p.buffer.Unmap(0, None);
-        let mean: Vec<u64> = sum.iter().map(|s| s / seen.max(1)).collect();
+        let denom = seen.max(1) as f64;
+        let mean: Vec<i64> = sum_f.iter().map(|s| (*s / denom).round() as i64).collect();
         tracing::warn!(
             target: "nova",
             frame,
-            what = p.name,
+            what = %p.name,
             width = p.width,
+            height = p.rows,
             format = p.format,
+            bpp,
             pixels_seen = seen,
             not_zero = lit,
+            rgb_not_zero = rgb_lit,
             with_alpha = alpha,
             ?mean,
             "nova probe: a target's pixels"
@@ -1452,11 +1587,12 @@ fn probe_report(p: Probe, frame: u64) {
 }
 
 fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
-    // Every 150 frames: what the planes and the busiest target hold (black screen: whether anything is drawn at all).
+    // Every 150 frames: what the planes and the top render targets hold.
     let probing = frame % 150 == 1;
     let probe_back = back.as_ref().map(|b| b.texture.clone()).filter(|_| probing);
     let probe_ui = ui.as_ref().map(|u| u.texture.clone()).filter(|_| probing);
     let probe_busy = if probing { BUSIEST.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+    let probe_extra = if probing { std::mem::take(&mut *EXTRA_PROBES.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
     let t = (frame % 180) as f32 / 180.0 * std::f32::consts::TAU;
     let color = [0.15 + 0.15 * t.sin(), 0.25 + 0.2 * (t + 2.1).sin(), 0.35 + 0.2 * (t + 4.2).sin(), 1.0];
     // (The present list is reset once its last submission ran: the frame before's.)
@@ -1526,6 +1662,10 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 probes.extend(probe(g, &p.list, name, &t));
             }
         }
+        for (name, t) in probe_extra {
+            states.want(&p.list, &t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            probes.extend(probe(g, &p.list, name, &t));
+        }
         p.list.Close()?;
         p.last = g.run_tracked(&[(p.list.cast()?, &states)])?;
         if !probes.is_empty() {
@@ -1568,6 +1708,8 @@ static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 pub static PRESENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Frame number for which `execute()` already ran `refresh_cpu_mirrors()` (avoids triple-sweeping in menu/video).
 static MIRROR_SWEEP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Frame number for which `execute()` already ran `refresh_cpu_textures()` (syncs UI/glyph uploads to the same frame).
+static TEX_WATCH_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     let cur_frame = PRESENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1584,10 +1726,12 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         crate::mem::refresh_cpu_mirrors();
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    // Refresh CPU-rewritten single-mip placed textures (e.g. Bink video planes).
-    let t_tex = std::time::Instant::now();
-    crate::placed::refresh_cpu_textures();
-    TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Refresh CPU-rewritten single-mip placed textures if `execute()` did not already sweep this frame.
+    if TEX_WATCH_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
+        let t_tex = std::time::Instant::now();
+        crate::placed::refresh_cpu_textures();
+        TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if PRESENT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1628,6 +1772,40 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     }
     if frame % 150 == 1 {
         *BUSIEST.lock().unwrap_or_else(|e| e.into_inner()) = busiest.as_ref().map(|(t, ..)| (*t).clone());
+        let back_raw = texture.as_ref().map(|t| t.texture.as_raw() as usize);
+        let mut top: Vec<(u64, u64, u32, i32, ID3D12Resource)> = if drawn.len() >= 10 {
+            drawn
+                .values()
+                .filter_map(|(t, n)| {
+                    if Some(t.as_raw() as usize) == back_raw {
+                        return None;
+                    }
+                    // SAFETY: a live texture.
+                    let d = unsafe { t.GetDesc() };
+                    let is_depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != D3D12_RESOURCE_FLAG_NONE;
+                    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.DepthOrArraySize == 1
+                        && d.SampleDesc.Count == 1
+                        && !is_depth
+                        && d.Width >= 1280
+                        && d.Height >= 720
+                    {
+                        Some((*n, d.Width, d.Height, d.Format.0, t.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        top.sort_by(|a, b| b.0.cmp(&a.0));
+        top.truncate(8);
+        *EXTRA_PROBES.lock().unwrap_or_else(|e| e.into_inner()) = top
+            .into_iter()
+            .enumerate()
+            .map(|(i, (n, w, h, f, t))| (format!("rt#{i} draws={n} {w}x{h} fmt={f}"), t))
+            .collect();
     }
     if show_busiest()
         && let Some((t, _, d, swap)) = busiest

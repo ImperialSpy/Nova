@@ -141,6 +141,8 @@ pub struct State {
     strides_va: u64,
     /// Cached whether the currently bound graphics pipeline has a non-zero depth format.
     pipeline_has_depth: bool,
+    /// Cached whether the currently bound compute pipeline is `CS_ScreenProbes_TemporalResolve`.
+    is_probe_resolve: bool,
     /// Reusable scratch buffer for textures collected during `relocate_table`.
     reloc_texs: Vec<(ID3D12Resource, bool)>,
     /// What was last set on the host list (to set it again only when it changed).
@@ -344,8 +346,15 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
         Command::Pipeline(p) => {
             if l.draw.pipeline != p as usize {
                 l.draw.pipeline = p as usize;
-                l.draw.pipeline_has_depth = nova_d3d12x::pipeline::pipeline(p)
-                    .is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0));
+                let pp = nova_d3d12x::pipeline::pipeline(p);
+                l.draw.pipeline_has_depth = pp.is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0));
+                l.draw.is_probe_resolve = crate::ambient::level() > 0.0
+                    && pp.is_some_and(|pp| {
+                        pp.shaders.iter().any(|s| {
+                            s.stage == "compute"
+                                && s.bytes.windows(b"CS_ScreenProbes_TemporalResolve".len()).any(|w| w == b"CS_ScreenProbes_TemporalResolve")
+                        })
+                    });
             }
         }
         Command::Heaps(h) => {
@@ -485,6 +494,9 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
                 mark(l);
                 unsafe { l.list.Dispatch(x, y, z) };
                 l.draw.uav_clean = false;
+                if l.draw.is_probe_resolve {
+                    maybe_run_ambient(l);
+                }
                 COUNTS[2].fetch_add(1, Relaxed);
                 l.work = true;
             } else {
@@ -560,6 +572,9 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
                 if kind == 2 {
                     l.draw.uav_clean = false;
+                    if l.draw.is_probe_resolve {
+                        maybe_run_ambient(l);
+                    }
                 }
                 if let Some(slot) = qslot {
                     mesh_stats_end(l, slot);
@@ -1143,7 +1158,40 @@ fn host_topology(t: u32) -> u32 {
 /// Left out unless NOVA_SKIP says otherwise: compute 339ca8f420103222 (its loop never ends, found by NOVA_DRED), and the
 /// two VIctory leaves out by default (VICTORY_LEAVE_OUT's hashes): 02384a60fda6f2d0 (face relocation, which waits on
 /// other work groups) and 731a39171b568298 (heat haze); without them the GPU hung in 2cd36caebbbb63b7.
-const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298";
+const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298,61921113cf0c6b03";
+
+/// Runs the ambient lighting stand-in right after `CS_ScreenProbes_TemporalResolve` when `NOVA_AMBIENT > 0`.
+fn maybe_run_ambient(l: &mut NovaList) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let r = &l.draw.roots[1];
+    let (l_slot, l_off) = crate::ambient::LIGHT_SLOT;
+    let (d_slot, d_off) = crate::ambient::DEPTH_SLOT;
+    let loc = r.table_loc.get(l_slot).copied().flatten();
+    let light = loc.and_then(|(l_heap, l_idx, _, _)| crate::descriptor::texture_at_slot(l_heap, l_idx.saturating_add(l_off)));
+    let depth = r
+        .table_loc
+        .get(d_slot)
+        .copied()
+        .flatten()
+        .and_then(|(d_heap, d_idx, _, _)| crate::descriptor::texture_at_slot(d_heap, d_idx.saturating_add(d_off)));
+    let ran = light
+        .as_ref()
+        .is_some_and(|lt| crate::ambient::run(&l.list, &mut l.states, lt, depth.as_ref()));
+    let n = SEEN.fetch_add(1, Relaxed) + 1;
+    if n <= 4 || n == 60 {
+        let ldesc = light.as_ref().map(|t| {
+            // SAFETY: live resource.
+            let d = unsafe { t.GetDesc() };
+            (d.Width, d.Height, d.Format.0, d.Flags.0)
+        });
+        tracing::warn!(target: "nova", n, ran, has_loc = loc.is_some(), ?ldesc, has_depth = depth.is_some(), "nova ambient: probe resolve hook");
+    }
+    if ran {
+        l.draw.set_pipeline = 0;
+        l.draw.set_heaps = [0, 0];
+        l.draw.uav_clean = true;
+    }
+}
 
 /// Evaluated once per PSO at creation time (`pso::build`) so `skipped(l)` on the hot draw/dispatch path is a
 /// single boolean field read with zero heap allocation or lock contention.
@@ -1515,7 +1563,8 @@ fn bind(l: &mut NovaList, compute: bool) -> bool {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
     };
-    if hp.compute != compute
+    if hp.skipped
+        || hp.compute != compute
         || (!compute && hp.stages.first().is_some_and(|s| s.shader.stage == "mesh"))
         || (!compute && !l.draw.viewports)
         || (!compute && needs_missing_dsv(l))
@@ -1531,7 +1580,7 @@ fn bind_mesh(l: &mut NovaList) -> bool {
         COUNTS[1].fetch_add(1, Relaxed);
         return false;
     };
-    if hp.compute || !hp.stages.first().is_some_and(|s| s.shader.stage == "mesh") || !l.draw.viewports || needs_missing_dsv(l) {
+    if hp.skipped || hp.compute || !hp.stages.first().is_some_and(|s| s.shader.stage == "mesh") || !l.draw.viewports || needs_missing_dsv(l) {
         COUNTS[5].fetch_add(1, Relaxed);
         return false;
     }
