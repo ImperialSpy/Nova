@@ -4,14 +4,14 @@ version = "0.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "O lado Windows do nova: o backend D3D12 dos objetos do nova-d3d12x (fora do workspace do nova: baixa o crate windows; usado pelo victory-hle sob VICTORY_RENDERER=nova)."
+description = "Windows D3D12 backend for nova-d3d12x (used by runtime/victory-hle under VICTORY_RENDERER=nova)."
 
 [dependencies]
 nova-d3d12x = { path = "../nova-d3d12x" }
 nova-gpu = { path = "../nova-gpu" }
 tracing = "0.1"
-# Placeholders and section views for PC memory that physical pages show (VirtualAlloc2, MapViewOfFile3).
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading"] }
+# Placeholders and section views for PC memory that physical pages show (VirtualAlloc2, MapViewOfFile3, CreateFileMappingW).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading"] }
 
 [build-dependencies]
 # The translator's fingerprint (build.rs): cached translations last until victory-shader changes.
@@ -20,9 +20,9 @@ blake3 = "1.8.7"
 [target.'cfg(windows)'.dependencies]
 blake3 = "1.8.7"
 # The console shaders' translation (VIctory's part; nova builds its own root signatures and pipelines from it).
-victory-shader = { path = "../../../VIctory/crates/victory-shader" }
+victory-shader = { path = "../../runtime/crates/victory-shader" }
 # Console texture layouts (addrlib's), for detiling placed textures (placed.rs).
-victory-formats = { path = "../../../VIctory/crates/victory-formats" }
+victory-formats = { path = "../../runtime/crates/victory-formats" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

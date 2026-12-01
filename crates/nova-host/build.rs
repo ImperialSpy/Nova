@@ -21,6 +21,10 @@ fn find_victory_shader(here: &Path) -> PathBuf {
             return p;
         }
     }
+    let bundled = here.join("../../runtime/crates/victory-shader");
+    if bundled.join("src").is_dir() {
+        return bundled;
+    }
     let sibling = here.join("../../../VIctory/crates/victory-shader");
     if sibling.join("src").is_dir() {
         return sibling;

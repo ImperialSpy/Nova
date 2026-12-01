@@ -178,19 +178,36 @@ draws' state.
 - `crates/nova-gpu`: the console's memory and queue model over an abstract host.
 - `crates/nova-d3d12x`: the D3D12.X objects the title calls (method tables, lists, descriptors, pipelines).
 - `crates/nova-host`: the Windows back end (D3D12 device, host lists, descriptors, pipelines, textures, present).
+- `runtime`: bundled VIctory / VIctory-NVIDIA loader, HLE runtime (`VICTORY_RENDERER=nova` integration), `victory-shader`, and `victory-formats` (GPL-3.0-or-later; see Credits).
 - `bench`: stand-alone Windows benchmarks of the memory hypotheses.
 - `docs`: design notes.
 
 ## Building
 
-Nova is not a stand-alone program. It is used as the renderer of a VIctory build, which provides the loader and the
-HLE runtime. `nova-host` and `nova-d3d12x` expect a VIctory checkout next to this repository (`../VIctory`), for
-`victory-shader` and `victory-formats`. You need your own legally obtained game files; none are included here.
+Nova is self-contained in this repository — the compatible VIctory runtime (`victory-hle` with `VICTORY_RENDERER=nova`,
+`victory-shader`, and `victory-formats`) is bundled under `runtime/`. You need your own legally obtained game files;
+none are included here.
+
+```powershell
+git clone https://github.com/ImperialSpy/Nova
+cd Nova\runtime
+cargo build --release -p victory
+```
+
+This produces `runtime\target\release\victory.exe` with the Nova renderer built in.
 
 ## Running
 
-Nova's switches default to the configuration above; on the VIctory side set `VICTORY_RENDERER=nova` and
-`VICTORY_RENDERER_TEMPORAL=1` (the title's own temporal pass; FSR4's network hangs the GPU). To change the defaults:
+Set `VICTORY_RENDERER=nova` and `VICTORY_RENDERER_TEMPORAL=1` (uses the title's own temporal pass; FSR4's network hangs
+the GPU) when launching `runtime\target\release\victory.exe`:
+
+```powershell
+$env:VICTORY_RENDERER = "nova"
+$env:VICTORY_RENDERER_TEMPORAL = "1"
+.\target\release\victory.exe "<path-to-your-game-exe>"
+```
+
+Nova's own switches default to the working configuration above. To change the defaults:
 
 | Switch | Default | Meaning |
 |---|---|---|
