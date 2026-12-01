@@ -50,6 +50,101 @@ static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_OVERLAP: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_UNMAP: AtomicU64 = AtomicU64::new(0);
+pub static EVICT_VRAM: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// (Victory-Kryogenik `host.rs::vram_keep`) Idle timeout (ms) and byte target to free given live DXGI VRAM budget
+/// and current usage: below 85% keep textures for 10 min; at 85–93% evict textures idle > 5 s down to 80%; above 93%
+/// evict textures idle > 3 s down to 84%.
+fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    const SHORT_MS: u64 = 3_000;
+    if budget == 0 {
+        return (IDLE_MS, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    if used < share(85) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(93) {
+        (IDLE_MS, used.saturating_sub(share(80)))
+    } else {
+        (SHORT_MS, used.saturating_sub(share(84)))
+    }
+}
+
+/// Evicts least-recently-used idle placed textures when DXGI reports local VRAM pressure (>= 85% of budget).
+/// Nullifies any descriptor heap SRVs referencing evicted addresses before deferring `ID3D12Resource` drops via
+/// `after_gpu`, so the GPU can never page-fault on a freed texture.
+pub fn evict_vram_budget() {
+    if !evict_on() {
+        return;
+    }
+    let Some(g) = gpu() else {
+        return;
+    };
+    let Some((local_used, local_budget, _shared_used, _shared_budget)) = g.vram_info() else {
+        return;
+    };
+    let (idle_ms, target_bytes) = vram_keep(local_budget, local_used);
+    // Below 85% of local VRAM budget (`target_bytes == u64::MAX`), only drop textures idle for 10+ minutes.
+    let now = now_ms();
+    let watched: std::collections::HashSet<u64> =
+        CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    let mut evicted_addrs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut freed_bytes: u64 = 0;
+    {
+        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = guard.as_mut() else {
+            return;
+        };
+        let mut candidates: Vec<(u64, u64)> = all
+            .iter()
+            .filter_map(|(&addr, p)| {
+                // Keep small textures, watched CPU textures, and single-mip 2D textures (UI, fonts, loading screens,
+                // video planes) from short-timeout eviction; focus VRAM budget eviction on 3D mipmapped world textures.
+                if p.vram_bytes < (256 << 10)
+                    || watched.contains(&addr)
+                    || (p.mips <= 1 && p.slices <= 1 && idle_ms < 600_000)
+                {
+                    return None;
+                }
+                (now.saturating_sub(p.last_used_ms) >= idle_ms).then_some((p.last_used_ms, addr))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // Oldest unused textures first.
+        candidates.sort_unstable();
+        for (_, addr) in candidates {
+            if target_bytes != u64::MAX && freed_bytes >= target_bytes {
+                break;
+            }
+            if let Some(old) = all.remove(&addr) {
+                LIVE_COUNT.fetch_sub(1, Relaxed);
+                LIVE_BYTES.fetch_sub(old.vram_bytes, Relaxed);
+                EVICT_VRAM.fetch_add(1, Relaxed);
+                freed_bytes += old.vram_bytes;
+                unregister_pages(addr, &old.pages);
+                evicted_addrs.insert(addr);
+                dropped.push(old.texture);
+            }
+        }
+    }
+    if !evicted_addrs.is_empty() {
+        crate::descriptor::nullify_placed_addrs(&evicted_addrs);
+    }
+    if !dropped.is_empty() {
+        let keep = Keep(dropped);
+        crate::present::after_gpu(Box::new(move || drop(keep)));
+    }
+}
 /// Detile pool reuse hits, pool buffer allocations, and already-detiled mips skipped.
 pub static DETILE_POOL_HITS: AtomicU64 = AtomicU64::new(0);
 pub static DETILE_POOL_ALLOCS: AtomicU64 = AtomicU64::new(0);
@@ -219,6 +314,8 @@ struct Placed {
     detiled_from: u32,
     /// Sampled content hash of CPU-writable placed textures (video Y/UV, UI/fonts) so CPU updates re-detile.
     cpu_hash: u64,
+    /// Last timestamp (`now_ms()`) this texture was viewed or updated, for LRU VRAM budget eviction.
+    last_used_ms: u64,
 }
 
 /// Fast sampled hash (~64 qwords spread across `len` bytes) of CPU-readable title memory to detect CPU texture writes
@@ -747,11 +844,13 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
                 detiled_after: 0,
                 detiled_from: u32::MAX,
                 cpu_hash: 0,
+                last_used_ms: now_ms(),
             },
         );
         font_candidate(address, &d, layout_size_of(all.get(&address)));
     }
     let p = all.get_mut(&address).expect("made above");
+    p.last_used_ms = now_ms();
     if first >= p.mips {
         return false;
     }

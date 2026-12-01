@@ -250,15 +250,17 @@ pub struct XMem<H: Host> {
     ram_pool: Option<(BlockId, u64, u32, u32)>,
     ram_free: Vec<(BlockId, u64, u32)>,
     pub ram_pool_pages: u32,
-    /// Page heap used for pages first shown in reserved regions, and its next free tile.
+    /// Page heap used for pages first shown in reserved regions, its next free tile, and recycled tiles.
     page_heap: Option<(BlockId, u32, u32)>,
+    tile_free: Vec<(BlockId, u32)>,
     pub page_heap_tiles: u32,
     pub page_heap_cpu_view: bool,
     /// Whether `MirroredForGpu` regions get a reserved card buffer of mirror tiles (`Region::card`; local, default on,
     /// NOVA_MIRRORED_NO_CARD=1 turns it off).
     pub card_twins: bool,
-    /// CPU-mapped card heap of mirror tiles, its next free tile and size; and page → (PC address, block, tile).
+    /// CPU-mapped card heap of mirror tiles, its next free tile, recycled mirror tiles, and page → (PC address, block, tile).
     mirror_heap: Option<(BlockId, u32, u32)>,
+    mirror_free: Vec<(BlockId, u32)>,
     mirrors: HashMap<u64, (u64, BlockId, u32)>,
     /// CPU address → the physical page mapped there (CardMapped and PC memory regions).
     by_cpu: HashMap<u64, u64>,
@@ -286,10 +288,12 @@ impl<H: Host> XMem<H> {
             ram_free: Vec::new(),
             ram_pool_pages: 4096,
             page_heap: None,
+            tile_free: Vec::new(),
             page_heap_tiles: 4096,
             page_heap_cpu_view: false,
             card_twins: !mirrored_without_card(),
             mirror_heap: None,
+            mirror_free: Vec::new(),
             mirrors: HashMap::new(),
             by_cpu: HashMap::new(),
             by_gpu: HashMap::new(),
@@ -536,10 +540,19 @@ impl<H: Host> XMem<H> {
         for p in pages {
             if let Some(s) = self.pages.remove(p) {
                 self.freed.push(*p);
-                if let Storage::Ram { pool, slot, at } = s {
-                    self.ram_free.push((pool, at, slot));
+                match s {
+                    Storage::Ram { pool, slot, at } => {
+                        self.ram_free.push((pool, at, slot));
+                    }
+                    Storage::Tile { block, tile, .. } => {
+                        self.tile_free.push((block, tile));
+                    }
+                    Storage::Nowhere => {}
                 }
-                self.mirrors.remove(p);
+                if let Some((_, block, tile)) = self.mirrors.remove(p) {
+                    self.mirror_free.push((block, tile));
+                    self.report.mirrored_pages = self.report.mirrored_pages.saturating_sub(1);
+                }
                 self.dirty.remove(p);
             }
         }
@@ -574,8 +587,11 @@ impl<H: Host> XMem<H> {
         self.pages.get(&page).copied()
     }
 
-    /// A free tile of the page heap (made on first need).
+    /// A free tile of the page heap (recycled first, else made on first need).
     fn page_tile(&mut self) -> Result<(BlockId, u32), MemError> {
+        if let Some(t) = self.tile_free.pop() {
+            return Ok(t);
+        }
         match &mut self.page_heap {
             Some((b, next, total)) if *next < *total => {
                 *next += 1;
@@ -747,8 +763,11 @@ impl<H: Host> XMem<H> {
         }
     }
 
-    /// A free tile of the mirror heap (CPU-mapped card memory, made on first need).
+    /// A free tile of the mirror heap (recycled first, else CPU-mapped card memory made on first need).
     fn mirror_tile(&mut self) -> Result<(BlockId, u32), MemError> {
+        if let Some(t) = self.mirror_free.pop() {
+            return Ok(t);
+        }
         match &mut self.mirror_heap {
             Some((b, next, total)) if *next < *total => {
                 *next += 1;

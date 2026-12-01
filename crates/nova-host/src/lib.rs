@@ -361,6 +361,7 @@ fn status() {
                     live_mb = placed::live_stats().1,
                     evict_overlap = placed::EVICT_OVERLAP.load(Relaxed),
                     evict_unmap = placed::EVICT_UNMAP.load(Relaxed),
+                    evict_vram = placed::EVICT_VRAM.load(Relaxed),
                     detile_pool_hits = placed::DETILE_POOL_HITS.load(Relaxed),
                     detile_pool_allocs = placed::DETILE_POOL_ALLOCS.load(Relaxed),
                     detile_mips_skipped = placed::DETILE_MIPS_SKIPPED.load(Relaxed),

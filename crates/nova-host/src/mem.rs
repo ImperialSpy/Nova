@@ -240,6 +240,36 @@ impl CardHost {
             Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
         }
     }
+
+    fn l0_write_back() -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        }
+    }
+
+    /// Tries a `GPU_UPLOAD` (ReBAR/SAM) heap first, falling back to `CUSTOM / WRITE_BACK / L0` when the adapter or
+    /// BIOS does not support `D3D12_HEAP_TYPE_GPU_UPLOAD` (fixes `E_INVALIDARG 0x80070057` on AMD/NVIDIA without ReBAR).
+    fn gpu_upload_or_l0(&mut self, bytes: u64, cpu: bool) -> Result<HostBlock, HostError> {
+        match self.heap(bytes, D3D12_HEAP_TYPE_GPU_UPLOAD, cpu) {
+            Ok(b) => Ok(b),
+            Err(first_err) => {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "nova",
+                        mb = bytes >> 20,
+                        error = ?first_err,
+                        "nova memory: GPU_UPLOAD heap unavailable (ReBAR/SAM off?); falling back to CUSTOM/WRITE_BACK/L0"
+                    );
+                }
+                self.heap_with(bytes, Self::l0_write_back(), cpu)
+            }
+        }
+    }
 }
 
 impl Host for CardHost {
@@ -247,7 +277,7 @@ impl Host for CardHost {
         if all_ram() {
             return self.ram(None, bytes.next_multiple_of(TILE), low);
         }
-        self.heap(bytes, D3D12_HEAP_TYPE_GPU_UPLOAD, true)
+        self.gpu_upload_or_l0(bytes, true)
     }
 
     fn cpu_cached(&mut self, bytes: u64, low: bool) -> Result<HostBlock, HostError> {
@@ -255,16 +285,9 @@ impl Host for CardHost {
             return self.ram(None, bytes.next_multiple_of(TILE), low);
         }
         if std::env::var("NOVA_CACHED_ARENA").is_ok_and(|v| v == "0") {
-            return self.heap(bytes, D3D12_HEAP_TYPE_GPU_UPLOAD, true);
+            return self.gpu_upload_or_l0(bytes, true);
         }
-        let properties = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            CreationNodeMask: 1,
-            VisibleNodeMask: 1,
-        };
-        let b = self.heap_with(bytes, properties, true);
+        let b = self.heap_with(bytes, Self::l0_write_back(), true);
         tracing::warn!(target: "nova", mb = bytes >> 20, ok = b.is_ok(), "nova memory: a graphics placeholder in PC memory the GPU reads (CUSTOM, WRITE_BACK, L0)");
         b
     }
@@ -300,8 +323,16 @@ impl Host for CardHost {
         if cpu_view && all_ram() {
             return self.ram(None, u64::from(tiles) * TILE, false);
         }
-        let kind = if cpu_view { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT };
-        self.heap(u64::from(tiles) * TILE, kind, cpu_view)
+        let bytes = u64::from(tiles) * TILE;
+        if cpu_view {
+            static L0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *L0.get_or_init(|| std::env::var("NOVA_MIRRORS_L0").is_ok_and(|v| v == "1")) {
+                return self.heap_with(bytes, Self::l0_write_back(), true);
+            }
+            self.gpu_upload_or_l0(bytes, true)
+        } else {
+            self.heap(bytes, D3D12_HEAP_TYPE_DEFAULT, false)
+        }
     }
 
     fn ram(&mut self, at: Option<u64>, bytes: u64, _low: bool) -> Result<HostBlock, HostError> {

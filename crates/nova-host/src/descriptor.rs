@@ -2552,6 +2552,53 @@ pub fn written(title_handle: u64, v: &View) {
     });
 }
 
+/// Replaces any shadow/visible descriptor slots pointing to an evicted placed texture's title address with a safe
+/// null SRV so the GPU can never page-fault on a freed `ID3D12Resource`.
+pub fn nullify_placed_addrs(addrs: &std::collections::HashSet<u64>) {
+    if addrs.is_empty() {
+        return;
+    }
+    let Some(g) = gpu() else {
+        return;
+    };
+    let Some(null_slot) = null_srv_slot(&g.device) else {
+        return;
+    };
+    let mut dsts: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, D3D12_DESCRIPTOR_HEAP_TYPE)> = Vec::new();
+    with(|all| {
+        for h in all.values_mut() {
+            if h.kind != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || h.addrs.is_empty() {
+                continue;
+            }
+            let step = h.step as usize;
+            let has_vis = h.visible.is_some();
+            for (i, a) in h.addrs.iter_mut().enumerate() {
+                if *a != 0 && addrs.contains(a) {
+                    *a = 0;
+                    if let Some(k) = h.kinds.get_mut(i) {
+                        *k = 0;
+                    }
+                    let idx = i as u32;
+                    dsts.push((handle(h.shadow_start, h.step, idx), step, h.kind));
+                    if has_vis && idx < h.count {
+                        dsts.push((handle(h.visible_start, h.step, idx), step, h.kind));
+                    }
+                }
+            }
+            // Also clear any cached dynamic-ring relocations so evicted slots are not reused from the ring.
+            if has_vis {
+                h.dyn_ring.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+            }
+        }
+    });
+    // SAFETY: live descriptor heap slots and live CPU-only `null_slot`.
+    unsafe {
+        for (dst, _, kind) in dsts {
+            g.device.CopyDescriptorsSimple(1, dst, null_slot, kind);
+        }
+    }
+}
+
 /// The title copied `count` slots from `src` to `dst`.
 pub fn copied(dst: u64, src: u64, count: u32) {
     if !kind_on("copy") {

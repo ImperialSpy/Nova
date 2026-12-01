@@ -32,6 +32,7 @@ const TARGET_VIEWS: u32 = 16384;
 
 pub(crate) struct Gpu {
     factory: IDXGIFactory4,
+    adapter: Option<IDXGIAdapter3>,
     pub(crate) device: ID3D12Device,
     pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -158,6 +159,7 @@ impl Gpu {
                 }
             }
             let (adapter, name, _) = best.ok_or_else(windows::core::Error::empty)?;
+            let adapter3 = adapter.cast::<IDXGIAdapter3>().ok();
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -176,6 +178,7 @@ impl Gpu {
             let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
             Ok(Gpu {
                 factory,
+                adapter: adapter3,
                 device,
                 queue,
                 fence,
@@ -215,6 +218,19 @@ impl Gpu {
     pub(crate) fn done(&self) -> u64 {
         // SAFETY: our fence.
         unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Live DXGI video memory info `(local_used, local_budget, shared_used, shared_budget)` in bytes.
+    pub(crate) fn vram_info(&self) -> Option<(u64, u64, u64, u64)> {
+        let a = self.adapter.as_ref()?;
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: live IDXGIAdapter3, node 0.
+        unsafe {
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).ok()?;
+            let _ = a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared);
+        }
+        Some((local.CurrentUsage, local.Budget, shared.CurrentUsage, shared.Budget))
     }
 
     /// Blocks until the GPU reached `v` (a null event: D3D12 returns when it is there).
@@ -1997,6 +2013,10 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         let t_mir = std::time::Instant::now();
         crate::mem::refresh_cpu_mirrors();
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Check live DXGI VRAM budget periodically and evict idle placed textures before 8–12 GB cards spill into RAM.
+    if cur_frame % 15 == 0 {
+        crate::placed::evict_vram_budget();
     }
     // Refresh CPU-rewritten single-mip placed textures (Bink video planes, UI/glyph atlases) at frame end so
     // multi-buffered video frames stay strictly in order.
