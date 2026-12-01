@@ -310,13 +310,14 @@ fn full_hash(address: u64, len: u64) -> Option<u64> {
     if len < 8 || len > (64 << 20) || !nova_d3d12x::device::backend().cpu_reaches(address, len) {
         return None;
     }
+    let step = if crate::mem::gpu_address(address).is_some() && len > 65536 { 256 } else { 8 };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     // SAFETY: `cpu_reaches(address, len)` checked above.
     unsafe {
         let mut off = 0u64;
         while off + 8 <= len {
             h = (h ^ (address.wrapping_add(off) as *const u64).read_unaligned()).wrapping_mul(0x0000_0100_0000_01b3);
-            off += 8;
+            off += step;
         }
     }
     Some(h)
@@ -758,9 +759,14 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     // textures like Bink video planes / UI) the sampled content hash changed.
     let writes = WRITES.load(Relaxed);
     let ds_written = writes > p.detiled_after && last_write(&p.pages) > p.detiled_after;
-    let watchable = p.pages.is_empty() || (p.mips == 1 && p.slices == 1 && p.layout.size <= (8 << 20));
+    let watchable = p.pages.is_empty() || (p.mips == 1 && p.slices == 1 && p.layout.size <= (16 << 20));
     let cpu_now = if watchable { sample_hash(address, p.layout.size) } else { None };
-    if cpu_now.is_some() && p.mips == 1 && p.slices == 1 && p.layout.size <= (8 << 20) {
+    if cpu_now.is_some()
+        && p.mips == 1
+        && p.slices == 1
+        && p.layout.size <= (16 << 20)
+        && (crate::mem::gpu_address(address).is_none() || crate::mem::has_mirrored_page(&p.pages))
+    {
         let mut w = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner());
         if w.len() < 4096 && !w.contains(&address) {
             w.push(address);
@@ -940,7 +946,7 @@ pub fn alias_view(
     if address == 0 {
         return None;
     }
-    if !(2..=4).contains(&d.dimension) || (unordered && d.flags & 0x2 != 0) {
+    if !(2..=4).contains(&d.dimension) {
         if !quiet_miss {
             ALIASED[2].fetch_add(1, Relaxed);
         }
@@ -988,16 +994,24 @@ pub fn alias_view(
         D3D12_RESOURCE_DIMENSION_TEXTURE3D => dim_3d,
         _ => false,
     };
+    let mut out = t;
     // SAFETY (both): the first 40 bytes are the PC's description; a live texture and a slot of ours.
     unsafe {
         if unordered {
-            if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            let (uav_tex, uav_fmt) = if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+                (out.clone(), nova_d3d12x::format::linear(view_of(named, host)))
+            } else if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+                && let Some((f, plane)) = nova_d3d12x::format::depth_srv_of(host, named)
+                && let Some(c) = crate::twin::colour_for(device, &out, plane == 1)
+            {
+                (c, f)
+            } else {
                 ALIASED[2].fetch_add(1, Relaxed);
                 return None;
-            }
+            };
             let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC::default();
             std::ptr::copy_nonoverlapping(desc.as_ptr(), (&raw mut v).cast::<u8>(), 40);
-            v.Format = DXGI_FORMAT(nova_d3d12x::format::linear(view_of(named, host)) as i32);
+            v.Format = DXGI_FORMAT(uav_fmt as i32);
             let mips = u32::from(td.MipLevels.max(1));
             let ok = match dimension {
                 2 => {
@@ -1028,7 +1042,8 @@ pub fn alias_view(
                 ALIASED[2].fetch_add(1, Relaxed);
                 return None;
             }
-            device.CreateUnorderedAccessView(&t, None::<&ID3D12Resource>, Some(&raw const v), at);
+            device.CreateUnorderedAccessView(&uav_tex, None::<&ID3D12Resource>, Some(&raw const v), at);
+            out = uav_tex;
             ALIASED[1].fetch_add(1, Relaxed);
         } else {
             let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
@@ -1090,11 +1105,11 @@ pub fn alias_view(
                 ALIASED[2].fetch_add(1, Relaxed);
                 return None;
             }
-            device.CreateShaderResourceView(&t, Some(&raw const v), at);
+            device.CreateShaderResourceView(&out, Some(&raw const v), at);
             ALIASED[0].fetch_add(1, Relaxed);
         }
     }
-    Some(t)
+    Some(out)
 }
 
 // ---------- detiling ----------
@@ -1163,6 +1178,8 @@ struct Job {
     tables: Vec<u32>,
     subs: Vec<Sub>,
     staging: u64,
+    /// Physical pages backing `source` (used to sync CPU-RAM mirrors right before GPU detile).
+    pages: Vec<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1548,7 +1565,7 @@ fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
     }
     {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let job = Job { texture: p.texture.clone(), source, tables, subs, staging };
+        let job = Job { texture: p.texture.clone(), source, tables, subs, staging, pages: p.pages.clone() };
         // Dedupe: if this host texture is already queued for this submission, replace it instead of detiling twice.
         if let Some(existing) = pending.iter_mut().find(|j| j.texture.as_raw() == job.texture.as_raw()) {
             *existing = job;
@@ -1755,6 +1772,13 @@ pub fn record() -> Option<Detiles> {
         let n = n.min(p.len());
         p.drain(..n).collect::<Vec<_>>()
     };
+    // Sync any CPU-RAM mirrored pages backing the queued detiles immediately before recording the GPU detile list,
+    // so multi-buffered 4K video planes and dynamic UI textures never detile stale mirror tiles.
+    for j in &jobs {
+        if !j.pages.is_empty() {
+            crate::mem::refresh_mirrors_for_pages(&j.pages);
+        }
+    }
     let g = gpu()?;
     let pass = pass()?;
     let done = g.done();

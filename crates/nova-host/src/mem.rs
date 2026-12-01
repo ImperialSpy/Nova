@@ -620,6 +620,24 @@ pub fn mirrored_page_count() -> u64 {
         .map_or(0, |x| x.report.mirrored_pages)
 }
 
+/// Targeted O(`pages.len()`) refresh of mirrored pages for a texture about to be detiled, so CPU-decoded video
+/// planes and UI atlases in mirrored PC-RAM always reach their GPU mirror tiles in the exact frame they are drawn.
+pub fn refresh_mirrors_for_pages(pages: &[u64]) -> u64 {
+    if mirrors_mode() == 0 || pages.is_empty() {
+        return 0;
+    }
+    let n = with(|x| x.refresh_mirrors_for_pages(pages));
+    if n > 0 {
+        MIRROR_CPU.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    n
+}
+
+/// Whether any page in `pages` is backed by a CPU-cached PC-RAM mirror (vs uncached WC VRAM).
+pub fn has_mirrored_page(pages: &[u64]) -> bool {
+    !pages.is_empty() && with_read(|x| x.has_mirrored_page(pages))
+}
+
 /// Periodic / per-frame scan of all mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
 /// Bink video planes) that bypassed `write_physical`. Also marks changed pages dirty for `placed.rs` texture detiles.
 pub fn refresh_cpu_mirrors() -> u64 {

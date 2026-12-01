@@ -815,6 +815,29 @@ impl<H: Host> XMem<H> {
         due.into_iter().map(|(p, ..)| p).collect()
     }
 
+    /// Refreshes only the mirrored pages in `pages` (if present in `self.mirrors`), copying each page's current
+    /// CPU RAM contents to its card mirror tile immediately. O(`pages.len()`).
+    pub fn refresh_mirrors_for_pages(&mut self, pages: &[u64]) -> u64 {
+        if self.mirrors.is_empty() || pages.is_empty() {
+            return 0;
+        }
+        let mut count = 0u64;
+        for &page in pages {
+            if let Some(&(at, block, tile)) = self.mirrors.get(&page) {
+                self.dirty.remove(&page);
+                self.host.copy_to_tile(block, tile, at);
+                count += 1;
+            }
+        }
+        self.report.mirror_refreshes += count;
+        count
+    }
+
+    /// Whether any page in `pages` is backed by a CPU-RAM mirror (`MirroredForGpu`).
+    pub fn has_mirrored_page(&self, pages: &[u64]) -> bool {
+        !self.mirrors.is_empty() && pages.iter().any(|p| self.mirrors.contains_key(p))
+    }
+
     /// Where the CPU sees physical page `page`, giving it storage (a tile of the page heap) if it has none yet.
     /// `NotOnCard` for a page whose card tile the CPU does not map (a page heap made without a CPU view).
     pub fn page_cpu(&mut self, page: u64) -> Result<u64, MemError> {
