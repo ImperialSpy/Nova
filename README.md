@@ -260,6 +260,10 @@ Nova is licensed under the GNU General Public License v3.0 or later (see `LICENS
   descriptions, the read-only depth view state, the console topology mapping, the rectangle-list geometry stage, the
   descriptor tag idea for descriptors titles copy themselves, and the root signature and binding model of translated
   shaders.
+- **Victory-Kryogenik** (https://codeberg.org/Kryogenik/Victory-Kryogenik), GPL-3.0-or-later, and **Neptune**
+  (upstream commit `25fbf69`): `VICTORY_NAN_GUARD` (clamping NaN/Inf on pixel shader float colour exports) and the D1
+  `VICTORY_NAN_GUARD_STORES` guard for typed image and buffer stores, ported into `victory-shader`, as well as shader
+  and VRAM diagnostics.
 - **xcl** (https://github.com/xcl-dev/xcl), GPL-3.0-or-later, including the fork at https://github.com/dudenudem/xcl:
   the idea of keeping compiled pipelines on disk and preparing the pipelines a title used in earlier runs.
 - AMD's address library (addrlib, MIT), through `victory-formats`.
