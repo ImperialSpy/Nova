@@ -120,10 +120,11 @@ pub fn evict_vram_budget() {
         if candidates.is_empty() {
             return;
         }
-        // Oldest unused textures first.
+        // Oldest unused textures first (cap per sweep so we drain smoothly without long stalls).
         candidates.sort_unstable();
+        let cap_bytes = if target_bytes == u64::MAX { 256 << 20 } else { target_bytes.min(512 << 20) };
         for (_, addr) in candidates {
-            if target_bytes != u64::MAX && freed_bytes >= target_bytes {
+            if freed_bytes >= cap_bytes || dropped.len() >= 512 {
                 break;
             }
             if let Some(old) = all.remove(&addr) {
@@ -138,6 +139,8 @@ pub fn evict_vram_budget() {
         }
     }
     if !evicted_addrs.is_empty() {
+        // Wait for in-flight GPU work before overwriting live shader-visible descriptor heap slots with null SRVs.
+        g.wait_for(g.submitted());
         crate::descriptor::nullify_placed_addrs(&evicted_addrs);
     }
     if !dropped.is_empty() {

@@ -172,9 +172,9 @@ fn configure() {
                 .is_ok()
         };
         const TWINS: u32 = 1 << 21;
-        let (views, twins) = if fits(2 * TWINS) {
-            (TWINS, TWINS)
-        } else if fits(TWINS) {
+        // `descriptor.rs` does not populate a second raw-twin half yet, so keep `twins = 0` (never tell
+        // `victory-shader` to read from `2^21 + i` past the end of the visible heap on AMD).
+        let (views, twins) = if fits(TWINS) {
             (TWINS, 0)
         } else {
             (1_000_000, 0)

@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 use crate::present::gpu;
+use crate::states::FastMap;
 
 /// Views made, null views (nothing the host can show yet), placed views left null, console samplers left as the
 /// default, writes and copies outside the host heap's slots, heaps mirrored.
@@ -61,7 +62,7 @@ struct DynRing {
     next: u32,
     quarter: u32,
     marks: [u64; 4],
-    cache: HashMap<(u32, u32), (u32, u64)>,
+    cache: FastMap<(u32, u32), (u32, u64)>,
 }
 
 pub struct HostHeap {
@@ -88,13 +89,13 @@ pub struct HostHeap {
     sources: Vec<(u64, u32)>,
     /// Slots holding a view copied into one of our rings (unaligned CBV, aligned GPU buffer, or persistent CPU buffer):
     /// refreshed when a draw reads the slot (`refresh_constants`).
-    cbs: HashMap<u32, RingRefresh>,
+    cbs: FastMap<u32, RingRefresh>,
     /// Dense 1-bit-per-slot presence mask for `cbs` so `prepare_table`/`relocate_table` scan 64 slots per cycle
     /// instead of doing SipHash lookups on empty slots.
     cbs_bits: Vec<u64>,
     /// Slots holding a host-rendered texture view `(texture, is_uav)`, so `draw.rs` transitions G-Buffer/depth/UAV
     /// textures out of `RENDER_TARGET` / `DEPTH_WRITE` / `COMMON` before shaders read or write them.
-    textures: HashMap<u32, (ID3D12Resource, bool)>,
+    textures: FastMap<u32, (ID3D12Resource, bool)>,
     /// Dense 1-bit-per-slot presence mask for `textures`.
     tex_bits: Vec<u64>,
     /// The title heap's memory (slot 0's handle) and its slot size.
@@ -124,16 +125,16 @@ pub static RELOCATED: AtomicU64 = AtomicU64::new(0);
 unsafe impl Send for HostHeap {}
 unsafe impl Sync for HostHeap {}
 
-static HEAPS: RwLock<Option<HashMap<usize, HostHeap>>> = RwLock::new(None);
+static HEAPS: RwLock<Option<FastMap<usize, HostHeap>>> = RwLock::new(None);
 
 /// The device went after a view: no more views.
 static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn with<T>(f: impl FnOnce(&mut HashMap<usize, HostHeap>) -> T) -> T {
-    f(HEAPS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+fn with<T>(f: impl FnOnce(&mut FastMap<usize, HostHeap>) -> T) -> T {
+    f(HEAPS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(FastMap::default))
 }
 
-fn with_read<T>(f: impl FnOnce(&HashMap<usize, HostHeap>) -> T) -> T {
+fn with_read<T>(f: impl FnOnce(&FastMap<usize, HostHeap>) -> T) -> T {
     {
         let g = HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = g.as_ref() {
@@ -1095,7 +1096,7 @@ pub fn ensure_bindless(heap: This) {
 /// checking `hint` first (95%+ hit rate on the same heap), avoiding `nova_d3d12x::heap::HEAPS.read()` per slot!
 #[inline]
 fn locate_in_all<'a>(
-    all: &'a HashMap<usize, HostHeap>,
+    all: &'a FastMap<usize, HostHeap>,
     src: u64,
     hint: Option<&'a HostHeap>,
 ) -> Option<(&'a HostHeap, u32)> {
@@ -1461,9 +1462,9 @@ pub fn made(heap: This) {
         let bit_words = ((shadow_count as usize) + 63) / 64;
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
-            cbs: HashMap::new(),
+            cbs: FastMap::default(),
             cbs_bits: vec![0; bit_words],
-            textures: HashMap::new(),
+            textures: FastMap::default(),
             tex_bits: vec![0; bit_words],
             title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
             title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
@@ -1482,7 +1483,7 @@ pub fn made(heap: This) {
             visible,
             dyn_base,
             dyn_len,
-            dyn_ring: Mutex::new(DynRing { next: 0, quarter: 0, marks: [0; 4], cache: HashMap::new() }),
+            dyn_ring: Mutex::new(DynRing { next: 0, quarter: 0, marks: [0; 4], cache: FastMap::default() }),
         };
         COUNTS[5].fetch_add(1, Relaxed);
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
@@ -2610,6 +2611,54 @@ pub fn copied(dst: u64, src: u64, count: u32) {
     let (Some((dh, di)), Some((sh, si))) = (locate(dst), locate(src)) else {
         return;
     };
+    // Zero-alloc fast path for single-slot copies (the most frequent case).
+    if count == 1 {
+        let Some((d_shadow, s_shadow, d_vis, kind, word, kind_b, addr, cb, tex)) = with_read(|all| {
+            let (d, s) = (all.get(&(dh as usize))?, all.get(&(sh as usize))?);
+            if d.kind != s.kind {
+                return None;
+            }
+            if di >= d.shadow_count || si >= s.shadow_count {
+                COUNTS[4].fetch_add(1, Relaxed);
+                return None;
+            }
+            let d_shadow = handle(d.shadow_start, d.step, di);
+            let s_shadow = handle(s.shadow_start, s.step, si);
+            let d_vis = (d.visible.is_some() && di < d.count).then(|| handle(d.visible_start, d.step, di));
+            let word = s.strides.get(si as usize).copied().unwrap_or(0);
+            let kind_b = s.kinds.get(si as usize).copied().unwrap_or(0);
+            let addr = s.addrs.get(si as usize).copied().unwrap_or(0);
+            let cb = if s.has_cb(si) { s.cbs.get(&si).copied() } else { None };
+            let tex = if s.has_tex(si) { s.textures.get(&si).cloned() } else { None };
+            Some((d_shadow, s_shadow, d_vis, d.kind, word, kind_b, addr, cb, tex))
+        }) else {
+            return;
+        };
+        // SAFETY: live shadow/visible heap slots.
+        unsafe {
+            g.device.CopyDescriptorsSimple(1, d_shadow, s_shadow, kind);
+            if let Some(vis_dst) = d_vis {
+                g.device.CopyDescriptorsSimple(1, vis_dst, d_shadow, kind);
+            }
+        }
+        if crate::placed::slot_traced(di) {
+            crate::placed::trace_address(di, addr);
+        }
+        with(|all| {
+            if let Some(dm) = all.get_mut(&(dh as usize)) {
+                dm.set_stride(di, word);
+                if let Some(e) = dm.kinds.get_mut(di as usize) {
+                    *e = kind_b;
+                }
+                if let Some(e) = dm.addrs.get_mut(di as usize) {
+                    *e = addr;
+                }
+                dm.set_cb(di, cb);
+                dm.set_tex(di, tex);
+            }
+        });
+        return;
+    }
     // Read handles and source metadata under `HEAPS.read()`, run D3D12 `CopyDescriptorsSimple` OUTSIDE the lock,
     // and only take `HEAPS.write()` briefly to update destination metadata!
     let Some((d_shadow, s_shadow, d_vis, kind, n, vis_n, words, kinds, addrs, cbs, texs)) = with_read(|all| {

@@ -2014,9 +2014,15 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         crate::mem::refresh_cpu_mirrors();
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    // Check live DXGI VRAM budget periodically and evict idle placed textures before 8–12 GB cards spill into RAM.
+    // Check live DXGI VRAM budget periodically during active 3D gameplay (skip menus/loading screens with few draws
+    // so loading artwork isn't evicted while the world streams in behind it).
     if cur_frame % 15 == 0 {
-        crate::placed::evict_vram_budget();
+        static PREV_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let cur_draws = crate::draw::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed);
+        let prev = PREV_DRAWS.swap(cur_draws, std::sync::atomic::Ordering::Relaxed);
+        if cur_draws.saturating_sub(prev) >= 200 {
+            crate::placed::evict_vram_budget();
+        }
     }
     // Refresh CPU-rewritten single-mip placed textures (Bink video planes, UI/glyph atlases) at frame end so
     // multi-buffered video frames stay strictly in order.
