@@ -1558,8 +1558,40 @@ fn needs_missing_dsv(l: &NovaList) -> bool {
     l.draw.depth.is_none() && l.draw.pipeline_has_depth
 }
 
+/// NOVA_PSO_WAIT=1: a draw whose host pipeline is still being made waits for it (up to 2 s; one that never came is
+/// not waited for again) instead of being left out. Work done once and kept, like glyphs drawn into a font cache,
+/// is otherwise lost for the session when its pipeline was not ready the one time it ran.
+fn ready_or_wait<'a>(p: This) -> Option<&'a crate::pso::HostPipeline> {
+    if let Some(hp) = crate::pso::ready(p) {
+        return Some(hp);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NOVA_PSO_WAIT").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    static GAVE_UP: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+    if GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.contains(&(p as usize))) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if let Some(hp) = crate::pso::ready(p) {
+            WAITED[0].fetch_add(1, Relaxed);
+            WAITED[1].fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+            return Some(hp);
+        }
+    }
+    WAITED[2].fetch_add(1, Relaxed);
+    GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p as usize);
+    None
+}
+
+/// [draws that waited for their pipeline and got it, ms waited, pipelines given up on].
+pub static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 fn bind(l: &mut NovaList, compute: bool) -> bool {
-    let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
+    let Some(hp) = ready_or_wait(l.draw.pipeline as This) else {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
     };
@@ -1576,7 +1608,7 @@ fn bind(l: &mut NovaList, compute: bool) -> bool {
 }
 
 fn bind_mesh(l: &mut NovaList) -> bool {
-    let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
+    let Some(hp) = ready_or_wait(l.draw.pipeline as This) else {
         COUNTS[1].fetch_add(1, Relaxed);
         return false;
     };
