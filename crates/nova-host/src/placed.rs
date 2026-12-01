@@ -954,6 +954,9 @@ fn ring() -> Option<&'static (ID3D12Resource, u64)> {
 /// The ring's first part keeps one slice per constant buffer of a view (title address, size) for as long as the ring
 /// holds out, so the view made once keeps pointing at it; the rest takes root constant buffers, a slice per draw.
 const PERSISTENT: u64 = 192 << 20;
+/// Times the transient constant copies wrapped (copied in submission order on the queue, so a wrap within one
+/// submission is what can give two draws the same bytes).
+pub static CB_RING_WRAPS: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_NEXT: AtomicU64 = AtomicU64::new(PERSISTENT);
 static SLICES: RwLock<Option<HashMap<(u64, u64), u64>>> = RwLock::new(None);
 /// Ring offsets whose copy is already queued for the next submission (one copy each a submission).
@@ -984,7 +987,14 @@ pub fn root_constant_copy(address: u64, size: u32) -> Option<u64> {
 const CPU_RING: u64 = 128 << 20;
 const CPU_PERSISTENT: u64 = 64 << 20;
 static CPU_PERSIST_NEXT: AtomicU64 = AtomicU64::new(0);
-static CPU_RING_NEXT: AtomicU64 = AtomicU64::new(CPU_PERSISTENT);
+/// The transient part: the next offset, the quarter last written in, and per quarter the fence value the GPU must
+/// pass before it is written again (descriptor.rs `dyn_ring`'s scheme). Without the marks the ring wrapped with no
+/// check, and the CPU wrote vertex, index and root view copies over ones lists still waiting on the GPU read.
+static CPU_TRANSIENT: Mutex<(u64, u64, [u64; 4])> = Mutex::new((CPU_PERSISTENT, 0, [0; 4]));
+/// Transient `CPU_RING` bytes taken, times it wrapped, and copies that waited for the GPU to pass a quarter first.
+pub static CPU_RING_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static CPU_RING_WRAPS: AtomicU64 = AtomicU64::new(0);
+pub static CPU_RING_WAITS: AtomicU64 = AtomicU64::new(0);
 static CPU_SLICES: Mutex<Option<HashMap<(u64, u32), u64>>> = Mutex::new(None);
 /// Persistent `CPU_RING` offsets already refreshed in the current submission (dedupes per-draw `memcpy`).
 static CPU_QUEUED: RwLock<Option<std::collections::HashSet<u64>>> = RwLock::new(None);
@@ -1017,16 +1027,36 @@ pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Res
         return None;
     }
     let (res, base, ptr) = cpu_ring()?;
+    let g = gpu()?;
     let align = align.max(16);
     let step = u64::from(size).next_multiple_of(align);
-    let off = loop {
-        let cur = CPU_RING_NEXT.load(Relaxed);
-        let aligned = cur.next_multiple_of(align);
-        let start = if aligned + step > CPU_RING { CPU_PERSISTENT.next_multiple_of(align) } else { aligned };
-        if CPU_RING_NEXT.compare_exchange(cur, start + step, Relaxed, Relaxed).is_ok() {
-            break start;
+    let quarter = (CPU_RING - CPU_PERSISTENT) / 4;
+    let (off, need) = {
+        let mut r = CPU_TRANSIENT.lock().unwrap_or_else(|e| e.into_inner());
+        let aligned = r.0.next_multiple_of(align);
+        let start = if aligned + step > CPU_RING {
+            CPU_RING_WRAPS.fetch_add(1, Relaxed);
+            CPU_PERSISTENT.next_multiple_of(align)
+        } else {
+            aligned
+        };
+        r.0 = start + step;
+        // Each quarter this copy enters: mark the one two behind with what is submitted now, and take its own mark.
+        let mut need = 0;
+        for q in (start - CPU_PERSISTENT) / quarter..=((start + step - 1 - CPU_PERSISTENT) / quarter).min(3) {
+            if q != r.1 {
+                r.2[((q + 2) % 4) as usize] = g.submitted();
+                need = need.max(std::mem::take(&mut r.2[q as usize]));
+                r.1 = q;
+            }
         }
+        (start, need)
     };
+    CPU_RING_BYTES.fetch_add(step, Relaxed);
+    if need > g.done() {
+        CPU_RING_WAITS.fetch_add(1, Relaxed);
+        g.wait_for(need);
+    }
     // SAFETY: `cpu_reaches(address, size)` checked above; `[off..off + size]` is inside our persistently mapped upload ring.
     unsafe {
         std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
@@ -1170,6 +1200,9 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
             let aligned = cur.next_multiple_of(align);
             let start = if aligned + size > RING { PERSISTENT.next_multiple_of(align) } else { aligned };
             if TRANSIENT_NEXT.compare_exchange(cur, start + size, Relaxed, Relaxed).is_ok() {
+                if start != aligned {
+                    CB_RING_WRAPS.fetch_add(1, Relaxed);
+                }
                 break start;
             }
         }
