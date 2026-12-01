@@ -655,8 +655,9 @@ fn rendered_at(address: u64, d: &ResourceDesc) -> Option<ID3D12Resource> {
     for r in candidates {
         // SAFETY: a live resource of ours (removed from the map when it goes).
         let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
-        if rd.flags & 0x7 != 0
-            && rd.dimension == d.dimension
+        // (No flags test: the title's own resource descriptions do not carry D3D12's render target / depth / UAV
+        // bits where Nova reads them, and with the test no placed view found its host texture, run-20261201-025905.)
+        if rd.dimension == d.dimension
             && rd.width == d.width
             && rd.height == d.height
             && family(nova_d3d12x::format::pc_format(rd.format)) == want_fam
