@@ -699,6 +699,7 @@ impl HostList for NovaList {
         }
         self.work = false;
         self.closed_ok = false;
+        crate::twin::list_reset(self);
         self.draw = Default::default();
         self.marks.clear();
         self.times.clear();

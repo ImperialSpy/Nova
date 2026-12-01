@@ -197,8 +197,10 @@ struct Replay {
     targets: Option<(Vec<Option<TargetRecord>>, Option<TargetRecord>)>,
 }
 
+/// The title's fixed-function state is noted always: a cut (queue waits) and a pass of ours in the title's list
+/// (twin.rs `publish`) both set it again.
 fn replay_on() -> bool {
-    nova_d3d12x::queue::waits_on()
+    true
 }
 
 /// Notes the fixed-function state `c` sets (for `after_cut`).
@@ -282,6 +284,37 @@ pub fn after_cut(l: &mut NovaList) {
     l.draw.replay = r;
 }
 
+/// After a pass of ours recorded in the title's list (twin.rs `publish`): the pipeline, root signature, heaps and
+/// tables are set again by the next draw's `set_common`; the topology, viewports, scissors and targets here.
+fn after_pass(l: &mut NovaList) {
+    l.draw.set_pipeline = 0;
+    l.draw.set_heaps = [0, 0];
+    l.draw.uav_clean = false;
+    l.draw.roots[0].clear_table_cache();
+    l.draw.roots[1].clear_table_cache();
+    if !l.open {
+        return;
+    }
+    let r = std::mem::take(&mut l.draw.replay);
+    // SAFETY (all): an open list.
+    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(l.draw.topology) as i32)) };
+    if let Some(v) = &r.viewports {
+        viewports(l, v);
+    }
+    if let Some(v) = &r.scissors {
+        scissors(l, v);
+    }
+    if let Some((targets, depth)) = &r.targets {
+        set_targets(l, targets, *depth);
+    } else {
+        // SAFETY: an open list; no targets, as the title had set none.
+        unsafe { l.list.OMSetRenderTargets(0, None, false, None) };
+        l.draw.colour.clear();
+        l.draw.depth = None;
+    }
+    l.draw.replay = r;
+}
+
 fn direct_mesh_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("NOVA_DIRECT_MESH").is_ok_and(|v| v == "0"))
@@ -350,7 +383,7 @@ pub fn zeros_va() -> Option<u64> {
 }
 
 /// A depth view ring of ours.
-fn dsv_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+pub(crate) fn dsv_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     static RING: OnceLock<Option<(ID3D12DescriptorHeap, usize, u32)>> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     const N: u32 = 4096;
@@ -426,6 +459,27 @@ fn dsv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Res
         needed |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
     }
     let state = if desc.Flags.0 & needed == needed { D3D12_RESOURCE_STATE_DEPTH_READ } else { D3D12_RESOURCE_STATE_DEPTH_WRITE };
+    // NOVA_DEPTH_VIEWS=1 (local diagnostic): each distinct depth view the title binds, once: its record and the view made.
+    static VIEWS_ON: OnceLock<bool> = OnceLock::new();
+    if *VIEWS_ON.get_or_init(|| std::env::var("NOVA_DEPTH_VIEWS").is_ok_and(|v| v == "1")) {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(usize, u32, [u32; 6])>>> = std::sync::Mutex::new(None);
+        let key = (view.resource as usize, view.described, view.desc);
+        let new = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key);
+        if new {
+            tracing::warn!(
+                target: "nova",
+                resource = format_args!("{:#x}", view.resource),
+                size = format_args!("{}x{} f{}", td.Width, td.Height, td.Format.0),
+                described = view.described,
+                record = ?view.desc,
+                format = desc.Format.0,
+                dimension = desc.ViewDimension.0,
+                flags = desc.Flags.0,
+                state = state.0,
+                "nova depth view"
+            );
+        }
+    }
     let slot = dsv_slot()?;
     // SAFETY: a live texture, a slot of ours, a desc naming a depth format.
     unsafe { g.device.CreateDepthStencilView(&t, Some(&raw const desc), slot) };
@@ -467,6 +521,10 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
     ) {
         litwatch::after_draw(l, c);
         snap::after(l);
+    }
+    // Depth-stencil twins this command wrote (twin.rs): into their textures now, then the title's state again.
+    if crate::twin::publish(l) {
+        after_pass(l);
     }
 }
 

@@ -18,7 +18,7 @@ use nova_d3d12x::object::This;
 use nova_d3d12x::resource::Resource;
 use nova_d3d12x::view::View;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 use crate::present::gpu;
 
@@ -1752,14 +1752,27 @@ fn make(
                         false
                     }
                     Behind::Texture(t) => {
-                        // A depth texture the title also writes as unordered access: its views name the colour twin.
+                        // A depth texture the title also writes as unordered access: its views name the colour twin. Of a
+                        // depth-stencil texture, a view of plane 1 or in a stencil format (X32_TYPELESS_G8X24_UINT 22,
+                        // X24_TYPELESS_G8_UINT 47) names its stencil plane's twin, any other its depth plane's (twin.rs).
+                        let plane = match d.ViewDimension {
+                            D3D12_UAV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.PlaneSlice,
+                            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.PlaneSlice,
+                            _ => 0,
+                        };
+                        let stencil = plane == 1 || matches!(d.Format.0, 22 | 47);
                         if !crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
                             && crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-                            && let Some(c) = crate::twin::colour_for(device, &t)
+                            && let Some(c) = crate::twin::colour_for(device, &t, stencil)
                         {
-                            // The twin's colour format (R16_UNORM, R32_FLOAT): `view_format` takes neither for a typeless depth
-                            // family, and a typeless unordered access view removes the device.
-                            let colour = nova_d3d12x::format::depth_srv_of(c.GetDesc().Format.0 as u32, d.Format.0 as u32).map(|(f, _)| f);
+                            depth_uav_seen(&t, &d, plane, &c);
+                            // The twin's colour format (R16_UNORM, R32_FLOAT; R8_UINT for a stencil plane's twin):
+                            // `view_format` takes none for a typeless depth family, and a typeless unordered access view
+                            // removes the device.
+                            let colour = match c.GetDesc().Format {
+                                DXGI_FORMAT_R8_TYPELESS => Some(62),
+                                f => nova_d3d12x::format::depth_srv_of(f.0 as u32, d.Format.0 as u32).map(|(f, _)| f),
+                            };
                             match (tex_uav(&c, desc.is_some().then_some(&d)).or_else(|| whole_uav(&c, DXGI_FORMAT(0))), colour) {
                                 (Some(mut w), Some(f)) => {
                                     w.Format = DXGI_FORMAT(f as i32);
@@ -2169,6 +2182,18 @@ fn tex_srv(t: &ID3D12Resource, title: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) 
 /// Builds a host UAV description for a GPU-rendered texture `t`, preserving `MipSlice`, `FirstArraySlice`,
 /// `ArraySize`, `FirstWSlice`, and `WSize` so mip-chain compute passes (Hi-Z, exposure, bloom, screen probes) write to
 /// the exact mip/slice requested instead of overwriting mip 0.
+/// The first unordered access views of each depth texture with a twin, logged once each (texture, view format,
+/// plane): which planes the title's shaders write, and as what.
+fn depth_uav_seen(t: &ID3D12Resource, d: &D3D12_UNORDERED_ACCESS_VIEW_DESC, plane: u32, twin: &ID3D12Resource) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(usize, i32, u32)>>> = std::sync::Mutex::new(None);
+    let key = (windows::core::Interface::as_raw(t) as usize, d.Format.0, plane);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key) {
+        // SAFETY: live textures.
+        let (td, cd) = unsafe { (t.GetDesc(), twin.GetDesc()) };
+        tracing::warn!(target: "nova", size = format_args!("{}x{} f{}", td.Width, td.Height, td.Format.0), view_format = d.Format.0, dimension = d.ViewDimension.0, plane, twin_format = cd.Format.0, "nova twins: an unordered access view of a depth texture");
+    }
+}
+
 fn tex_uav(t: &ID3D12Resource, title: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
     let Some(src) = title else {
         return whole_uav(t, DXGI_FORMAT(0));

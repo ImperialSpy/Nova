@@ -225,6 +225,22 @@ pub(super) fn bound(l: &NovaList, hp: &crate::pso::HostPipeline, compute: bool) 
     for (i, t) in l.draw.colour.iter().enumerate() {
         probe_texture(format!("{} target {i}", short_name(&name)), t);
     }
+    // The depth target, the state it is in, and the pipeline's depth test (enable, write mask, func, format).
+    let depth = l.draw.depth.as_ref().map_or_else(
+        || "none".to_string(),
+        |t| {
+            probe_texture(format!("{} depth", short_name(&name)), t);
+            // SAFETY: a live host texture.
+            let d = unsafe { t.GetDesc() };
+            format!("{}x{} f{} state {:#x}", d.Width, d.Height, d.Format.0, l.draw.depth_state.0)
+        },
+    );
+    let depth_test = nova_d3d12x::pipeline::pipeline(l.draw.pipeline as This)
+        .and_then(|pp| pp.graphics.as_ref())
+        .map_or_else(String::new, |g| {
+            let w = |k: usize| g.depth_stencil.get(4 * k..4 * k + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            format!("on {} write {} func {} format {}", w(0), w(1), w(2), g.depth_format)
+        });
     let vp = l.draw.last_viewport.map(|v| format!("{:?}", v)).unwrap_or_default();
     let targets: Vec<String> = l
         .draw
@@ -245,6 +261,8 @@ pub(super) fn bound(l: &NovaList, hp: &crate::pso::HostPipeline, compute: bool) 
         index = ?l.draw.index.map(|i| (format!("{:#x}", i.address), i.size, i.format)),
         viewport = %vp,
         targets = ?targets,
+        depth = %depth,
+        depth_test = %depth_test,
         stages = %out.join(" | "),
         "nova dump"
     );
