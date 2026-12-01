@@ -2476,9 +2476,11 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
                     } else {
                         let want_tex = table_want_tex[s];
-                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, |tex, is_uav| {
+                        let mut placed_uses = std::mem::take(&mut l.placed_uses);
+                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, |tex, is_uav| {
                             transition_tex(l, tex, is_uav);
                         });
+                        l.placed_uses = placed_uses;
                         relocated[s] = res;
                         l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
                         if let Some(new_slot) = res {
@@ -2511,9 +2513,11 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 let do_ensure = relocated[s].is_none();
                 if do_ensure || want_textures {
                     reloc_texs.clear();
-                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, |tex, is_uav| {
+                    let mut placed_uses = std::mem::take(&mut l.placed_uses);
+                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, &mut placed_uses, |tex, is_uav| {
                         transition_tex(l, tex, is_uav);
                     });
+                    l.placed_uses = placed_uses;
                 }
                 l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_textures || (ph == handle && ptex));
             }
@@ -2539,7 +2543,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     .unwrap_or(0);
                 let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
                 if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
-                    crate::descriptor::ensure(heap, index.wrapping_add(byte / 32), 1);
+                    let slot = index.wrapping_add(byte / 32);
+                    crate::descriptor::ensure(heap, slot, 1);
+                    crate::descriptor::collect_placed_slot(heap, slot, &mut l.placed_uses);
                     INDEXED_VIEWS.fetch_add(1, Relaxed);
                 }
             }

@@ -37,6 +37,9 @@ enum RingRefresh {
     Cb(u64, u32),
     AlignedBuf(u64, u32, u64),
     CpuBuf(u64, u32, u64),
+    /// Dynamic placed texture (`mips == 1, slices == 1, <= 16 MiB`): recorded on the consuming command list piece
+    /// and checked for CPU-RAM / mirror currency immediately before GPU submission (`placed::record_for_submit`).
+    PlacedTex(u64),
 }
 
 impl RingRefresh {
@@ -44,15 +47,29 @@ impl RingRefresh {
         match self {
             RingRefresh::Cb(address, size) => {
                 crate::placed::constant_copy(address, size);
+                REFRESHED.fetch_add(1, Relaxed);
             }
             RingRefresh::AlignedBuf(address, size, align) => {
                 crate::placed::aligned_buffer_copy(address, size, align);
+                REFRESHED.fetch_add(1, Relaxed);
             }
             RingRefresh::CpuBuf(address, size, ring_off) => {
                 crate::placed::refresh_cpu_copy(address, size, ring_off);
+                REFRESHED.fetch_add(1, Relaxed);
             }
+            RingRefresh::PlacedTex(_) => {}
         }
-        REFRESHED.fetch_add(1, Relaxed);
+    }
+
+    fn run_or_record(self, placed: &mut Vec<u64>) {
+        match self {
+            RingRefresh::PlacedTex(address) => {
+                if !placed.contains(&address) {
+                    placed.push(address);
+                }
+            }
+            other => other.run(),
+        }
     }
 }
 
@@ -785,6 +802,7 @@ pub fn prepare_table(
     do_ensure: bool,
     want_textures: bool,
     texs: &mut Vec<(ID3D12Resource, bool)>,
+    placed: &mut Vec<u64>,
     mut on_tex: impl FnMut(&ID3D12Resource, bool),
 ) {
     let Some(g) = gpu() else {
@@ -975,10 +993,28 @@ pub fn prepare_table(
         }
     }
     for r in &cbs_stack[..cbs_len] {
-        r.run();
+        r.run_or_record(placed);
     }
     for r in cbs_overflow {
-        r.run();
+        r.run_or_record(placed);
+    }
+}
+
+/// Records a dynamic placed-texture dependency at `(heap, index)` into `placed`, if present (used by root-indexed views).
+pub fn collect_placed_slot(heap: This, index: u32, placed: &mut Vec<u64>) {
+    let found = with_read(|all| {
+        let h = all.get(&(heap as usize))?;
+        if h.has_cb(index)
+            && let Some(&RingRefresh::PlacedTex(addr)) = h.cbs.get(&index)
+        {
+            return Some(addr);
+        }
+        None
+    });
+    if let Some(addr) = found
+        && !placed.contains(&addr)
+    {
+        placed.push(addr);
     }
 }
 
@@ -1134,6 +1170,7 @@ pub fn relocate_table(
     title_index: u32,
     n: u32,
     want_textures: bool,
+    placed: &mut Vec<u64>,
     mut on_tex: impl FnMut(&ID3D12Resource, bool),
 ) -> Option<u32> {
     if n == 0 || n > 128 {
@@ -1276,10 +1313,10 @@ pub fn relocate_table(
         unsafe { copy_contiguous_dst(&g.device, dst_start, &srcs[..n as usize], copy_step, copy_kind) };
     }
     for r in &cbs_stack[..cbs_len] {
-        r.run();
+        r.run_or_record(placed);
     }
     for r in cbs_overflow {
-        r.run();
+        r.run_or_record(placed);
     }
     Some(slot)
 }
@@ -1752,7 +1789,12 @@ fn make(
                             }
                         }
                         placed_desc[40..48].copy_from_slice(&raddr.to_le_bytes());
-                        if crate::placed::view(device, &res_bytes, &placed_desc, at) {
+                        if let crate::placed::ViewResult::Made { track_address } =
+                            crate::placed::view(device, &res_bytes, &placed_desc, at)
+                        {
+                            if let Some(addr) = track_address {
+                                *out_refresh = Some(RingRefresh::PlacedTex(addr));
+                            }
                             return true;
                         }
                     }
@@ -2033,7 +2075,12 @@ fn make(
                     *out_tex = Some((t, false));
                     return true;
                 }
-                if crate::placed::view(device, &resource, &desc, at) {
+                if let crate::placed::ViewResult::Made { track_address } =
+                    crate::placed::view(device, &resource, &desc, at)
+                {
+                    if let Some(addr) = track_address {
+                        *out_refresh = Some(RingRefresh::PlacedTex(addr));
+                    }
                     return true;
                 }
                 if let Some(t) = crate::placed::alias_view(device, &resource, &desc, at, false, false) {
@@ -2573,6 +2620,7 @@ pub fn nullify_placed_addrs(addrs: &std::collections::HashSet<u64>) {
             }
             let step = h.step as usize;
             let has_vis = h.visible.is_some();
+            let mut cleared: Vec<u32> = Vec::new();
             for (i, a) in h.addrs.iter_mut().enumerate() {
                 if *a != 0 && addrs.contains(a) {
                     *a = 0;
@@ -2580,11 +2628,15 @@ pub fn nullify_placed_addrs(addrs: &std::collections::HashSet<u64>) {
                         *k = 0;
                     }
                     let idx = i as u32;
+                    cleared.push(idx);
                     dsts.push((handle(h.shadow_start, h.step, idx), step, h.kind));
                     if has_vis && idx < h.count {
                         dsts.push((handle(h.visible_start, h.step, idx), step, h.kind));
                     }
                 }
+            }
+            for idx in cleared {
+                h.set_cb(idx, None);
             }
             // Also clear any cached dynamic-ring relocations so evicted slots are not reused from the ring.
             if has_vis {

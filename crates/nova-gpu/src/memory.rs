@@ -272,6 +272,8 @@ pub struct XMem<H: Host> {
     /// Pages in PC memory with a mirror whose bytes changed other than through a CPU write the write watch sees
     /// (DirectStorage's): copied again at the next submission.
     dirty: std::collections::HashSet<u64>,
+    /// Monotonic epoch bumped whenever physical mappings or allocations change (for O(1) remap checks).
+    mapping_epoch: u64,
     pub report: Report,
 }
 
@@ -299,8 +301,14 @@ impl<H: Host> XMem<H> {
             by_gpu: HashMap::new(),
             cpu_base: HashMap::new(),
             dirty: std::collections::HashSet::new(),
+            mapping_epoch: 0,
             report: Report::default(),
         }
+    }
+
+    /// Monotonic epoch advanced whenever physical page mappings or backing lifetimes change.
+    pub fn mapping_epoch(&self) -> u64 {
+        self.mapping_epoch
     }
 
     /// The region holding `at`.
@@ -537,8 +545,10 @@ impl<H: Host> XMem<H> {
 
     /// XMemFreePhysicalPages.
     pub fn free_physical_pages(&mut self, pages: &[u64]) {
+        let mut removed = false;
         for p in pages {
             if let Some(s) = self.pages.remove(p) {
+                removed = true;
                 self.freed.push(*p);
                 match s {
                     Storage::Ram { pool, slot, at } => {
@@ -555,6 +565,9 @@ impl<H: Host> XMem<H> {
                 }
                 self.dirty.remove(p);
             }
+        }
+        if removed {
+            self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
         }
     }
 
@@ -705,6 +718,9 @@ impl<H: Host> XMem<H> {
         if !runs.is_empty() {
             self.report.tile_runs += runs.len() as u64;
             self.host.map_tiles(r.card.unwrap_or(r.block), &runs);
+        }
+        if count > 0 {
+            self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
         }
         Ok(())
     }
@@ -886,6 +902,31 @@ impl<H: Host> XMem<H> {
         !self.mirrors.is_empty() && pages.iter().any(|p| self.mirrors.contains_key(p))
     }
 
+    /// Looks up the current mirror entry `(cpu_pool_va, block, tile, is_dirty)` for physical page `page`.
+    pub fn mirror_info(&self, page: u64) -> Option<(u64, BlockId, u32, bool)> {
+        let &(at, block, tile) = self.mirrors.get(&page)?;
+        Some((at, block, tile, self.dirty.contains(&page)))
+    }
+
+    /// Revalidates each `(idx, page, at, block, tile)` tuple against `self.mirrors`, clears `dirty`, and invokes
+    /// `copy` to copy and hash the page in a single pass. Entries whose mapping changed are skipped.
+    pub fn copy_validated_mirrors<T>(
+        &mut self,
+        due: &[(usize, u64, u64, BlockId, u32)],
+        mut copy: impl FnMut(&mut H, BlockId, u32, u64) -> T,
+    ) -> Vec<(usize, u64, T)> {
+        let mut out = Vec::with_capacity(due.len());
+        for &(idx, page, at, block, tile) in due {
+            if self.mirrors.get(&page) == Some(&(at, block, tile)) {
+                self.dirty.remove(&page);
+                let res = copy(&mut self.host, block, tile, at);
+                out.push((idx, page, res));
+            }
+        }
+        self.report.mirror_refreshes += out.len() as u64;
+        out
+    }
+
     /// Where the CPU sees physical page `page`, giving it storage (a tile of the page heap) if it has none yet.
     /// `NotOnCard` for a page whose card tile the CPU does not map (a page heap made without a CPU view).
     pub fn page_cpu(&mut self, page: u64) -> Result<u64, MemError> {
@@ -940,6 +981,7 @@ impl<H: Host> XMem<H> {
                 self.by_gpu.remove(&key);
             }
         }
+        self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
     }
 
     /// The tile behind a CPU address of a mapped page (CopyPageMappingsX: pool page k = pool start + k pages).
@@ -1359,5 +1401,55 @@ pub(crate) mod tests {
                 TileRun { dest: 3, count: 2, src: None },
             ]
         );
+    }
+
+    #[test]
+    fn mapping_epoch_advances_on_map_remap_and_free() {
+        let mut x = XMem::new(Rec::default());
+        let c = x.virtual_alloc(0, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
+        let v = x.virtual_alloc(0x20_0000_0000, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x801).unwrap();
+        let pages = x.allocate_physical_pages(4);
+        let e0 = x.mapping_epoch();
+        x.map_physical_pages(c, 3, Some(&pages[..3])).unwrap();
+        let e1 = x.mapping_epoch();
+        assert!(e1 > e0);
+        x.map_physical_pages(v, 3, Some(&pages[..3])).unwrap();
+        let e2 = x.mapping_epoch();
+        assert!(e2 > e1);
+        // Middle-page replacement advances epoch without unmapping the base address.
+        x.map_physical_pages(v + PAGE, 1, Some(&pages[3..4])).unwrap();
+        let e3 = x.mapping_epoch();
+        assert!(e3 > e2);
+        // Queue CopyPageMappingsBatchX GPU page update advances epoch.
+        x.set_gpu_page(v + PAGE, None);
+        let e4 = x.mapping_epoch();
+        assert!(e4 > e3);
+        // Freeing a physical page advances epoch.
+        x.free_physical_pages(&pages[3..4]);
+        let e5 = x.mapping_epoch();
+        assert!(e5 > e4);
+    }
+
+    #[test]
+    fn copy_validated_mirrors_rejects_stale_and_clears_dirty() {
+        let mut x = XMem::new(Rec::default());
+        x.card_twins = false;
+        let c = x.virtual_alloc(0, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x2404).unwrap();
+        let v = x.virtual_alloc(0x20_0000_0000, 16 << 30, MEM_RESERVE, XMEM_GRAPHICS | XMEM_MAPPABLE, 0x801).unwrap();
+        let p = x.allocate_physical_pages(2);
+        x.map_physical_pages(c, 2, Some(&p)).unwrap();
+        x.map_physical_pages(v, 2, Some(&p)).unwrap();
+        // Mark page 0 dirty via DirectStorage write_physical.
+        x.write_physical(&p[0..1], 0, &[1, 2, 3, 4]).unwrap();
+        let (at0, blk0, tile0, dirty0) = x.mirror_info(p[0]).unwrap();
+        let (at1, blk1, tile1, dirty1) = x.mirror_info(p[1]).unwrap();
+        assert!(dirty0);
+        assert!(!dirty1);
+        // Free page 1 before copy_validated_mirrors runs: its stale tuple must be skipped.
+        x.free_physical_pages(&p[1..2]);
+        let copied = x.copy_validated_mirrors(&[(0, p[0], at0, blk0, tile0), (1, p[1], at1, blk1, tile1)], |_, b, t, a| (b, t, a));
+        assert_eq!(copied, vec![(0, p[0], (blk0, tile0, at0))]);
+        assert!(!x.mirror_info(p[0]).unwrap().3, "dirty flag cleared after validated copy");
+        assert!(x.mirror_info(p[1]).is_none());
     }
 }
