@@ -558,18 +558,143 @@ impl Host for CardHost {
     }
 
     fn copy_to_tile(&mut self, block: BlockId, tile: u32, from: u64) {
-        if let Some(Blk::Ram { va }) = self.blocks.get(&block) {
-            // SAFETY: as below, in PC memory (NOVA_ALL_RAM).
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, va.cast::<u8>().add(tile as usize * TILE as usize), TILE as usize) };
-            record_mirror_hash(from, MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed));
-            return;
-        }
-        if let Some(Blk::Heap { ptr: Some(p), .. }) = self.blocks.get(&block) {
-            // SAFETY: `from` is a 64 KB page of PC memory of the title's; the tile is inside the mapped heap.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, p.add(tile as usize * TILE as usize), TILE as usize) };
-            record_mirror_hash(from, MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed));
+        let dense = MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some((_, sample)) = self.copy_tile_hashed(block, tile, from, dense) {
+            record_mirror_hash_value(from, sample);
         }
     }
+}
+
+impl CardHost {
+    /// Copies one 64 KiB CPU-RAM page into `block:tile` through a 4 KiB stack snapshot, returning
+    /// `(full_page_hash, sample_page_hash)` computed over the exact bytes written to the mirror tile.
+    fn copy_tile_hashed(&self, block: BlockId, tile: u32, from: u64, dense: bool) -> Option<(u128, u64)> {
+        let dst = match self.blocks.get(&block)? {
+            Blk::Ram { va } => {
+                // SAFETY: `tile` is inside our RAM block.
+                unsafe { va.cast::<u8>().add(tile as usize * TILE as usize) }
+            }
+            Blk::Heap { ptr: Some(p), .. } => {
+                // SAFETY: `tile` is inside the persistently mapped mirror heap.
+                unsafe { p.add(tile as usize * TILE as usize) }
+            }
+            _ => return None,
+        };
+        // SAFETY: `from` is a committed 64 KiB `Blk::Pool` page; `dst` is a 64 KiB tile.
+        Some(unsafe { copy_page_and_hash(from as *const u8, dst, dense) })
+    }
+}
+
+/// Four-lane 128-bit streaming hasher covering every byte of a page or buffer (no stride blind spots).
+pub(crate) struct FullHasher {
+    h0: u64,
+    h1: u64,
+    h2: u64,
+    h3: u64,
+    len: u64,
+}
+
+impl FullHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            h0: 0x243f_6a88_85a3_08d3,
+            h1: 0x1319_8a2e_0370_7344,
+            h2: 0xa409_3822_299f_31d0,
+            h3: 0x082e_fa98_ec4e_6c89,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(32);
+        for c in &mut chunks {
+            let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+            self.h0 = (self.h0 ^ w0).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(27);
+            self.h1 = (self.h1 ^ w1).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+            self.h2 = (self.h2 ^ w2).wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(29);
+            self.h3 = (self.h3 ^ w3).wrapping_mul(0x85eb_ca77_c2b2_ae63).rotate_left(33);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 32];
+            tail[..rem.len()].copy_from_slice(rem);
+            let w0 = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(tail[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(tail[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(tail[24..32].try_into().unwrap());
+            self.h0 = (self.h0 ^ w0 ^ (rem.len() as u64)).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(27);
+            self.h1 = (self.h1 ^ w1).wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+            self.h2 = (self.h2 ^ w2).wrapping_mul(0x1656_67b1_9e37_79f9).rotate_left(29);
+            self.h3 = (self.h3 ^ w3).wrapping_mul(0x85eb_ca77_c2b2_ae63).rotate_left(33);
+        }
+    }
+
+    pub(crate) fn finish(self) -> u128 {
+        let mix = |mut x: u64| {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        };
+        let lo = mix(self.h0 ^ self.h2.rotate_left(19) ^ self.len);
+        let hi = mix(self.h1 ^ self.h3.rotate_left(23) ^ self.len.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        u128::from(lo) | (u128::from(hi) << 64)
+    }
+}
+
+/// Full-page 128-bit hash of a 64 KiB committed `Blk::Pool` page (every byte covered).
+/// SAFETY: `at..at + 64 KiB` must be readable committed memory.
+unsafe fn full_page_hash(at: u64) -> u128 {
+    // SAFETY: caller guarantees `at..at + 65536` is readable.
+    let slice = unsafe { std::slice::from_raw_parts(at as *const u8, TILE as usize) };
+    let mut hasher = FullHasher::new();
+    hasher.update(slice);
+    hasher.finish()
+}
+
+/// Single-pass 64 KiB page copy through a 4 KiB L1-resident stack buffer.
+/// Computes both the full 128-bit digest and the legacy sparse/dense `sample_page_hash` from the exact bytes written
+/// to `dst`, eliminating the copy-then-rehash race window and avoiding readback from write-combined VRAM.
+/// SAFETY: `src` and `dst` must be valid, non-overlapping 64 KiB regions.
+unsafe fn copy_page_and_hash(src: *const u8, dst: *mut u8, dense: bool) -> (u128, u64) {
+    const CHUNK: usize = 4096;
+    let mut buf = [0u8; CHUNK];
+    let mut full = FullHasher::new();
+    let mut s_h = 0xcbf2_9ce4_8422_2325u64;
+    let mut s_h2 = 0x8422_2325_cbf2_9ce4u64;
+    let mut off = 0usize;
+    while off < TILE as usize {
+        // SAFETY: `off + CHUNK <= 65536`, non-overlapping `src` and `dst`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.add(off), buf.as_mut_ptr(), CHUNK);
+        }
+        full.update(&buf);
+        if dense {
+            let mut inner = 0usize;
+            while inner < CHUNK {
+                let w0 = u64::from_le_bytes(buf[inner..inner + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(buf[inner + 128..inner + 136].try_into().unwrap());
+                s_h = (s_h ^ w0).wrapping_mul(0x0000_0100_0000_01b3);
+                s_h2 = (s_h2 ^ w1).wrapping_mul(0x0000_0100_0000_01b3);
+                inner += 256;
+            }
+        } else if off % 16384 == 0 {
+            let w = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            s_h = (s_h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // SAFETY: `off + CHUNK <= 65536`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(off), CHUNK);
+        }
+        off += CHUNK;
+    }
+    let sample = if dense { s_h ^ s_h2.rotate_left(17) } else { s_h };
+    (full.finish(), sample)
 }
 
 /// Page hash across a 64 KiB `Blk::Pool` page.
@@ -606,14 +731,117 @@ fn sample_page_hash(at: u64, dense: bool) -> u64 {
 }
 
 static MIRROR_HASHES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+static MIRROR_SCAN: Mutex<()> = Mutex::new(());
 static MIRROR_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIRROR_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn record_mirror_hash(at: u64, dense: bool) {
-    let h = sample_page_hash(at, dense);
+/// Monotonic epoch bumped whenever physical page mappings or allocations change (O(1) remap check).
+pub fn mapping_epoch() -> u64 {
+    MAPPING_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn record_mirror_hash_value(at: u64, h: u64) {
     let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
     m.get_or_insert_with(HashMap::new).insert(at, h);
+}
+
+/// Outcome of synchronizing the CPU-RAM mirrored pages of a placed texture before detile/submission.
+pub struct MirrorSyncResult {
+    /// True if at least one page in the ordered page list currently has a GPU mirror tile.
+    pub any_mirrored: bool,
+    /// True if any mirrored page was copied (or its slot layout changed relative to `prev_hashes`).
+    pub changed: bool,
+    /// Full-page 128-bit digests aligned 1:1 with `mapped_pages` (only populated when `any_mirrored`).
+    pub hashes: Vec<Option<u128>>,
+}
+
+/// Synchronizes CPU-RAM mirrored pages for a placed texture about to be detiled/consumed.
+///
+/// - Inspects all 65,536 bytes of each mirrored page outside the `MEM` write lock so no byte change falls between
+///   sample points.
+/// - Invokes `wait_in_flight` before overwriting any mirror tile in place so an in-flight GPU detile never reads
+///   torn bytes.
+/// - Copies only changed/dirty pages in a single 4 KiB-buffered pass and returns the exact hashes of the bytes
+///   actually copied to the mirror tiles.
+pub fn sync_mirror_pages(
+    mapped_pages: &[Option<u64>],
+    prev_hashes: &[Option<u128>],
+    wait_in_flight: impl FnOnce(),
+) -> MirrorSyncResult {
+    let mode = mirrors_mode();
+    if mapped_pages.is_empty() {
+        return MirrorSyncResult { any_mirrored: false, changed: false, hashes: Vec::new() };
+    }
+    let entries: Vec<Option<(u64, u64, BlockId, u32, bool)>> = with_read(|x| {
+        mapped_pages
+            .iter()
+            .map(|opt| opt.and_then(|page| x.mirror_info(page).map(|(at, blk, tile, dirty)| (page, at, blk, tile, dirty))))
+            .collect()
+    });
+    let any_mirrored = entries.iter().any(Option::is_some);
+    if !any_mirrored {
+        return MirrorSyncResult { any_mirrored: false, changed: false, hashes: Vec::new() };
+    }
+    if mode == 0 {
+        return MirrorSyncResult { any_mirrored: true, changed: false, hashes: prev_hashes.to_vec() };
+    }
+    let mut hashes: Vec<Option<u128>> = vec![None; mapped_pages.len()];
+    let mut due: Vec<(usize, u64, u64, BlockId, u32)> = Vec::new();
+    let mut shape_changed = prev_hashes.len() != mapped_pages.len();
+    for (idx, entry) in entries.iter().enumerate() {
+        match *entry {
+            None => {
+                if prev_hashes.get(idx).copied().flatten().is_some() {
+                    shape_changed = true;
+                }
+            }
+            Some((page, at, block, tile, is_dirty)) => {
+                if is_dirty {
+                    due.push((idx, page, at, block, tile));
+                } else if mode >= 2 {
+                    // SAFETY: `at` is inside a permanent committed `Blk::Pool` view.
+                    let now = unsafe { full_page_hash(at) };
+                    if prev_hashes.get(idx).copied().flatten() != Some(now) {
+                        due.push((idx, page, at, block, tile));
+                    } else {
+                        hashes[idx] = Some(now);
+                    }
+                } else {
+                    hashes[idx] = prev_hashes.get(idx).copied().flatten();
+                }
+            }
+        }
+    }
+    if due.is_empty() {
+        return MirrorSyncResult { any_mirrored: true, changed: shape_changed, hashes };
+    }
+    wait_in_flight();
+    let dense = MIRROR_DENSE.load(std::sync::atomic::Ordering::Relaxed);
+    let copied = with(|x| {
+        x.copy_validated_mirrors(&due, |host, block, tile, at| {
+            host.copy_tile_hashed(block, tile, at, dense).map(|(full, sample)| (at, full, sample))
+        })
+    });
+    let mut updated_samples: Vec<(u64, u64)> = Vec::with_capacity(copied.len());
+    let mut copied_count = 0u64;
+    for (idx, _page, res) in copied {
+        if let Some((at, full, sample)) = res {
+            hashes[idx] = Some(full);
+            updated_samples.push((at, sample));
+            copied_count += 1;
+        }
+    }
+    if !updated_samples.is_empty() {
+        MIRROR_CPU.fetch_add(copied_count, std::sync::atomic::Ordering::Relaxed);
+        let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = m.get_or_insert_with(HashMap::new);
+        for (at, sample) in updated_samples {
+            map.insert(at, sample);
+        }
+    }
+    MirrorSyncResult { any_mirrored: true, changed: copied_count > 0 || shape_changed, hashes }
 }
 
 /// NOVA_MIRRORS: which mirror refreshes run. `all` (the default): DirectStorage-dirty pages and the CPU scan;
@@ -676,6 +904,10 @@ pub fn refresh_cpu_mirrors() -> u64 {
     if mirrors_mode() < 2 {
         return 0;
     }
+    // Serialize global scans so overlapping sweeps never detach and clobber `MIRROR_HASHES`.
+    let Ok(_scan) = MIRROR_SCAN.try_lock() else {
+        return 0;
+    };
     static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let (dense, candidates) = with_read(|x| {
         let dense = x.report.mirrored_pages <= 8192;
@@ -809,6 +1041,9 @@ pub fn allocate_physical_pages(count: u64) -> Vec<u64> {
 
 pub fn free_physical_pages(pages: &[u64]) {
     with(|x| x.free_physical_pages(pages));
+    if !pages.is_empty() {
+        MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// XMemMapPhysicalPages (None: unmap).
@@ -818,6 +1053,9 @@ pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
         let is_reserved = x.reserved_tile(at).is_ok();
         (x.map_physical_pages(at, count, pages), region, is_reserved)
     });
+    if r.is_ok() && count > 0 {
+        MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     if r.is_ok() && is_reserved && count > 0 && pages.is_none_or(|p| p.iter().all(|&n| n == 0)) {
         crate::placed::unmap_range(at & !(TILE - 1), count.saturating_mul(TILE));
     }
@@ -978,6 +1216,9 @@ pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
             }
         }
     });
+    if !batches.is_empty() {
+        MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     for (start, len) in unmapped {
         crate::placed::unmap_range(start, len);
     }
@@ -988,4 +1229,45 @@ pub fn report() -> String {
     let dirty = MIRROR_DIRTY.load(std::sync::atomic::Ordering::Relaxed);
     let cpu = MIRROR_CPU.load(std::sync::atomic::Ordering::Relaxed);
     with(|x| format!("{:?}; tile calls {}; PC pools {}, views {}; mirror_dirty {}, mirror_cpu {}", x.report, x.host.tile_calls, x.host.pools, x.host.views, dirty, cpu))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_page_hash_detects_single_unsampled_byte_change() {
+        let mut page = vec![0x5Au8; TILE as usize];
+        let at = page.as_ptr() as u64;
+        // SAFETY: `page` is 64 KiB readable memory.
+        let h0 = unsafe { full_page_hash(at) };
+        let s0_sparse = sample_page_hash(at, false);
+        let s0_dense = sample_page_hash(at, true);
+
+        // Offset 0x31 sits outside both the 16 KiB sparse stride and the 128-byte dense stride.
+        page[0x31] ^= 0x01;
+        // SAFETY: `page` is 64 KiB readable memory.
+        let h1 = unsafe { full_page_hash(at) };
+        assert_eq!(sample_page_hash(at, false), s0_sparse, "sparse hash misses offset 0x31");
+        assert_eq!(sample_page_hash(at, true), s0_dense, "dense hash misses offset 0x31");
+        assert_ne!(h1, h0, "full_page_hash must detect any single-byte modification");
+    }
+
+    #[test]
+    fn copy_page_and_hash_matches_copied_bytes_for_both_densities() {
+        let mut src = vec![0u8; TILE as usize];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8;
+        }
+        let mut dst = vec![0u8; TILE as usize];
+        for dense in [false, true] {
+            dst.fill(0);
+            // SAFETY: non-overlapping 64 KiB buffers.
+            let (full, sample) = unsafe { copy_page_and_hash(src.as_ptr(), dst.as_mut_ptr(), dense) };
+            assert_eq!(dst, src);
+            // SAFETY: `dst` is 64 KiB readable memory.
+            assert_eq!(full, unsafe { full_page_hash(dst.as_ptr() as u64) });
+            assert_eq!(sample, sample_page_hash(dst.as_ptr() as u64, dense));
+        }
+    }
 }

@@ -579,6 +579,8 @@ pub struct NovaList {
     pub(crate) times: crate::gputime::ListTimes,
     /// Texture-to-buffer copies into the title's own memory, done on the CPU once the list ran (draw.rs).
     pub(crate) readbacks: Vec<crate::draw::Readback>,
+    /// Dynamic placed-texture addresses referenced by draws in the current list piece (checked at submit time).
+    pub(crate) placed_uses: Vec<u64>,
     /// (Local diagnostic.) The last compute stages bound in this list (FNV names), newest last.
     pub(crate) recent_compute: [u64; 4],
     /// Its last Close succeeded and it was not reset since: only such a list is run (running one D3D12 did not close
@@ -603,6 +605,7 @@ struct Part {
     marks: Vec<String>,
     times: crate::gputime::ListTimes,
     readbacks: Vec<crate::draw::Readback>,
+    placed_uses: Vec<u64>,
 }
 
 /// One part of a list as `execute` runs it.
@@ -616,6 +619,7 @@ struct Piece<'a> {
     marks: &'a Vec<String>,
     times: &'a crate::gputime::ListTimes,
     readbacks: &'a mut Vec<crate::draw::Readback>,
+    placed_uses: &'a [u64],
 }
 
 impl NovaList {
@@ -632,6 +636,7 @@ impl NovaList {
                 marks: &p.marks,
                 times: &p.times,
                 readbacks: &mut p.readbacks,
+                placed_uses: &p.placed_uses,
             },
             None => Piece {
                 list: &self.list,
@@ -643,6 +648,7 @@ impl NovaList {
                 marks: &self.marks,
                 times: &self.times,
                 readbacks: &mut self.readbacks,
+                placed_uses: &self.placed_uses,
             },
         }
     }
@@ -699,6 +705,7 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
             marks: Vec::new(),
             times: Default::default(),
             readbacks: Vec::new(),
+            placed_uses: Vec::new(),
             recent_compute: [0; 4],
             closed_ok: false,
             parts: Vec::new(),
@@ -720,6 +727,7 @@ impl HostList for NovaList {
         self.marks.clear();
         self.times.clear();
         self.readbacks.clear();
+        self.placed_uses.clear();
         self.recent_compute = [0; 4];
         let done = gpu().map_or(u64::MAX, |g| g.done());
         // The parts: their allocators wait for their submissions with what they name; their lists are kept.
@@ -863,6 +871,7 @@ impl HostList for NovaList {
             marks: std::mem::take(&mut self.marks),
             times: std::mem::take(&mut self.times),
             readbacks: std::mem::take(&mut self.readbacks),
+            placed_uses: std::mem::take(&mut self.placed_uses),
         };
         self.parts.push(part);
         self.closed_ok = false;
@@ -905,6 +914,7 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
     };
     let started = std::time::Instant::now();
     let mut run: Vec<(ID3D12CommandList, &crate::states::ListStates)> = Vec::new();
+    let mut used_placed: Vec<u64> = Vec::new();
     for (l, i) in lists.iter_mut() {
         if let Some(n) = l.as_any().downcast_mut::<NovaList>() {
             if *i >= n.parts.len() {
@@ -924,6 +934,11 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
                 // NOVA_SNAP (draw/snap.rs): its copies get their place in the GPU's order.
                 crate::draw::snap_submitted(p.list.as_raw() as usize);
                 crate::draw::litwatch::submitted(p.list.as_raw() as usize);
+                for &addr in p.placed_uses {
+                    if !used_placed.contains(&addr) {
+                        used_placed.push(addr);
+                    }
+                }
                 run.push((c, p.states));
             }
         }
@@ -966,18 +981,24 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
             }
         }
     }
-    // Textures to detile before these lists read them (placed.rs).
-    let detiles = crate::placed::record();
-    if run.is_empty() && detiles.is_none() {
-        EXEC[2].fetch_add(1, Relaxed);
-        EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        return;
-    }
-    EXEC[1].fetch_add(1, Relaxed);
-    let result = g.run_tracked_after(detiles.as_ref().map(|d| &d.list), &run);
-    if let Some(d) = detiles {
-        crate::placed::submitted(d, result.as_ref().ok().copied());
-    }
+    // Serialize placed-texture source synchronization, detile recording, GPU queue submission, and fence commit so a
+    // concurrent execute() cannot steal urgent detiles or overwrite mirror tiles before this submission's fence lands.
+    static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
+    let result = {
+        let _submit = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let detiles = crate::placed::record_for_submit(&used_placed);
+        if run.is_empty() && detiles.is_none() {
+            EXEC[2].fetch_add(1, Relaxed);
+            EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            return;
+        }
+        EXEC[1].fetch_add(1, Relaxed);
+        let result = g.run_tracked_after(detiles.as_ref().map(|d| &d.list), &run);
+        if let Some(d) = detiles {
+            crate::placed::submitted(d, result.as_ref().ok().copied());
+        }
+        result
+    };
     drop(run);
     if let Ok(v) = result {
         let mut readbacks = Vec::new();

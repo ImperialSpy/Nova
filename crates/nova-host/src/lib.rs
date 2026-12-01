@@ -406,6 +406,9 @@ fn status() {
                     aliased_srv = placed::ALIASED[0].load(Relaxed),
                     aliased_uav = placed::ALIASED[1].load(Relaxed),
                     aliased_none = placed::ALIASED[2].load(Relaxed),
+                    submit_sync_checked = placed::SUBMIT_SYNC[0].load(Relaxed),
+                    submit_sync_mirror = placed::SUBMIT_SYNC[1].load(Relaxed),
+                    submit_sync_cpu = placed::SUBMIT_SYNC[2].load(Relaxed),
                     "nova textures"
                 );
                 draw::log_mesh_stats();

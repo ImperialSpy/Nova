@@ -295,6 +295,136 @@ fn last_write(pages: &[u64]) -> u64 {
 
 // ---------- the textures ----------
 
+/// Result of trying to create a placed texture SRV via [`view`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewResult {
+    /// Not a texture handled by `placed`.
+    Unhandled,
+    /// Host SRV created. `track_address` is `Some(address)` when this texture is eligible for per-submission
+    /// source-currency checks (single-mip, single-slice, <= 16 MiB).
+    Made { track_address: Option<u64> },
+}
+
+/// Per-texture source-currency and conversion-ordering state shared by live `Placed` textures and unit tests.
+#[derive(Clone, Debug, Default)]
+struct SourceTrack {
+    /// Ordered 64 KiB physical page slots covering `address..address + size` (preserving unmapped holes).
+    mapped_pages: Vec<Option<u64>>,
+    /// `mem::mapping_epoch()` when `mapped_pages` and `cpu_backed` were last resolved.
+    mapping_epoch: u64,
+    /// True when the texture currently has CPU-updatable backing (CPU-RAM mirrors or CPU-only RAM).
+    cpu_backed: bool,
+    /// Full-page 128-bit digests of the mirrored pages last *successfully submitted* for detile.
+    page_hashes: Vec<Option<u128>>,
+    /// Full 128-bit digest of CPU-only RAM last *successfully submitted* for detile.
+    cpu_content_hash: Option<u128>,
+    /// Fence value of the last successfully submitted detile reading/writing this texture.
+    last_detile_fence: u64,
+}
+
+impl SourceTrack {
+    fn new(mapped_pages: Vec<Option<u64>>, mapping_epoch: u64, cpu_backed: bool) -> Self {
+        Self {
+            mapped_pages,
+            mapping_epoch,
+            cpu_backed,
+            page_hashes: Vec::new(),
+            cpu_content_hash: None,
+            last_detile_fence: 0,
+        }
+    }
+
+    /// Re-resolves the ordered physical page list when `cur_epoch` advanced. Returns `true` if the ordered mapping
+    /// changed (including middle-page replacements or holes), invalidating cached conversion digests.
+    fn refresh_mapping(&mut self, cur_epoch: u64, resolve: impl FnOnce() -> (Vec<Option<u64>>, bool)) -> bool {
+        if self.mapping_epoch == cur_epoch {
+            return false;
+        }
+        let (new_mapped, cpu_backed) = resolve();
+        self.mapping_epoch = cur_epoch;
+        self.cpu_backed = cpu_backed;
+        if new_mapped != self.mapped_pages {
+            self.mapped_pages = new_mapped;
+            self.page_hashes.clear();
+            self.cpu_content_hash = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn needs_mirror_detile(&self, sync_changed: bool, mapping_changed: bool, detiled_from: u32) -> bool {
+        sync_changed || mapping_changed || detiled_from == u32::MAX || self.page_hashes.len() != self.mapped_pages.len()
+    }
+
+    fn needs_cpu_detile(&self, now_hash: u128, mapping_changed: bool, detiled_from: u32) -> bool {
+        self.cpu_content_hash != Some(now_hash) || mapping_changed || detiled_from == u32::MAX
+    }
+
+    /// Commits a generation only after its detile command list was actually submitted and signaled at `fence`.
+    fn commit_submit(&mut self, fence: u64, page_hashes: Option<Vec<Option<u128>>>, cpu_content_hash: Option<u128>) {
+        self.last_detile_fence = self.last_detile_fence.max(fence);
+        if let Some(h) = page_hashes {
+            self.page_hashes = h;
+        }
+        if let Some(h) = cpu_content_hash {
+            self.cpu_content_hash = Some(h);
+        }
+    }
+}
+
+/// Schedules urgent submission-required detile jobs ahead of the background `pending` queue so consuming draws never
+/// starve behind the staging budget, while deduplicating any stale pending job targeting the same host texture.
+fn select_batch<T>(
+    pending: &mut Vec<T>,
+    urgent: Vec<T>,
+    budget: u64,
+    staging_of: impl Fn(&T) -> u64,
+    key_of: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    let mut batch: Vec<T> = Vec::with_capacity(urgent.len() + pending.len());
+    let mut urgent_keys: Vec<usize> = Vec::with_capacity(urgent.len());
+    for job in urgent {
+        let key = key_of(&job);
+        if let Some(pos) = urgent_keys.iter().position(|&k| k == key) {
+            batch[pos] = job;
+        } else {
+            urgent_keys.push(key);
+            batch.push(job);
+        }
+    }
+    if !urgent_keys.is_empty() {
+        pending.retain(|j| !urgent_keys.contains(&key_of(j)));
+    }
+    if pending.is_empty() {
+        return batch;
+    }
+    let urgent_bytes: u64 = batch.iter().map(&staging_of).sum();
+    let remaining_budget = budget.saturating_sub(urgent_bytes);
+    let mut bytes = 0u64;
+    let take_normal = if batch.is_empty() {
+        pending
+            .iter()
+            .take_while(|j| {
+                bytes += staging_of(j);
+                bytes <= budget
+            })
+            .count()
+            .max(1)
+            .min(pending.len())
+    } else {
+        pending
+            .iter()
+            .take_while(|j| {
+                bytes += staging_of(j);
+                bytes <= remaining_budget
+            })
+            .count()
+    };
+    batch.extend(pending.drain(..take_normal));
+    batch
+}
+
 struct Placed {
     desc: [u8; 56],
     texture: ID3D12Resource,
@@ -309,7 +439,7 @@ struct Placed {
     slices: u32,
     three_d: bool,
     layout: Layout,
-    /// The title's memory, its physical pages (those mapped when the texture was made).
+    /// The title's memory, its physical pages (those mapped when the texture was made or last remapped).
     address: u64,
     pages: Vec<u64>,
     /// The write it was last detiled after, and from which level (u32::MAX: never).
@@ -317,8 +447,28 @@ struct Placed {
     detiled_from: u32,
     /// Sampled content hash of CPU-writable placed textures (video Y/UV, UI/fonts) so CPU updates re-detile.
     cpu_hash: u64,
+    /// Per-submission source-currency tracking (ordered mapping, full-page hashes, last detile fence).
+    track: SourceTrack,
     /// Last timestamp (`now_ms()`) this texture was viewed or updated, for LRU VRAM budget eviction.
     last_used_ms: u64,
+}
+
+impl Placed {
+    fn is_dynamic_candidate(&self) -> bool {
+        self.mips == 1 && self.slices == 1 && self.layout.size <= (16 << 20)
+    }
+}
+
+/// Full 128-bit content hash over `address..address + len` for CPU-only RAM placed textures (`gpu_address == None`).
+fn full_cpu_hash(address: u64, len: u64) -> Option<u128> {
+    if len == 0 || len > (16 << 20) || !nova_d3d12x::device::backend().cpu_reaches(address, len) {
+        return None;
+    }
+    // SAFETY: `cpu_reaches(address, len)` checked above.
+    let slice = unsafe { std::slice::from_raw_parts(address as *const u8, len as usize) };
+    let mut h = crate::mem::FullHasher::new();
+    h.update(slice);
+    Some(h.finish())
 }
 
 /// Fast sampled hash (~64 qwords spread across `len` bytes) of CPU-readable title memory to detect CPU texture writes
@@ -791,13 +941,13 @@ fn first_level(desc: &[u8; 64]) -> u32 {
 }
 
 /// The title made a placed shader resource view at host slot `at`: a view of the texture's host copy (queued to be
-/// detiled when it must be); false: not a texture handled here (the caller makes a null view).
-pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+/// detiled when it must be); `ViewResult::Unhandled`: not a texture handled here (the caller makes a null view).
+pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> ViewResult {
     // SAFETY: 56 bytes in the description's layout.
     let d: ResourceDesc = unsafe { resource.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let address = u64::from_le_bytes(desc[40..48].try_into().unwrap());
     if address == 0 || !(2..=4).contains(&d.dimension) || d.sample_count > 1 || d.flags & 0x7 != 0 {
-        return false;
+        return ViewResult::Unhandled;
     }
     let first = first_level(desc);
     let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -816,19 +966,24 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     }
     if !all.contains_key(&address) {
         let Some(t) = layout_of(&d).filter(|t| t.planes.len() == 1 && t.planes[0].layout.addressable()) else {
-            return false;
+            return ViewResult::Unhandled;
         };
         let layout = t.planes[0].layout.clone();
         let mips = layout.desc.mips;
         let base_mip = trim_base_mip(&d, first, mips);
         let Some((texture, format, vram_bytes)) = make_texture(&d, base_mip, mips) else {
-            return false;
+            return ViewResult::Unhandled;
         };
         COUNTS[0].fetch_add(1, Relaxed);
         LIVE_COUNT.fetch_add(1, Relaxed);
         LIVE_BYTES.fetch_add(vram_bytes, Relaxed);
         let three_d = d.dimension == 4;
-        let pages: Vec<u64> = crate::mem::pages_of(address, layout.size).into_iter().flatten().collect();
+        let mapping_epoch = crate::mem::mapping_epoch();
+        let mapped_pages = crate::mem::pages_of(address, layout.size);
+        let pages: Vec<u64> = mapped_pages.iter().flatten().copied().collect();
+        let cpu_backed = crate::mem::has_mirrored_page(&pages)
+            || (crate::mem::gpu_address(address).is_none()
+                && nova_d3d12x::device::backend().cpu_reaches(address, layout.size));
         register_pages(address, &pages);
         all.insert(
             address,
@@ -847,6 +1002,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
                 detiled_after: 0,
                 detiled_from: u32::MAX,
                 cpu_hash: 0,
+                track: SourceTrack::new(mapped_pages, mapping_epoch, cpu_backed),
                 last_used_ms: now_ms(),
             },
         );
@@ -855,7 +1011,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
     let p = all.get_mut(&address).expect("made above");
     p.last_used_ms = now_ms();
     if first >= p.mips {
-        return false;
+        return ViewResult::Unhandled;
     }
     // Detiled again if the view wants levels not detiled yet, DirectStorage wrote its pages since, or (for CPU-updated
     // textures like Bink video planes / UI) the sampled content hash changed.
@@ -953,12 +1109,12 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         _ => false,
     };
     if !fits {
-        return false;
+        return ViewResult::Unhandled;
     }
     // SAFETY: a live texture, a slot of ours, a description of its own family and dimension.
     unsafe { device.CreateShaderResourceView(&p.texture, Some(&raw const v), at) };
     COUNTS[1].fetch_add(1, Relaxed);
-    true
+    ViewResult::Made { track_address: p.is_dynamic_candidate().then_some(address) }
 }
 
 // ---------- placed views of textures the host renders ----------
@@ -1274,15 +1430,36 @@ struct Sub {
 }
 
 struct Job {
+    address: u64,
     texture: ID3D12Resource,
     /// The GPU address of the texture's memory.
     source: u64,
     tables: Vec<u32>,
     subs: Vec<Sub>,
     staging: u64,
-    /// Physical pages backing `source` (used to sync CPU-RAM mirrors right before GPU detile).
-    pages: Vec<u64>,
+    /// Ordered 64 KiB physical page slots covering `address..address + layout.size` (preserving holes).
+    mapped_pages: Vec<Option<u64>>,
+    /// First mip covered by this detile job (committed on successful submit).
+    detiled_from: u32,
+    /// Exact mirrored page digests synchronized for this job (committed on successful submit).
+    page_hashes: Option<Vec<Option<u128>>>,
+    /// Exact CPU-only content digest copied into `CPU_RING` for this job (committed on successful submit).
+    cpu_content_hash: Option<u128>,
+    /// True when mirrored pages were already synchronized for this job before `record_for_submit`.
+    mirrors_synced: bool,
 }
+
+#[derive(Clone, Debug)]
+struct SourceCommit {
+    address: u64,
+    texture_raw: usize,
+    detiled_from: u32,
+    page_hashes: Option<Vec<Option<u128>>>,
+    cpu_content_hash: Option<u128>,
+}
+
+/// Per-submission placed-texture sync counters: `[checked, mirror_detiled, cpu_detiled]`.
+pub static SUBMIT_SYNC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Job {}
@@ -1383,6 +1560,16 @@ fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
 /// Copies `size` bytes from CPU-reachable title memory `address` into our transient UPLOAD ring with `align` alignment.
 /// Returns `(ring_resource, offset_in_ring, gpu_va)`.
 pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    let (res, off, va, _) = cpu_buffer_copy_impl(address, size, align, false)?;
+    Some((res, off, va))
+}
+
+/// As [`cpu_buffer_copy`], computing the full 128-bit digest of the exact bytes written into `CPU_RING` in one pass.
+fn cpu_buffer_copy_hashed(address: u64, size: u32, align: u64) -> Option<(ID3D12Resource, u64, u64, u128)> {
+    cpu_buffer_copy_impl(address, size, align, true)
+}
+
+fn cpu_buffer_copy_impl(address: u64, size: u32, align: u64, hash: bool) -> Option<(ID3D12Resource, u64, u64, u128)> {
     if address == 0 || size == 0 || u64::from(size) > (16 << 20) {
         return None;
     }
@@ -1420,11 +1607,37 @@ pub fn cpu_buffer_copy(address: u64, size: u32, align: u64) -> Option<(ID3D12Res
         CPU_RING_WAITS.fetch_add(1, Relaxed);
         g.wait_for(need);
     }
-    // SAFETY: `cpu_reaches(address, size)` checked above; `[off..off + size]` is inside our persistently mapped upload ring.
-    unsafe {
-        std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
-    }
-    Some((res.clone(), off, base + off))
+    let digest = if hash {
+        const CHUNK: usize = 4096;
+        let mut buf = [0u8; CHUNK];
+        let mut hasher = crate::mem::FullHasher::new();
+        let src = address as *const u8;
+        // SAFETY: `[off..off + size]` is inside our persistently mapped upload ring.
+        let dst = unsafe { (*ptr as *mut u8).add(off as usize) };
+        let total = size as usize;
+        let mut copied = 0usize;
+        while copied < total {
+            let take = CHUNK.min(total - copied);
+            // SAFETY: `cpu_reaches(address, size)` verified above; `dst` lies in `CPU_RING`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.add(copied), buf.as_mut_ptr(), take);
+            }
+            hasher.update(&buf[..take]);
+            // SAFETY: as above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(copied), take);
+            }
+            copied += take;
+        }
+        hasher.finish()
+    } else {
+        // SAFETY: `cpu_reaches(address, size)` checked above; `[off..off + size]` is inside our persistently mapped upload ring.
+        unsafe {
+            std::ptr::copy_nonoverlapping(address as *const u8, (*ptr as *mut u8).add(off as usize), size as usize);
+        }
+        0
+    };
+    Some((res.clone(), off, base + off, digest))
 }
 
 /// Persistent slice in the first 64 MiB of `CPU_RING` for a `PlacedResource` buffer in `0x9...` memory, so the view
@@ -1586,23 +1799,27 @@ fn queue(p: &Placed, from: u32) -> bool {
     queue_range(p, from, p.mips)
 }
 
-/// Queues the detile of `p` for mip levels `from..to`.
-fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
+/// Builds a detile `Job` for `p` covering mip levels `from..to`. Returns `Ok(None)` if `from >= to` (nothing to do).
+fn build_job(
+    p: &Placed,
+    from: u32,
+    to: u32,
+    page_hashes: Option<Vec<Option<u128>>>,
+    mirrors_synced: bool,
+) -> Option<Option<Job>> {
     let from = from.max(p.base_mip);
     let to = to.min(p.mips);
     if from >= to {
-        return true;
+        return Some(None);
     }
-    let Some(g) = gpu() else {
-        return false;
-    };
-    let (source, room) = match crate::mem::gpu_address(p.address) {
-        Some(v) => v,
-        None => match u32::try_from(p.layout.size).ok().and_then(|sz| cpu_buffer_copy(p.address, sz, 256)) {
-            Some((_, _, va)) => (va, p.layout.size),
+    let g = gpu()?;
+    let (source, room, cpu_content_hash) = match crate::mem::gpu_address(p.address) {
+        Some((va, room)) => (va, room, None),
+        None => match u32::try_from(p.layout.size).ok().and_then(|sz| cpu_buffer_copy_hashed(p.address, sz, 256)) {
+            Some((_, _, va, hash)) => (va, p.layout.size, Some(hash)),
             None => {
                 COUNTS[6].fetch_add(1, Relaxed);
-                return false;
+                return None;
             }
         },
     };
@@ -1627,31 +1844,23 @@ fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
             unsafe {
                 g.device.GetCopyableFootprints(&desc, index, 1, base, Some(&mut fp), Some(&mut rows), None, Some(&mut total))
             };
-            let Some(m) = l.mips.get(mip as usize) else {
-                return false;
-            };
+            let m = l.mips.get(mip as usize)?;
             let w = fp.Footprint.Width.div_ceil(block).min(m.width);
             let h = rows.min(m.height);
             let d = if p.three_d { fp.Footprint.Depth.min(m.depth) } else { 1 };
             let col = tables.len() as u32 * 4;
             let z0 = if p.three_d { 0 } else { slice };
-            let Ok(origin) = l.offset(mip, 0, 0, z0) else {
-                return false;
-            };
+            let origin = l.offset(mip, 0, 0, z0).ok()?;
             let mut widest = 0u64;
             for x in 0..w {
-                let Ok(o) = l.offset(mip, x, 0, z0) else {
-                    return false;
-                };
+                let o = l.offset(mip, x, 0, z0).ok()?;
                 widest = widest.max(o - origin);
                 tables.push((o - origin) as u32);
             }
             let row = tables.len() as u32 * 4;
             for z in 0..d {
                 for y in 0..h {
-                    let Ok(o) = l.offset(mip, 0, y, if p.three_d { z } else { slice }) else {
-                        return false;
-                    };
+                    let o = l.offset(mip, 0, y, if p.three_d { z } else { slice }).ok()?;
                     reach = reach.max(o + widest + u64::from(eb));
                     tables.push(o as u32);
                 }
@@ -1663,18 +1872,38 @@ fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
     }
     if reach > room || staging > u64::from(u32::MAX) {
         COUNTS[6].fetch_add(1, Relaxed);
-        return false;
+        return None;
     }
-    {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let job = Job { texture: p.texture.clone(), source, tables, subs, staging, pages: p.pages.clone() };
-        // Dedupe: if this host texture is already queued for this submission, replace it instead of detiling twice.
-        if let Some(existing) = pending.iter_mut().find(|j| j.texture.as_raw() == job.texture.as_raw()) {
-            *existing = job;
-        } else {
-            pending.push(job);
-            COUNTS[3].fetch_add(1, Relaxed);
-        }
+    Some(Some(Job {
+        address: p.address,
+        texture: p.texture.clone(),
+        source,
+        tables,
+        subs,
+        staging,
+        mapped_pages: p.track.mapped_pages.clone(),
+        detiled_from: from,
+        page_hashes,
+        cpu_content_hash,
+        mirrors_synced,
+    }))
+}
+
+/// Queues the detile of `p` for mip levels `from..to`.
+fn queue_range(p: &Placed, from: u32, to: u32) -> bool {
+    let Some(opt) = build_job(p, from, to, None, false) else {
+        return false;
+    };
+    let Some(job) = opt else {
+        return true;
+    };
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // Dedupe: if this host texture is already queued for this submission, replace it instead of detiling twice.
+    if let Some(existing) = pending.iter_mut().find(|j| j.texture.as_raw() == job.texture.as_raw()) {
+        *existing = job;
+    } else {
+        pending.push(job);
+        COUNTS[3].fetch_add(1, Relaxed);
     }
     true
 }
@@ -1837,20 +2066,124 @@ unsafe impl Send for DetileSlot {}
 /// Lists of ours for detiles and the fence value of their last submission.
 static LISTS: Mutex<Vec<DetileSlot>> = Mutex::new(Vec::new());
 
-/// A recorded detile list: which of ours (to note its submission) and what it names.
+/// A recorded detile list: which of ours (to note its submission), its held textures, and generation commits to
+/// publish only when GPU queue submission succeeds.
 pub struct Detiles {
     pub list: ID3D12CommandList,
     slot: usize,
     keep: Keep,
+    commits: Vec<SourceCommit>,
 }
 
-/// The detiles queued since the last submission, recorded in a list of ours (None: none). At most 256 MB of staging
-/// a submission; the rest waits for the next.
-pub fn record() -> Option<Detiles> {
+fn wait_for_detile_fence(fence: u64) {
+    if fence > 0
+        && let Some(g) = gpu()
+        && g.done() < fence
+    {
+        g.wait_for(fence);
+    }
+}
+
+/// Checks CPU-backed placed textures actually consumed by the submitting command list(s) and builds urgent detile
+/// jobs for any whose physical mapping or source bytes changed since their last successfully submitted detile.
+fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
+    if used_addrs.is_empty() {
+        return Vec::new();
+    }
+    let cur_epoch = crate::mem::mapping_epoch();
+    let mut urgent = Vec::new();
+    for &addr in used_addrs {
+        // Snapshot the placed entry under `TEXTURES`, updating its ordered mapping if `mapping_epoch` advanced.
+        let snap = {
+            let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(all) = guard.as_mut() else {
+                continue;
+            };
+            let Some(p) = all.get_mut(&addr) else {
+                continue;
+            };
+            if !p.is_dynamic_candidate() {
+                continue;
+            }
+            p.last_used_ms = now_ms();
+            let old_pages = if p.track.mapping_epoch != cur_epoch { Some(p.pages.clone()) } else { None };
+            let layout_size = p.layout.size;
+            let mapping_changed = p.track.refresh_mapping(cur_epoch, || {
+                let mapped = crate::mem::pages_of(addr, layout_size);
+                let flat: Vec<u64> = mapped.iter().flatten().copied().collect();
+                let cpu_backed = crate::mem::has_mirrored_page(&flat)
+                    || (crate::mem::gpu_address(addr).is_none()
+                        && nova_d3d12x::device::backend().cpu_reaches(addr, layout_size));
+                (mapped, cpu_backed)
+            });
+            if let Some(old_pages) = old_pages
+                && mapping_changed
+            {
+                let new_flat: Vec<u64> = p.track.mapped_pages.iter().flatten().copied().collect();
+                unregister_pages(addr, &old_pages);
+                register_pages(addr, &new_flat);
+                p.pages = new_flat;
+            }
+            if !p.track.cpu_backed && !mapping_changed {
+                continue;
+            }
+            (
+                p.texture.as_raw() as usize,
+                p.layout.size,
+                p.detiled_from,
+                p.track.clone(),
+                mapping_changed,
+            )
+        };
+        let (tex_raw, layout_size, detiled_from, track, mapping_changed) = snap;
+        SUBMIT_SYNC[0].fetch_add(1, Relaxed);
+        // Perform full-page hashing and mirror copies outside `TEXTURES` lock so worker recording threads never stall.
+        if !track.mapped_pages.is_empty() {
+            let sync = crate::mem::sync_mirror_pages(&track.mapped_pages, &track.page_hashes, || {
+                wait_for_detile_fence(track.last_detile_fence);
+            });
+            if sync.any_mirrored {
+                if !track.needs_mirror_detile(sync.changed, mapping_changed, detiled_from) {
+                    continue;
+                }
+                let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = guard.as_ref().and_then(|all| all.get(&addr))
+                    && p.texture.as_raw() as usize == tex_raw
+                    && let Some(Some(job)) = build_job(p, 0, p.mips, Some(sync.hashes), true)
+                {
+                    SUBMIT_SYNC[1].fetch_add(1, Relaxed);
+                    urgent.push(job);
+                }
+                continue;
+            }
+        }
+        // CPU-only RAM placed texture (`gpu_address == None`).
+        if crate::mem::gpu_address(addr).is_none()
+            && let Some(now_hash) = full_cpu_hash(addr, layout_size)
+            && track.needs_cpu_detile(now_hash, mapping_changed, detiled_from)
+        {
+            let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = guard.as_ref().and_then(|all| all.get(&addr))
+                && p.texture.as_raw() as usize == tex_raw
+                && let Some(Some(job)) = build_job(p, 0, p.mips, None, true)
+            {
+                SUBMIT_SYNC[2].fetch_add(1, Relaxed);
+                urgent.push(job);
+            }
+        }
+    }
+    urgent
+}
+
+/// Synchronizes any CPU-backed placed textures referenced by the submitting command list(s) (`used_addrs`), then
+/// records urgent and queued detiles into a list of ours submitted immediately before those command lists.
+/// Urgent jobs for `used_addrs` are always scheduled ahead of the 256 MiB background staging budget.
+pub fn record_for_submit(used_addrs: &[u64]) -> Option<Detiles> {
     if let Some(q) = CPU_QUEUED.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         q.clear();
     }
     fonts_check();
+    let urgent = prepare_urgent_jobs(used_addrs);
     let copies = {
         let mut q = QUEUED.write().unwrap_or_else(|e| e.into_inner());
         let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1861,25 +2194,32 @@ pub fn record() -> Option<Detiles> {
     };
     let mut jobs = {
         let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if p.is_empty() && copies.is_empty() {
+        if p.is_empty() && urgent.is_empty() && copies.is_empty() {
             return None;
         }
-        let mut bytes = 0u64;
-        let n = p.iter().take_while(|j| {
-            bytes += j.staging;
-            bytes <= 256 << 20
-        })
-        .count()
-        .max(1);
-        let n = n.min(p.len());
-        p.drain(..n).collect::<Vec<_>>()
+        select_batch(&mut p, urgent, 256 << 20, |j| j.staging, |j| j.texture.as_raw() as usize)
     };
-    // Sync any CPU-RAM mirrored pages backing the queued detiles immediately before recording the GPU detile list,
-    // so multi-buffered 4K video planes and dynamic UI textures never detile stale mirror tiles.
-    for j in &jobs {
-        if !j.pages.is_empty() {
-            crate::mem::refresh_mirrors_for_pages(&j.pages);
+    // Sync CPU-RAM mirrored pages for any non-urgent queued jobs not already synced in `prepare_urgent_jobs`,
+    // waiting on any still-in-flight detile fence before overwriting mirror tiles in place.
+    for j in &mut jobs {
+        if j.mirrors_synced || j.mapped_pages.is_empty() {
+            continue;
         }
+        let (prev_hashes, last_fence) = {
+            let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|all| all.get(&j.address))
+                .filter(|p| p.texture.as_raw() == j.texture.as_raw())
+                .map_or_else(|| (Vec::new(), 0), |p| (p.track.page_hashes.clone(), p.track.last_detile_fence))
+        };
+        let sync = crate::mem::sync_mirror_pages(&j.mapped_pages, &prev_hashes, || {
+            wait_for_detile_fence(last_fence);
+        });
+        if sync.any_mirrored {
+            j.page_hashes = Some(sync.hashes);
+        }
+        j.mirrors_synced = true;
     }
     let g = gpu()?;
     let pass = pass()?;
@@ -1905,6 +2245,7 @@ pub fn record() -> Option<Detiles> {
     lists[slot].fence = u64::MAX;
     // Grow this slot's reusable tables/staging buffers only if needed (0 CreateCommittedResource on steady state!).
     let mut keep = Vec::new();
+    let mut commits = Vec::with_capacity(jobs.len());
     let pooled_tables = if total_tables > 0 {
         let need_new = lists[slot].tables.as_ref().is_none_or(|t| t.3 < total_tables);
         if need_new {
@@ -1985,6 +2326,7 @@ pub fn record() -> Option<Detiles> {
                     crate::present::transition(&job.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
                 let desc = job.texture.GetDesc();
+                let mut copied_any = false;
                 for sub in &job.subs {
                     if let Some(why) = bad_copy(&g.device, &desc, sub, job.staging) {
                         let n = COPIES_REFUSED.fetch_add(1, Relaxed);
@@ -2005,6 +2347,7 @@ pub fn record() -> Option<Detiles> {
                     };
                     l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                     COUNTS[5].fetch_add(u64::from(sub.k[7]) * u64::from(sub.k[2].max(1)), Relaxed);
+                    copied_any = true;
                 }
                 if idx + 1 < job_count {
                     l.ResourceBarrier(&[
@@ -2016,6 +2359,15 @@ pub fn record() -> Option<Detiles> {
                 }
                 COUNTS[4].fetch_add(1, Relaxed);
                 DETILE_POOL_HITS.fetch_add(1, Relaxed);
+                if copied_any {
+                    commits.push(SourceCommit {
+                        address: job.address,
+                        texture_raw: job.texture.as_raw() as usize,
+                        detiled_from: job.detiled_from,
+                        page_hashes: job.page_hashes,
+                        cpu_content_hash: job.cpu_content_hash,
+                    });
+                }
                 keep.push(job.texture);
             }
         }
@@ -2031,17 +2383,220 @@ pub fn record() -> Option<Detiles> {
             unused(slot);
             return None;
         }
-        Some(Detiles { list: l.cast().ok()?, slot, keep: Keep(keep) })
+        Some(Detiles { list: l.cast().ok()?, slot, keep: Keep(keep), commits })
     }
 }
 
-/// The detile list was submitted at fence value `v` (None: it was not): its resources go once the GPU passes it.
+/// The detile list was submitted at fence value `v` (None: it was not): commits published source generations on
+/// success and defers resource drops until the GPU passes the submission.
 pub fn submitted(d: Detiles, v: Option<u64>) {
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = lists.get_mut(d.slot) {
         l.fence = v.unwrap_or(0);
     }
     drop(lists);
+    if let Some(fence) = v
+        && !d.commits.is_empty()
+    {
+        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(all) = guard.as_mut() {
+            for c in d.commits {
+                if let Some(p) = all.get_mut(&c.address)
+                    && p.texture.as_raw() as usize == c.texture_raw
+                {
+                    p.detiled_from = p.detiled_from.min(c.detiled_from);
+                    p.track.commit_submit(fence, c.page_hashes, c.cpu_content_hash);
+                }
+            }
+        }
+    }
     let keep = d.keep;
     crate::present::after_gpu(Box::new(move || drop(keep)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asset-free model of a 64 KiB physical RAM page, its GPU mirror tile, and a detiled host texture,
+    /// exercising `SourceTrack` and `select_batch` directly without D3D12 or game files.
+    struct SimPlane {
+        pages: Vec<Vec<u8>>,
+        mirror_tiles: Vec<Vec<u8>>,
+        detiled_bytes: Vec<u8>,
+        detiled_from: u32,
+        track: SourceTrack,
+        detile_count: u32,
+        copy_count: u32,
+        waited_fences: Vec<u64>,
+    }
+
+    impl SimPlane {
+        fn new(pfn_base: u64, page_count: usize) -> Self {
+            let pages = (0..page_count).map(|_| vec![0u8; 65536]).collect();
+            let mirror_tiles = (0..page_count).map(|_| vec![0u8; 65536]).collect();
+            let mapped: Vec<Option<u64>> = (0..page_count).map(|i| Some(pfn_base + (i as u64) * 16)).collect();
+            Self {
+                pages,
+                mirror_tiles,
+                detiled_bytes: vec![0u8; page_count * 65536],
+                detiled_from: u32::MAX,
+                track: SourceTrack::new(mapped, 0, true),
+                detile_count: 0,
+                copy_count: 0,
+                waited_fences: Vec::new(),
+            }
+        }
+
+        fn hash_page(bytes: &[u8]) -> u128 {
+            let mut h = crate::mem::FullHasher::new();
+            h.update(bytes);
+            h.finish()
+        }
+
+        fn sync_and_submit(&mut self, cur_epoch: u64, mapped: Vec<Option<u64>>, gpu_done: u64, submit_fence: Option<u64>) -> bool {
+            let mapping_changed = self.track.refresh_mapping(cur_epoch, || (mapped, true));
+            let mut new_hashes = Vec::with_capacity(self.pages.len());
+            let mut due = Vec::new();
+            for (i, page) in self.pages.iter().enumerate() {
+                let h = Self::hash_page(page);
+                if self.track.page_hashes.get(i).copied().flatten() != Some(h) {
+                    due.push(i);
+                }
+                new_hashes.push(Some(h));
+            }
+            let sync_changed = !due.is_empty() || self.track.page_hashes.len() != self.track.mapped_pages.len();
+            if !self.track.needs_mirror_detile(sync_changed, mapping_changed, self.detiled_from) {
+                return false;
+            }
+            if !due.is_empty() && self.track.last_detile_fence > gpu_done {
+                self.waited_fences.push(self.track.last_detile_fence);
+            }
+            for &i in &due {
+                self.mirror_tiles[i].copy_from_slice(&self.pages[i]);
+                new_hashes[i] = Some(Self::hash_page(&self.mirror_tiles[i]));
+                self.copy_count += 1;
+            }
+            // Detile reads from mirror_tiles into detiled_bytes.
+            if let Some(fence) = submit_fence {
+                for (i, tile) in self.mirror_tiles.iter().enumerate() {
+                    self.detiled_bytes[i * 65536..(i + 1) * 65536].copy_from_slice(tile);
+                }
+                self.detiled_from = 0;
+                self.track.commit_submit(fence, Some(new_hashes), None);
+                self.detile_count += 1;
+                true
+            } else {
+                // Failed submission: mirror copies may have run, but generation must NOT be committed.
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_three_slot_buffers_never_step_backward_without_global_sweep() {
+        // 3 rotating buffers (A, B, C), 2 pages each, zero periodic global sweeps.
+        let mut ring = [SimPlane::new(0x10_0000, 2), SimPlane::new(0x20_0000, 2), SimPlane::new(0x30_0000, 2)];
+        let mut observed = Vec::new();
+        let mut fence = 1u64;
+        for frame in 0u32..24 {
+            let slot = (frame % 3) as usize;
+            // Producer writes frame number into an arbitrary unsampled offset (0x31) in page 1.
+            ring[slot].pages[1][0x31] = frame as u8;
+            let mapped = ring[slot].track.mapped_pages.clone();
+            let detiled = ring[slot].sync_and_submit(0, mapped, fence.saturating_sub(1), Some(fence));
+            assert!(detiled, "frame {frame} must detile slot {slot} before its consuming draw");
+            fence += 1;
+            // Consuming draw reads the converted host texture.
+            observed.push(ring[slot].detiled_bytes[65536 + 0x31] as u32);
+        }
+        assert_eq!(observed, (0u32..24).collect::<Vec<_>>());
+        for (i, plane) in ring.iter().enumerate() {
+            assert_eq!(plane.detile_count, 8, "slot {i} should detile exactly once per 3 frames");
+        }
+    }
+
+    #[test]
+    fn late_producer_and_list_replay_see_current_bytes_without_redundant_copies() {
+        let mut plane = SimPlane::new(0x10_0000, 2);
+        let mapped = plane.track.mapped_pages.clone();
+        // Record happens while RAM holds generation 1; late producer writes generation 2 before submit.
+        plane.pages[0][0x31] = 1;
+        plane.pages[0][0x31] = 2;
+        assert!(plane.sync_and_submit(0, mapped.clone(), 0, Some(10)));
+        assert_eq!(plane.detiled_bytes[0x31], 2);
+        assert_eq!(plane.copy_count, 2);
+
+        // Replay the same closed command list with unchanged RAM: zero copies, zero detiles.
+        assert!(!plane.sync_and_submit(0, mapped.clone(), 10, Some(11)));
+        assert_eq!(plane.detile_count, 1);
+        assert_eq!(plane.copy_count, 2);
+
+        // Producer updates a single byte on page 1 only, while fence 10 is still in flight (`gpu_done = 9`).
+        plane.pages[1][0x31] = 3;
+        assert!(plane.sync_and_submit(0, mapped, 9, Some(12)));
+        assert_eq!(plane.waited_fences, vec![10], "must wait for in-flight detile before overwriting mirror tile");
+        assert_eq!(plane.copy_count, 3, "only the 1 modified page should be recopied");
+        assert_eq!(plane.detiled_bytes[65536 + 0x31], 3);
+    }
+
+    #[test]
+    fn failed_submit_does_not_publish_generation() {
+        let mut plane = SimPlane::new(0x10_0000, 1);
+        let mapped = plane.track.mapped_pages.clone();
+        plane.pages[0][0x31] = 7;
+        assert!(plane.sync_and_submit(0, mapped.clone(), 0, Some(1)));
+        assert_eq!(plane.detiled_bytes[0x31], 7);
+
+        // Generation 8 fails to submit (`submit_fence = None`).
+        plane.pages[0][0x31] = 8;
+        assert!(!plane.sync_and_submit(0, mapped.clone(), 1, None));
+        assert_eq!(plane.detiled_bytes[0x31], 7, "failed submit must not publish generation 8");
+
+        // Retrying submission still detects generation 8 as stale and publishes it.
+        assert!(plane.sync_and_submit(0, mapped, 1, Some(2)));
+        assert_eq!(plane.detiled_bytes[0x31], 8);
+    }
+
+    #[test]
+    fn middle_page_remap_invalidates_cached_hashes_and_redetiles() {
+        let mut plane = SimPlane::new(0x10_0000, 3);
+        let mapped0 = plane.track.mapped_pages.clone();
+        assert!(plane.sync_and_submit(0, mapped0, 0, Some(1)));
+        assert_eq!(plane.detile_count, 1);
+
+        // Replace middle PFN without changing base address or page bytes; mapping_epoch advances.
+        let remapped = vec![Some(0x10_0000), Some(0x99_0000), Some(0x10_0020)];
+        assert!(plane.sync_and_submit(1, remapped.clone(), 1, Some(2)));
+        assert_eq!(plane.detile_count, 2, "middle-page remap must invalidate cached hashes and redetile");
+        assert_eq!(plane.track.mapped_pages, remapped);
+    }
+
+    #[test]
+    fn urgent_submission_jobs_are_not_deferred_behind_staging_budget() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct FakeJob {
+            key: usize,
+            staging: u64,
+            generation: u32,
+        }
+        const BUDGET: u64 = 256 << 20;
+        let mut pending = vec![
+            FakeJob { key: 1, staging: 150 << 20, generation: 1 },
+            FakeJob { key: 2, staging: 150 << 20, generation: 1 },
+            FakeJob { key: 99, staging: 12 << 20, generation: 1 }, // stale pending job for urgent texture 99
+        ];
+        let urgent = vec![FakeJob { key: 99, staging: 12 << 20, generation: 2 }];
+        let batch = select_batch(&mut pending, urgent, BUDGET, |j| j.staging, |j| j.key);
+        // Urgent job 99 (gen 2) runs first, replaces stale pending gen 1, and job 1 fits within remaining budget.
+        assert_eq!(
+            batch,
+            vec![
+                FakeJob { key: 99, staging: 12 << 20, generation: 2 },
+                FakeJob { key: 1, staging: 150 << 20, generation: 1 },
+            ]
+        );
+        // Job 2 stays in pending for the next submission; stale job 99 gen 1 was removed.
+        assert_eq!(pending, vec![FakeJob { key: 2, staging: 150 << 20, generation: 1 }]);
+    }
 }
