@@ -1700,7 +1700,23 @@ fn make(
                         true
                     }
                     Behind::Nothing => {
-                        WHY[5].fetch_add(1, Relaxed);
+                        let n = WHY[5].fetch_add(1, Relaxed);
+                        if n < 24 && !resource.is_null() {
+                            // (Local diagnostic: whether the memory is ours and mapped when the view is made.)
+                            let r = &*resource.cast::<Resource>();
+                            let a = r.address();
+                            tracing::warn!(
+                                target: "nova",
+                                n,
+                                address = format_args!("{a:#x}"),
+                                dimension = r.desc.dimension,
+                                width = r.desc.width,
+                                ours = crate::mem::ours(a),
+                                region = ?crate::mem::region_of(a).map(|(s, l, p)| (format!("{s:#x}"), l, p)),
+                                cpu_reaches = crate::mem::cpu_reaches(a, 4),
+                                "nova descriptors: a shader resource view with nothing behind it"
+                            );
+                        }
                         null_srv(device, at, d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER);
                         false
                     }
@@ -2306,6 +2322,9 @@ pub fn written(title_handle: u64, v: &View) {
     let Some((heap, index)) = locate(title_handle) else {
         return;
     };
+    if crate::placed::slot_traced(index) {
+        crate::placed::trace_slot(index, v);
+    }
     with(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
             return;
@@ -2415,6 +2434,11 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         let words: Vec<u32> = (0..n).map(|k| s.strides.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let kinds: Vec<u8> = (0..n).map(|k| s.kinds.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let addrs: Vec<u64> = (0..n).map(|k| s.addrs.get((si + k) as usize).copied().unwrap_or(0)).collect();
+        for (k, a) in addrs.iter().enumerate() {
+            if crate::placed::slot_traced(di + k as u32) {
+                crate::placed::trace_address(di + k as u32, *a);
+            }
+        }
         let cbs: Vec<Option<RingRefresh>> = (0..n).map(|k| if s.has_cb(si + k) { s.cbs.get(&(si + k)).copied() } else { None }).collect();
         let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| if s.has_tex(si + k) { s.textures.get(&(si + k)).cloned() } else { None }).collect();
         if let Some(dm) = all.get_mut(&(dh as usize)) {

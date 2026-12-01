@@ -585,8 +585,26 @@ fn record_mirror_hash(at: u64, dense: bool) {
     m.get_or_insert_with(HashMap::new).insert(at, h);
 }
 
+/// NOVA_MIRRORS: which mirror refreshes run. `all` (the default): DirectStorage-dirty pages and the CPU scan;
+/// `dirty`: only DirectStorage-dirty pages; `off`: neither (mirrors are copied once, when mapped).
+fn mirrors_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let m = match std::env::var("NOVA_MIRRORS").as_deref() {
+            Ok("off") | Ok("0") => 0,
+            Ok("dirty") => 1,
+            _ => 2,
+        };
+        tracing::warn!(target: "nova", mode = m, "nova memory: NOVA_MIRRORS (0 off, 1 dirty, 2 all)");
+        m
+    })
+}
+
 /// O(dirty) refresh of mirrored pages written by DirectStorage (`write_physical`) after they were mapped into `V`.
 pub fn refresh_dirty_mirrors() -> u64 {
+    if mirrors_mode() == 0 {
+        return 0;
+    }
     let n = with(|x| x.refresh_dirty_mirrors());
     if n > 0 {
         MIRROR_DIRTY.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -605,6 +623,9 @@ pub fn mirrored_page_count() -> u64 {
 /// Periodic / per-frame scan of all mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
 /// Bink video planes) that bypassed `write_physical`. Also marks changed pages dirty for `placed.rs` texture detiles.
 pub fn refresh_cpu_mirrors() -> u64 {
+    if mirrors_mode() < 2 {
+        return 0;
+    }
     let changed = with(|x| {
         let dense = x.report.mirrored_pages <= 8192;
         let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);

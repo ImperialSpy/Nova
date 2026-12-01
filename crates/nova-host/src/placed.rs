@@ -293,6 +293,248 @@ pub fn refresh_cpu_textures() {
     }
 }
 
+// ---------- font sheets (diagnosis) ----------
+
+/// Placed textures that look like font sheets (one 8-bit channel or BC4, 256 texels or more on a side): hashed in
+/// full every 30 submissions; one that changed since its detile is said (once) and detiled again. Finds glyphs the
+/// CPU writes into a sheet after Nova detiled it (the short lowercase letters missing from the menus).
+static FONTS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// [sheets watched, found changed, CPU microseconds hashing].
+pub static FONT_WATCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn layout_size_of(p: Option<&Placed>) -> u64 {
+    p.map_or(0, |p| p.layout.size)
+}
+
+fn full_hash(address: u64, len: u64) -> Option<u64> {
+    if len < 8 || len > (64 << 20) || !nova_d3d12x::device::backend().cpu_reaches(address, len) {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // SAFETY: `cpu_reaches(address, len)` checked above.
+    unsafe {
+        let mut off = 0u64;
+        while off + 8 <= len {
+            h = (h ^ (address.wrapping_add(off) as *const u64).read_unaligned()).wrapping_mul(0x0000_0100_0000_01b3);
+            off += 8;
+        }
+    }
+    Some(h)
+}
+
+fn font_candidate(address: u64, d: &ResourceDesc, size: u64) {
+    let f = nova_d3d12x::format::pc_format(d.format);
+    // Any single-level sheet of 512 x 512 or more and at most 8 MiB (atlases have one level; the format of this
+    // title's font pages is not known: the first filter, one-channel formats only, found none), 32 at most.
+    // Narrowed to A8 (65) after the wide watch found the font pages there (run-20261201-110711).
+    if f != 65 || d.mip_levels > 1 || d.width < 512 || d.height < 512 || size > (8 << 20) || d.dimension != 3 {
+        return;
+    }
+    if FONTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.len() >= 32 || m.contains_key(&address)) {
+        return;
+    }
+    let Some(h) = full_hash(address, size) else {
+        return;
+    };
+    let n = FONT_WATCH[0].fetch_add(1, Relaxed);
+    if n < 60 {
+        tracing::warn!(
+            target: "nova",
+            address = format_args!("{address:#x}"),
+            width = d.width,
+            height = d.height,
+            array = d.depth_or_array_size,
+            mips = d.mip_levels,
+            format = f,
+            layout = format_args!("{:#x}", d.layout),
+            bytes = size,
+            sixteenths = ?bands(address, size),
+            "nova textures: font-like sheet watched"
+        );
+    }
+    FONTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(address, h);
+}
+
+/// NOVA_SLOT_TRACE=index,index: views the title writes at these slots of its view heap are logged (what they are and,
+/// for placed textures, how much of each sixteenth of their title memory is not zero), and their memory is looked at
+/// again every 30 submissions, logged when that changes. For the menu font page (title slot 851,323 in a capture).
+pub fn slot_traced(index: u32) -> bool {
+    static SLOTS: OnceLock<Vec<u32>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            std::env::var("NOVA_SLOT_TRACE")
+                .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+                .unwrap_or_default()
+        })
+        .contains(&index)
+}
+
+/// Traced textures: (slot, address, bytes, the last sixteenths seen).
+static TRACED: Mutex<Vec<(u32, u64, u64, Vec<u16>)>> = Mutex::new(Vec::new());
+
+/// Per mille of not-zero 8-byte words in each sixteenth of `address..address + len` (None: the CPU cannot see it).
+fn bands(address: u64, len: u64) -> Option<Vec<u16>> {
+    if len < 128 || len > (256 << 20) || !nova_d3d12x::device::backend().cpu_reaches(address, len) {
+        return None;
+    }
+    let words = len / 8;
+    let per = words / 16;
+    let mut out = Vec::with_capacity(16);
+    for b in 0..16u64 {
+        let mut nz = 0u64;
+        for w in 0..per {
+            // SAFETY: `cpu_reaches(address, len)` checked above; inside the range.
+            let v = unsafe { (address.wrapping_add((b * per + w) * 8) as *const u64).read_unaligned() };
+            nz += u64::from(v != 0);
+        }
+        out.push((nz * 1000 / per.max(1)) as u16);
+    }
+    Some(out)
+}
+
+/// A view written at a traced slot (descriptor.rs `written`).
+pub fn trace_slot(index: u32, v: &nova_d3d12x::view::View) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 40 {
+        return;
+    }
+    let nova_d3d12x::view::View::PlacedResource { resource, desc } = v else {
+        tracing::warn!(target: "nova", index, view = ?v, "nova slot trace: not a placed texture");
+        return;
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let d: ResourceDesc = unsafe { resource.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let address = u64::from_le_bytes(desc[40..48].try_into().unwrap());
+    let view_format = u32::from_le_bytes(desc[48..52].try_into().unwrap());
+    let size = layout_of(&d).and_then(|t| t.planes.first().map(|p| p.layout.size)).unwrap_or(0);
+    let known = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|a| a.get(&address).map(|p| (p.detiled_from, p.pages.len())));
+    let b = bands(address, size);
+    tracing::warn!(
+        target: "nova",
+        index,
+        address = format_args!("{address:#x}"),
+        width = d.width,
+        height = d.height,
+        array = d.depth_or_array_size,
+        mips = d.mip_levels,
+        format = nova_d3d12x::format::pc_format(d.format),
+        view_format,
+        layout = format_args!("{:#x}", d.layout),
+        flags = format_args!("{:#x}", d.flags),
+        bytes = size,
+        ?known,
+        sixteenths = ?b,
+        "nova slot trace: placed texture"
+    );
+    if let Some(b) = b {
+        let mut t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+        t.retain(|e| e.0 != index);
+        t.push((index, address, size, b));
+    }
+}
+
+/// A view copied into a traced slot (descriptor.rs `copied`): the texture Nova knows at its title address.
+pub fn trace_address(index: u32, address: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 40 {
+        return;
+    }
+    let found = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|a| {
+        a.get(&address).map(|p| {
+            // SAFETY: 56 bytes in the description's layout.
+            let d: ResourceDesc = unsafe { p.desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            (d, p.layout.size, p.detiled_from, p.pages.len())
+        })
+    });
+    let Some((d, size, detiled_from, pages)) = found else {
+        tracing::warn!(target: "nova", index, address = format_args!("{address:#x}"), "nova slot trace: copied view, no placed texture at its address");
+        return;
+    };
+    let b = bands(address, size);
+    tracing::warn!(
+        target: "nova",
+        index,
+        address = format_args!("{address:#x}"),
+        width = d.width,
+        height = d.height,
+        array = d.depth_or_array_size,
+        mips = d.mip_levels,
+        format = nova_d3d12x::format::pc_format(d.format),
+        layout = format_args!("{:#x}", d.layout),
+        flags = format_args!("{:#x}", d.flags),
+        bytes = size,
+        detiled_from,
+        pages,
+        sixteenths = ?b,
+        "nova slot trace: copied placed texture"
+    );
+    if let Some(b) = b {
+        let mut t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+        t.retain(|e| e.0 != index);
+        t.push((index, address, size, b));
+    }
+}
+
+/// Every 30 submissions: traced textures whose memory changed, logged.
+fn trace_check() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Relaxed) % 30 != 0 {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let mut t = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+    for (index, address, size, last) in t.iter_mut() {
+        let Some(now) = bands(*address, *size) else {
+            continue;
+        };
+        if now != *last {
+            if SAID.fetch_add(1, Relaxed) < 40 {
+                tracing::warn!(target: "nova", index = *index, address = format_args!("{address:#x}"), was = ?last, now = ?now, "nova slot trace: memory changed");
+            }
+            *last = now;
+        }
+    }
+}
+
+/// Every 30 submissions: the watched sheets whose memory changed since their detile, detiled again.
+fn fonts_check() {
+    trace_check();
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Relaxed) % 30 != 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    // TEXTURES before FONTS, as view() takes them.
+    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_mut() else {
+        return;
+    };
+    let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fonts) = fonts.as_mut() else {
+        return;
+    };
+    fonts.retain(|a, _| all.contains_key(a));
+    for (a, was) in fonts.iter_mut() {
+        let Some(p) = all.get_mut(a) else {
+            continue;
+        };
+        let Some(now) = full_hash(*a, p.layout.size) else {
+            continue;
+        };
+        if now != *was {
+            static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(*a) {
+                tracing::warn!(target: "nova", address = format_args!("{a:#x}"), bytes = p.layout.size, "nova textures: font-like sheet changed after its detile (detiled again)");
+            }
+            FONT_WATCH[1].fetch_add(1, Relaxed);
+            if p.detiled_from != u32::MAX && queue(p, p.detiled_from) {
+                *was = now;
+            }
+        }
+    }
+    FONT_WATCH[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
 /// What the GPU must not lose before it is done with it (dropped after the GPU passed the submission).
 struct Keep(#[allow(dead_code)] Vec<ID3D12Resource>);
 // SAFETY: D3D12 objects are free-threaded.
@@ -506,6 +748,7 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
                 cpu_hash: 0,
             },
         );
+        font_candidate(address, &d, layout_size_of(all.get(&address)));
     }
     let p = all.get_mut(&address).expect("made above");
     if first >= p.mips {
@@ -1488,6 +1731,7 @@ pub fn record() -> Option<Detiles> {
     if let Some(q) = CPU_QUEUED.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         q.clear();
     }
+    fonts_check();
     let copies = {
         let mut q = QUEUED.write().unwrap_or_else(|e| e.into_inner());
         let c = std::mem::take(&mut *CB_COPIES.lock().unwrap_or_else(|e| e.into_inner()));

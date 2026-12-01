@@ -898,35 +898,99 @@ fn subresource_count(d: &D3D12_RESOURCE_DESC) -> u32 {
     mips.saturating_mul(slices)
 }
 
+/// A texture copy left out: counted, and the first 60 logged with why and both title resources (local diagnostic).
+fn tex_pair_dropped(why: &str, dst: This, src: This, dst_sub: u64, src_sub: u64) {
+    TEX_COPIES[2].fetch_add(1, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 60 {
+        return;
+    }
+    let describe = |r: This| {
+        if r.is_null() {
+            return "null".to_string();
+        }
+        // SAFETY: one of our resource objects.
+        let r = unsafe { &*r.cast::<nova_d3d12x::resource::Resource>() };
+        let d = &r.desc;
+        format!(
+            "{}x{}x{} mips {} dim {} format {} flags {:#x} at {:#x} host {}",
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.dimension,
+            nova_d3d12x::format::pc_format(d.format),
+            d.flags,
+            r.address(),
+            crate::present::texture_of(std::ptr::from_ref(r).cast_mut().cast()).is_some()
+        )
+    };
+    tracing::warn!(target: "nova", why, dst = %describe(dst), src = %describe(src), dst_sub, src_sub, "nova copies: a texture copy left out");
+}
+
+/// A buffer-to-texture copy left out: counted, and the first 60 logged with why and what (local diagnostic).
+fn tex_copy_dropped(why: &str, dst: &CopyLocation, src: &CopyLocation) {
+    TEX_COPIES[2].fetch_add(1, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 60 {
+        return;
+    }
+    let dd = crate::present::texture_of(dst.resource).map(|t| {
+        // SAFETY: a live host texture.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height, d.Format.0)
+    });
+    let src_addr = if src.resource.is_null() {
+        0
+    } else {
+        // SAFETY: one of our resource objects.
+        unsafe { &*src.resource.cast::<nova_d3d12x::resource::Resource>() }.address().wrapping_add(src.offset)
+    };
+    tracing::warn!(
+        target: "nova",
+        why,
+        dst = ?dd,
+        dst_sub = dst.offset,
+        src_addr = format_args!("{src_addr:#x}"),
+        src_offset = src.offset,
+        width = src.width,
+        height = src.height,
+        depth = src.depth,
+        row_pitch = src.row_pitch,
+        format = src.format,
+        "nova copies: a buffer-to-texture copy left out"
+    );
+}
+
 fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src: CopyLocation, src_box: Option<[u32; 6]>) {
     let b = src_box.map(|v| D3D12_BOX { left: v[0], top: v[1], front: v[2], right: v[3], bottom: v[4], back: v[5] });
     let box_ptr = b.as_ref().map(|v| v as *const D3D12_BOX);
     // Buffer (PLACED_FOOTPRINT = 1) -> Texture (SUBRESOURCE_INDEX = 0): video frames, UI/fonts, CPU uploads.
     if src.kind == 1 && dst.kind == 0 {
         let Some(dst_tex) = crate::present::texture_of(dst.resource) else {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("no host texture", &dst, &src);
             return;
         };
         // SAFETY: a live host texture.
         let td = unsafe { dst_tex.GetDesc() };
         let dst_sub = dst.offset as u32;
         if dst_sub >= subresource_count(&td) || src.resource.is_null() || src.width == 0 || src.height == 0 {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("bad subresource or empty source", &dst, &src);
             return;
         }
         // SAFETY: one of our resource objects.
         let sr = unsafe { &*src.resource.cast::<nova_d3d12x::resource::Resource>() };
         if sr.desc.dimension != 1 {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("source not a buffer", &dst, &src);
             return;
         }
         let Some(src_addr) = sr.address().checked_add(src.offset) else {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("source address overflows", &dst, &src);
             return;
         };
         let fmt = if src.format != 0 { nova_d3d12x::format::pc_format(src.format) } else { td.Format.0 as u32 };
         let Some((eb, block)) = nova_d3d12x::resource::element(fmt) else {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("unknown format", &dst, &src);
             return;
         };
         let block = block.max(1) as u32;
@@ -936,7 +1000,7 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
         let src_pitch = u64::from(src.row_pitch);
         let src_total = src_pitch.saturating_mul(rows).saturating_mul(u64::from(depth));
         if src_pitch < row_bytes || src_total == 0 {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_copy_dropped("pitch below row or empty", &dst, &src);
             return;
         }
         let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -1023,13 +1087,13 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
             TEX_COPIES[0].fetch_add(1, Relaxed);
             return;
         }
-        TEX_COPIES[2].fetch_add(1, Relaxed);
+        tex_copy_dropped("not CPU-reachable and not 512/256-aligned", &dst, &src);
         return;
     }
     // Texture (SUBRESOURCE_INDEX = 0) -> Texture (SUBRESOURCE_INDEX = 0).
     if src.kind == 0 && dst.kind == 0 {
         let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst.resource), crate::present::texture_of(src.resource)) else {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_pair_dropped("no host texture", dst.resource, src.resource, dst.offset, src.offset);
             return;
         };
         let (dst_sub, src_sub) = (dst.offset as u32, src.offset as u32);
@@ -1039,7 +1103,7 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
         // SAFETY: live host textures.
         let (dd, sd) = unsafe { (dst_tex.GetDesc(), src_tex.GetDesc()) };
         if dst_sub >= subresource_count(&dd) || src_sub >= subresource_count(&sd) || dd.SampleDesc.Count != sd.SampleDesc.Count {
-            TEX_COPIES[2].fetch_add(1, Relaxed);
+            tex_pair_dropped("subresource or samples", dst.resource, src.resource, dst.offset, src.offset);
             return;
         }
         let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
@@ -1067,7 +1131,7 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
 
 fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
     let (Some(dst_tex), Some(src_tex)) = (crate::present::texture_of(dst), crate::present::texture_of(src)) else {
-        TEX_COPIES[2].fetch_add(1, Relaxed);
+        tex_pair_dropped("CopyResource: no host texture", dst, src, 0, 0);
         return;
     };
     if dst_tex == src_tex {
@@ -1082,7 +1146,7 @@ fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
         || dd.MipLevels != sd.MipLevels
         || dd.SampleDesc.Count != sd.SampleDesc.Count
     {
-        TEX_COPIES[2].fetch_add(1, Relaxed);
+        tex_pair_dropped("CopyResource: shapes differ", dst, src, 0, 0);
         return;
     }
     l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
