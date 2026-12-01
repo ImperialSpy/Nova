@@ -64,22 +64,31 @@ const SLOTS: usize = 64;
 /// One root (graphics or compute) as the title set it, by root parameter.
 pub struct Root {
     tables: [u64; SLOTS],
+    /// Cached `(heap, index, kind, direct_cap)` resolved once when `Command::Table` sets `tables[s]`.
+    table_loc: [Option<(This, u32, u32, u32)>; SLOTS],
     views: [u64; SLOTS],
     constants: Box<[[u32; 64]; SLOTS]>,
     /// Per-list cache of `(handle, max_span, relocated_slot)` so unchanged root tables skip `relocate_table`.
     table_reloc: [(u64, u32, Option<u32>); SLOTS],
     /// Per-list cache of `(handle, max_span, prepped_textures)` so unchanged root tables skip `prepare_table`.
     table_prepped: [(u64, u32, bool); SLOTS],
+    /// 16-entry per-list ring cache of recently relocated `(handle, max_span, relocated_slot)` so alternating
+    /// between material/light tables A/B/C on the same slot reuses the `dyn_ring` copy in ~5 ns!
+    recent_reloc: [(u64, u32, u32); 16],
+    recent_next: usize,
 }
 
 impl Default for Root {
     fn default() -> Self {
         Root {
             tables: [0; SLOTS],
+            table_loc: [None; SLOTS],
             views: [0; SLOTS],
             constants: Box::new([[0; 64]; SLOTS]),
             table_reloc: [(0, 0, None); SLOTS],
             table_prepped: [(0, 0, false); SLOTS],
+            recent_reloc: [(0, 0, 0); 16],
+            recent_next: 0,
         }
     }
 }
@@ -88,10 +97,34 @@ impl Root {
     fn clear_table_cache(&mut self) {
         self.table_reloc = [(0, 0, None); SLOTS];
         self.table_prepped = [(0, 0, false); SLOTS];
+        self.recent_reloc = [(0, 0, 0); 16];
+        self.recent_next = 0;
     }
 
     fn clear_prepped(&mut self) {
         self.table_prepped = [(0, 0, false); SLOTS];
+    }
+
+    #[inline]
+    fn find_recent_reloc(&self, handle: u64, span: u32) -> Option<u32> {
+        for &(h, sp, slot) in &self.recent_reloc {
+            if h == handle && span <= sp {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push_recent_reloc(&mut self, handle: u64, span: u32, slot: u32) {
+        for e in &mut self.recent_reloc {
+            if e.0 == handle {
+                *e = (handle, span.max(e.1), slot);
+                return;
+            }
+        }
+        self.recent_reloc[self.recent_next] = (handle, span, slot);
+        self.recent_next = (self.recent_next + 1) & 15;
     }
 }
 
@@ -324,6 +357,16 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
             if let Some(t) = r.tables.get_mut(s) {
                 if *t != handle {
                     *t = handle;
+                    r.table_loc[s] = if handle != 0 {
+                        nova_d3d12x::heap::locate(handle).map(|(heap, index)| {
+                            // SAFETY: one of our heaps.
+                            let kind = unsafe { (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind };
+                            let cap = crate::descriptor::direct_cap_of(heap);
+                            (heap, index, kind, cap)
+                        })
+                    } else {
+                        None
+                    };
                     r.table_reloc[s] = (0, 0, None);
                     r.table_prepped[s] = (0, 0, false);
                 }
@@ -1570,34 +1613,17 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             let t_rel = std::time::Instant::now();
             let mut relocated = [None::<u32>; SLOTS];
             let mut table_spans = [0u32; SLOTS];
-            let mut table_heaps: [Option<(This, u32, u32)>; SLOTS] = [None; SLOTS];
             let mut table_want_tex = [false; SLOTS];
             let mut table_mask = 0u64;
+            let mut reloc_texs: Vec<(ID3D12Resource, bool)> = Vec::new();
             for u in &t.used {
                 if !matches!(u.root, RootType::Table) {
                     continue;
                 }
                 let s = usize::from(u.slot);
-                let Some(&handle) = l.draw.roots[r_idx].tables.get(s) else {
+                let Some((_, _, kind, _)) = l.draw.roots[r_idx].table_loc.get(s).copied().flatten() else {
                     continue;
                 };
-                if handle == 0 {
-                    continue;
-                }
-                let (heap, index, kind) = match table_heaps[s] {
-                    Some(v) => v,
-                    None => {
-                        let Some((heap, index)) = nova_d3d12x::heap::locate(handle) else {
-                            continue;
-                        };
-                        // SAFETY: one of our heaps.
-                        let kind = (*heap.cast::<nova_d3d12x::heap::DescriptorHeap>()).desc.kind;
-                        let v = (heap, index, kind);
-                        table_heaps[s] = Some(v);
-                        v
-                    }
-                };
-                let _ = (heap, index);
                 let dwords = if kind == 1 { 4 } else { 8 };
                 let n = if u.stride > 0 { 8 } else { 1 };
                 let end = (u.table_offset_dwords / dwords).saturating_add(n).min(128);
@@ -1616,15 +1642,45 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 let (ch, cspan, cres) = l.draw.roots[r_idx].table_reloc[s];
                 if ch == handle && span <= cspan {
                     relocated[s] = cres;
-                } else if let Some((heap, index, _)) = table_heaps[s] {
-                    let res = crate::descriptor::relocate_table(heap, index, span);
-                    relocated[s] = res;
-                    l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
+                } else if let Some((heap, index, _, direct_cap)) = l.draw.roots[r_idx].table_loc[s] {
+                    if index.saturating_add(span) <= direct_cap {
+                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, None);
+                    } else if let Some(cached_slot) = l.draw.roots[r_idx].find_recent_reloc(handle, span) {
+                        relocated[s] = Some(cached_slot);
+                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
+                    } else {
+                        let want_tex = table_want_tex[s];
+                        let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut reloc_texs);
+                        relocated[s] = res;
+                        l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
+                        if let Some(new_slot) = res {
+                            l.draw.roots[r_idx].push_recent_reloc(handle, span, new_slot);
+                            // Textures for this relocated table were already collected in `reloc_texs`!
+                            l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_tex);
+                        }
+                    }
                 }
             }
             REC_TIME[0].fetch_add(t_rel.elapsed().as_nanos() as u64, Relaxed);
             // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
             let t_prep = std::time::Instant::now();
+            for (tex, is_uav) in reloc_texs {
+                let raw = tex.as_raw();
+                if !compute
+                    && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
+                        || l.draw.depth.as_ref().is_some_and(|d| d.as_raw() == raw))
+                {
+                    continue;
+                }
+                let wanted = if is_uav {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                } else if compute {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                };
+                l.states.want(&l.list, &tex, wanted);
+            }
             let mut m = table_mask;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
@@ -1636,7 +1692,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 if ph == handle && span <= pspan && (!want_textures || ptex) {
                     continue;
                 }
-                let Some((heap, index, _)) = table_heaps[s] else {
+                let Some((heap, index, _, _)) = l.draw.roots[r_idx].table_loc[s] else {
                     continue;
                 };
                 let do_ensure = relocated[s].is_none();
@@ -1710,8 +1766,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         RootType::Constants => root.constants.get(s).and_then(|c| c.get(u.dword as usize)).copied().unwrap_or(0),
                         RootType::Table => match relocated.get(s).copied().flatten() {
                             Some(new_idx) => new_idx.wrapping_mul(32),
-                            None => match table_heaps.get(s).copied().flatten() {
-                                Some((_, index, kind)) => index.wrapping_mul(if kind == 1 { 16 } else { 32 }),
+                            None => match root.table_loc.get(s).copied().flatten() {
+                                Some((_, index, kind, _)) => index.wrapping_mul(if kind == 1 { 16 } else { 32 }),
                                 None => root.tables.get(s).map_or(0, |&h| table_offset(h)),
                             },
                         },

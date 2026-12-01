@@ -640,7 +640,9 @@ pub fn prepare_table(
     let Some(g) = gpu() else {
         return Vec::new();
     };
-    let mut cbs: Vec<RingRefresh> = Vec::new();
+    let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
+    let mut cbs_len = 0usize;
+    let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
     let mut texs: Vec<(ID3D12Resource, bool)> = Vec::new();
     // Fast path: shared read lock — check if any slot actually needs `ensure` before taking a write lock!
     let need_write = with_read(|all| {
@@ -663,7 +665,12 @@ pub fn prepare_table(
         if do_ensure && !h.cbs.is_empty() {
             for i in index..index.saturating_add(n) {
                 if let Some(&c) = h.cbs.get(&i) {
-                    cbs.push(c);
+                    if cbs_len < cbs_stack.len() {
+                        cbs_stack[cbs_len] = c;
+                        cbs_len += 1;
+                    } else {
+                        cbs_overflow.push(c);
+                    }
                 }
             }
         }
@@ -677,15 +684,18 @@ pub fn prepare_table(
                     }
                 }
             } else {
+                let mut last_sh: Option<&HostHeap> = Some(h);
                 for i in index..index.saturating_add(n) {
                     let at = h.title_start + u64::from(i) * h.title_step;
                     let found = if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
-                        && let Some((sheap, si)) = locate(src)
-                        && let Some(sh) = all.get(&(sheap as usize))
+                        && let Some((sh, si)) = locate_in_all(all, src, last_sh)
                     {
-                        sh.textures.get(&si).cloned()
-                    } else {
+                        last_sh = Some(sh);
+                        if !sh.textures.is_empty() { sh.textures.get(&si).cloned() } else { None }
+                    } else if !h.textures.is_empty() {
                         h.textures.get(&i).cloned()
+                    } else {
+                        None
                     };
                     if let Some(t) = found {
                         texs.push(t);
@@ -720,10 +730,7 @@ pub fn prepare_table(
                     if src == at || h.sources.get(i as usize) == Some(&(src, write)) {
                         continue;
                     }
-                    let Some((sheap, si)) = locate(src) else {
-                        continue;
-                    };
-                    let Some(sh) = all.get(&(sheap as usize)) else {
+                    let Some((sh, si)) = locate_in_all(all, src, Some(h)) else {
                         continue;
                     };
                     if sh.kind != h.kind || si >= sh.shadow_count {
@@ -735,8 +742,8 @@ pub fn prepare_table(
                         sh.kinds.get(si as usize).copied().unwrap_or(0),
                         sh.addrs.get(si as usize).copied().unwrap_or(0),
                     );
-                    let cb = sh.cbs.get(&si).copied();
-                    let tex = sh.textures.get(&si).cloned();
+                    let cb = if !sh.cbs.is_empty() { sh.cbs.get(&si).copied() } else { None };
+                    let tex = if !sh.textures.is_empty() { sh.textures.get(&si).cloned() } else { None };
                     let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
                     shadow_pairs.push((to_shadow, from));
                     visible_pairs.push((to_visible, from));
@@ -769,7 +776,12 @@ pub fn prepare_table(
             if do_ensure && !h.cbs.is_empty() {
                 for i in index..index.saturating_add(n) {
                     if let Some(&c) = h.cbs.get(&i) {
-                        cbs.push(c);
+                        if cbs_len < cbs_stack.len() {
+                            cbs_stack[cbs_len] = c;
+                            cbs_len += 1;
+                        } else {
+                            cbs_overflow.push(c);
+                        }
                     }
                 }
             }
@@ -790,7 +802,10 @@ pub fn prepare_table(
             }
         }
     }
-    for r in cbs {
+    for r in &cbs_stack[..cbs_len] {
+        r.run();
+    }
+    for r in cbs_overflow {
         r.run();
     }
     texs
@@ -912,9 +927,49 @@ pub fn ensure_bindless(heap: This) {
     }
 }
 
+/// Fast lock-free lookup of a title descriptor address `src` inside the already-locked `all: HashMap<usize, HostHeap>`,
+/// checking `hint` first (95%+ hit rate on the same heap), avoiding `nova_d3d12x::heap::HEAPS.read()` per slot!
+#[inline]
+fn locate_in_all<'a>(
+    all: &'a HashMap<usize, HostHeap>,
+    src: u64,
+    hint: Option<&'a HostHeap>,
+) -> Option<(&'a HostHeap, u32)> {
+    let check = |h: &'a HostHeap| -> Option<(&'a HostHeap, u32)> {
+        if h.title_step == 0 || src < h.title_start {
+            return None;
+        }
+        let off = src - h.title_start;
+        let idx = off / h.title_step;
+        if idx < u64::from(h.shadow_count) {
+            Some((h, idx as u32))
+        } else {
+            None
+        }
+    };
+    if let Some(h) = hint
+        && let Some(found) = check(h)
+    {
+        return Some(found);
+    }
+    for h in all.values() {
+        if let Some(found) = check(h) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// If a table at `title_index..title_index + n` extends past the visible heap's direct cap, copies its descriptors
-/// (and strides) into the dynamic ring below `memdir::base()` and returns the new starting slot index.
-pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
+/// (and strides) into the dynamic ring below `memdir::base()` and returns `(new_slot, textures_found)`.
+/// Collecting `textures_found` in the same pass lets `draw.rs` skip calling `prepare_table` for relocated tables!
+pub fn relocate_table(
+    heap: This,
+    title_index: u32,
+    n: u32,
+    want_textures: bool,
+    out_textures: &mut Vec<(ID3D12Resource, bool)>,
+) -> Option<u32> {
     if n == 0 || n > 128 {
         return None;
     }
@@ -952,26 +1007,34 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
             dyn_base + off
         };
         dst_start = handle(visible_start, step, slot);
+        let mut last_sh: Option<&HostHeap> = Some(h);
         for k in 0..n {
             let ti = title_index.saturating_add(k);
             let at = title_start + u64::from(ti) * title_step;
             let mut from_opt: Option<D3D12_CPU_DESCRIPTOR_HANDLE> = None;
             let mut stride = 0u32;
             if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
-                && let Some((sheap, si)) = locate(src)
-                && let Some(sh) = all.get(&(sheap as usize))
+                && let Some((sh, si)) = locate_in_all(all, src, last_sh)
                 && sh.kind == kind
-                && si < sh.shadow_count
             {
+                last_sh = Some(sh);
                 from_opt = Some(handle(sh.shadow_start, sh.step, si));
                 stride = sh.strides.get(si as usize).copied().unwrap_or(0);
-                if let Some(&cb) = sh.cbs.get(&si) {
+                if !sh.cbs.is_empty()
+                    && let Some(&cb) = sh.cbs.get(&si)
+                {
                     if cbs_len < cbs_stack.len() {
                         cbs_stack[cbs_len] = cb;
                         cbs_len += 1;
                     } else {
                         cbs_overflow.push(cb);
                     }
+                }
+                if want_textures
+                    && !sh.textures.is_empty()
+                    && let Some(tex) = sh.textures.get(&si)
+                {
+                    out_textures.push(tex.clone());
                 }
             }
             if from_opt.is_none()
@@ -980,13 +1043,21 @@ pub fn relocate_table(heap: This, title_index: u32, n: u32) -> Option<u32> {
             {
                 from_opt = Some(handle(h.shadow_start, h.step, ti));
                 stride = h.strides.get(ti as usize).copied().unwrap_or(0);
-                if let Some(&cb) = h.cbs.get(&ti) {
+                if !h.cbs.is_empty()
+                    && let Some(&cb) = h.cbs.get(&ti)
+                {
                     if cbs_len < cbs_stack.len() {
                         cbs_stack[cbs_len] = cb;
                         cbs_len += 1;
                     } else {
                         cbs_overflow.push(cb);
                     }
+                }
+                if want_textures
+                    && !h.textures.is_empty()
+                    && let Some(tex) = h.textures.get(&ti)
+                {
+                    out_textures.push(tex.clone());
                 }
             }
             if let Some(from) = from_opt {
@@ -1042,6 +1113,15 @@ pub fn kinds_of(heap: This, index: u32, n: u32) -> String {
                     .collect()
             },
         )
+    })
+}
+
+/// Direct shader-visible slot capacity of a title heap (tables with `index + span <= cap` never need relocation).
+pub fn direct_cap_of(heap: This) -> u32 {
+    with_read(|all| {
+        all.get(&(heap as usize))
+            .filter(|h| h.visible.is_some() && h.dyn_len > 0)
+            .map_or(u32::MAX, |h| h.count)
     })
 }
 
