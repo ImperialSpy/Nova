@@ -557,6 +557,12 @@ pub struct NovaList {
     retired: Vec<(ID3D12CommandAllocator, u64, Vec<ID3D12Resource>)>,
     /// NOVA_DRED=1: the pipeline of each draw and dispatch recorded, in order (draw.rs `mark`).
     pub(crate) marks: Vec<String>,
+    /// NOVA_GPU_TIMES=1: its timestamps (gputime.rs).
+    pub(crate) times: crate::gputime::ListTimes,
+    /// Texture-to-buffer copies into the title's own memory, done on the CPU once the list ran (draw.rs).
+    pub(crate) readbacks: Vec<crate::draw::Readback>,
+    /// (Local diagnostic.) The last compute stages bound in this list (FNV names), newest last.
+    pub(crate) recent_compute: [u64; 4],
     /// Its last Close succeeded and it was not reset since: only such a list is run (running one D3D12 did not close
     /// removes the device: the debug layer's "Command lists must be successfully closed before execution").
     closed_ok: bool,
@@ -611,6 +617,9 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
             last: 0,
             retired: Vec::new(),
             marks: Vec::new(),
+            times: Default::default(),
+            readbacks: Vec::new(),
+            recent_compute: [0; 4],
             closed_ok: false,
         }))
     }
@@ -626,6 +635,9 @@ impl HostList for NovaList {
         self.closed_ok = false;
         self.draw = Default::default();
         self.marks.clear();
+        self.times.clear();
+        self.readbacks.clear();
+        self.recent_compute = [0; 4];
         let done = gpu().map_or(u64::MAX, |g| g.done());
         let mut held = std::mem::take(&mut self.held);
         held.extend(self.states.take_textures());
@@ -667,6 +679,7 @@ impl HostList for NovaList {
     fn close(&mut self) {
         crate::draw::closing(self);
         if self.open {
+            crate::gputime::closing(&self.list, &mut self.times);
             // SAFETY: an open list of ours.
             let closed = unsafe { self.list.Close() };
             self.closed_ok = closed.is_ok();
@@ -802,11 +815,14 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
     }
     drop(run);
     if let Ok(v) = result {
+        let mut readbacks = Vec::new();
         for l in lists.iter_mut() {
             if let Some(n) = l.as_any().downcast_mut::<NovaList>()
                 && n.work
             {
                 n.last = v;
+                readbacks.append(&mut n.readbacks);
+                crate::gputime::submitted(v, &n.times);
                 if crate::draw::dred_on() {
                     let mut s = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
                     s.push_back((n.list.as_raw() as usize, n.marks.clone()));
@@ -816,8 +832,13 @@ pub fn execute(lists: &mut [&mut Box<dyn HostList>]) {
                 }
             }
         }
+        // (Queued before the title's Signal, which follows this call: its fence is set after these are written.)
+        if !readbacks.is_empty() {
+            after_gpu(Box::new(move || crate::draw::read_back(readbacks)));
+        }
     }
     debug_messages();
+    crate::gputime::drain();
     EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     if result.is_err() {
         dred_report();

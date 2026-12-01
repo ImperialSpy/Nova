@@ -30,6 +30,9 @@ use windows::core::Interface;
 
 use crate::present::{NovaList, gpu};
 
+/// NOVA_DUMP (local diagnostic): what a pipeline's draws read (draw/dump.rs).
+mod dump;
+
 /// Draws run, draws left out (no host pipeline yet), dispatches run, dispatches left out, mesh dispatches run, draws
 /// left out for missing state (viewport, a mesh pipeline drawn as vertices...), root views at no host address.
 pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
@@ -846,7 +849,7 @@ pub fn log_mesh_stats() {
 }
 
 /// Texture copies run on the GPU: buffer-to-texture (uploads, video, UI), texture-to-texture, and dropped.
-pub static TEX_COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static TEX_COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 const UPLOAD_RING: u64 = 64 << 20;
 static UPLOAD_NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1126,7 +1129,301 @@ fn copy_texture(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src
         TEX_COPIES[1].fetch_add(1, Relaxed);
         return;
     }
-    TEX_COPIES[2].fetch_add(1, Relaxed);
+    // Texture (SUBRESOURCE_INDEX) -> buffer (PLACED_FOOTPRINT): the title's readbacks (the exposure's 1x1 and 5x1
+    // RGBA32F, which left out gave a black or a blown-out picture).
+    if src.kind == 0 && dst.kind == 1 {
+        copy_texture_to_buffer(l, dst, x, y, z, src, box_ptr);
+        return;
+    }
+    tex_pair_dropped("other copy kind", dst.resource, src.resource, dst.offset, src.offset);
+}
+
+/// Our scratch for texture-to-buffer copies whose destination D3D12 cannot take directly (offset not 512-aligned or
+/// pitch not 256-aligned): a ring, used in order on the one queue, left in COMMON after each use.
+const READ_RING: u64 = 16 << 20;
+static READ_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A texture-to-buffer copy waiting for the GPU: rows at `ring_at` in our readback ring, for the title's memory at `dst`.
+pub(crate) struct Readback {
+    ring_at: u64,
+    ring_pitch: u64,
+    dst: u64,
+    pitch: u64,
+    rows: u64,
+    row_bytes: u64,
+}
+
+struct ReadbackRing {
+    buffer: ID3D12Resource,
+    map: usize,
+}
+// SAFETY: D3D12 objects are free-threaded; `map` is a persistently mapped readback buffer.
+unsafe impl Send for ReadbackRing {}
+unsafe impl Sync for ReadbackRing {}
+
+static READBACK_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn readback_ring() -> Option<&'static ReadbackRing> {
+    static R: OnceLock<Option<ReadbackRing>> = OnceLock::new();
+    R.get_or_init(|| {
+        let g = gpu()?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: READ_RING,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        let _va = crate::mem::driver_allocates();
+        // SAFETY: plain creation of a readback buffer, mapped for good.
+        unsafe {
+            g.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut r,
+                )
+                .ok()?;
+            let buffer = r?;
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut p)).ok()?;
+            (!p.is_null()).then_some(ReadbackRing { buffer, map: p as usize })
+        }
+    })
+    .as_ref()
+}
+
+/// Once the GPU ran the lists: their texture-to-buffer copies into the title's memory (present.rs `execute`).
+pub(crate) fn read_back(work: Vec<Readback>) {
+    let Some(rb) = readback_ring() else {
+        return;
+    };
+    for r in work {
+        for row in 0..r.rows {
+            // SAFETY: rows our copy wrote into the mapped ring (the GPU is done with them); the title's own buffer
+            // memory, checked to hold `pitch * (rows - 1) + row_bytes` bytes from `dst`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (rb.map as *const u8).add((r.ring_at + row * r.ring_pitch) as usize),
+                    (r.dst as *mut u8).add((row * r.pitch) as usize),
+                    r.row_bytes as usize,
+                );
+            }
+        }
+        let n = READ_BACK.fetch_add(1, Relaxed);
+        // (Local diagnostic: what the title reads back, first 4 floats of each row's start: exposure values.)
+        if n % 100 == 0 {
+            // SAFETY: the bytes just written above (at least `row_bytes`, a multiple of 16 for these formats).
+            let f: Vec<String> = (0..(r.row_bytes / 4).min(20))
+                .map(|k| format!("{:.4}", unsafe { ((r.dst as *const u8).add(k as usize * 4) as *const f32).read_unaligned() }))
+                .collect();
+            tracing::warn!(target: "nova", n, frame = nova_d3d12x::frame::frames(), row_bytes = r.row_bytes, values = %f.join(" "), "nova copies: read back");
+        }
+    }
+}
+
+/// Texture-to-buffer copies written into the title's memory.
+pub static READ_BACK: AtomicU64 = AtomicU64::new(0);
+
+fn read_ring() -> Option<(&'static ID3D12Resource, u64)> {
+    static R: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
+    buffer_of_ours(&R)
+}
+
+fn transition(list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed for the call (ManuallyDrop).
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+        ..Default::default()
+    };
+    // SAFETY: an open list; a live resource in `before`.
+    unsafe { list.ResourceBarrier(&[b]) };
+}
+
+fn copy_texture_to_buffer(l: &mut NovaList, dst: CopyLocation, x: u32, y: u32, z: u32, src: CopyLocation, box_ptr: Option<*const D3D12_BOX>) {
+    let dropped = |why: &str| tex_pair_dropped(why, dst.resource, src.resource, dst.offset, src.offset);
+    let Some(src_tex) = crate::present::texture_of(src.resource) else {
+        return dropped("texture to buffer: no host texture");
+    };
+    if dst.resource.is_null() || dst.width == 0 || dst.height == 0 {
+        return dropped("texture to buffer: empty destination");
+    }
+    // SAFETY: one of our resource objects.
+    let dr = unsafe { &*dst.resource.cast::<nova_d3d12x::resource::Resource>() };
+    // SAFETY: a live host texture.
+    let sd = unsafe { src_tex.GetDesc() };
+    let src_sub = src.offset as u32;
+    if dr.desc.dimension != 1 || src_sub >= subresource_count(&sd) || x != 0 || y != 0 || z != 0 {
+        return dropped("texture to buffer: not a buffer, bad subresource or an offset into the footprint");
+    }
+    let fmt = if dst.format != 0 { nova_d3d12x::format::pc_format(dst.format) } else { sd.Format.0 as u32 };
+    let Some((eb, block)) = nova_d3d12x::resource::element(fmt) else {
+        return dropped("texture to buffer: unknown format");
+    };
+    let block = block.max(1) as u32;
+    let depth = dst.depth.max(1);
+    let rows = u64::from(dst.height.div_ceil(block)) * u64::from(depth);
+    let row_bytes = u64::from(dst.width.div_ceil(block)) * eb;
+    let pitch = u64::from(dst.row_pitch);
+    let Some(addr) = dr.address().checked_add(dst.offset) else {
+        return dropped("texture to buffer: address overflows");
+    };
+    // (The last row needs only its own bytes.)
+    let total = pitch.saturating_mul(rows.saturating_sub(1)) + row_bytes;
+    if pitch < row_bytes {
+        return dropped("texture to buffer: pitch below row");
+    }
+    let Some((buf, off, room)) = crate::mem::buffer_at(addr) else {
+        // Not on the card: the title's own memory (a readback buffer the CPU reads after its fence). Copied into our
+        // readback ring, and from there into the title's memory once the GPU ran the list (before the title's fence
+        // is set: present.rs `execute`).
+        if crate::mem::ours(addr) || dst.offset.saturating_add(total) > dr.desc.width {
+            return dropped("texture to buffer: destination neither on the card nor the buffer's own memory");
+        }
+        let Some(rb) = readback_ring() else {
+            return dropped("texture to buffer: no readback ring");
+        };
+        let ring_pitch = row_bytes.next_multiple_of(256);
+        let need = (ring_pitch * rows).next_multiple_of(512);
+        if need > READ_RING / 2 || u32::try_from(ring_pitch).is_err() {
+            return dropped("texture to buffer: too big for the readback ring");
+        }
+        let at = loop {
+            let now = READBACK_NEXT.load(Relaxed);
+            let start = if now + need > READ_RING { 0 } else { now };
+            if READBACK_NEXT.compare_exchange(now, start + need, Relaxed, Relaxed).is_ok() {
+                break start;
+            }
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(&src_tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+        };
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(&rb.buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: at,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(fmt as i32), Width: dst.width, Height: dst.height, Depth: depth, RowPitch: ring_pitch as u32 },
+                },
+            },
+        };
+        l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        mark_as(l, crate::gputime::KEY_COPY);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 24 {
+            READBACK_LOGS_LEFT.fetch_sub(1, Relaxed);
+            let recent: Vec<String> =
+                RECENT_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|h| format!("{h:016x}")).collect();
+            tracing::warn!(target: "nova", width = dst.width, height = dst.height, depth, fmt, pitch, at = format_args!("{addr:#x}"), src_sub, ?recent, "nova copies: a texture-to-buffer copy read back into the title's memory");
+        }
+        // SAFETY: an open list; our readback ring (always COPY_DEST), an aligned footprint inside it; the texture in
+        // COPY_SOURCE.
+        unsafe { l.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, box_ptr) };
+        l.readbacks.push(Readback { ring_at: at, ring_pitch, dst: addr, pitch, rows, row_bytes });
+        l.held.push(src_tex);
+        l.work = true;
+        TEX_COPIES[3].fetch_add(1, Relaxed);
+        return;
+    };
+    if total > room {
+        return dropped("texture to buffer: past the buffer");
+    }
+    let footprint = |offset: u64, row_pitch: u32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: offset,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(fmt as i32), Width: dst.width, Height: dst.height, Depth: depth, RowPitch: row_pitch },
+    };
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed for the call (ManuallyDrop).
+        pResource: unsafe { std::mem::transmute_copy(&src_tex) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+    };
+    l.states.want(&l.list, &src_tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
+        ..Default::default()
+    };
+    mark_as(l, crate::gputime::KEY_COPY);
+    let direct = off % 512 == 0 && pitch % 256 == 0 && u32::try_from(pitch).is_ok();
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::warn!(target: "nova", width = dst.width, height = dst.height, depth, fmt, pitch, offset = off, direct, src_sub, "nova copies: a texture-to-buffer copy");
+    }
+    if direct {
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(&buf) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint(off, pitch as u32) },
+        };
+        // SAFETY: an open list; the title's buffer (promoted from COMMON, as `copy`'s) and a live host texture in
+        // COPY_SOURCE; a 512/256-aligned footprint inside the buffer.
+        unsafe {
+            l.list.ResourceBarrier(&[uav.clone()]);
+            l.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, box_ptr);
+            l.list.ResourceBarrier(&[uav]);
+        }
+    } else {
+        // Through our scratch at a 256-aligned pitch, then row by row into the title's buffer.
+        let Some((ring, _)) = read_ring() else {
+            return dropped("texture to buffer: no scratch");
+        };
+        let ring_pitch = row_bytes.next_multiple_of(256);
+        let need = (ring_pitch * rows).next_multiple_of(512);
+        if need > READ_RING / 2 {
+            return dropped("texture to buffer: too big for the scratch");
+        }
+        let at = loop {
+            let now = READ_NEXT.load(Relaxed);
+            let start = if now + need > READ_RING { 0 } else { now };
+            if READ_NEXT.compare_exchange(now, start + need, Relaxed, Relaxed).is_ok() {
+                break start;
+            }
+        };
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call (ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(ring) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint(at, ring_pitch as u32) },
+        };
+        transition(&l.list, ring, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an open list; our scratch in COPY_DEST, an aligned footprint inside it; the texture in COPY_SOURCE.
+        unsafe { l.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, box_ptr) };
+        transition(&l.list, ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        // SAFETY: an open list; the title's buffer (promoted from COMMON), rows inside it (`total <= room`).
+        unsafe {
+            l.list.ResourceBarrier(&[uav.clone()]);
+            for r in 0..rows {
+                l.list.CopyBufferRegion(&buf, off + r * pitch, ring, at + r * ring_pitch, row_bytes);
+            }
+            l.list.ResourceBarrier(&[uav]);
+        }
+        transition(&l.list, ring, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+    l.held.push(src_tex);
+    l.work = true;
+    TEX_COPIES[3].fetch_add(1, Relaxed);
 }
 
 fn copy_resource_tex(l: &mut NovaList, dst: This, src: This) {
@@ -1179,7 +1476,7 @@ fn copy(l: &mut NovaList, dst: u64, src: u64, len: u64) {
                 Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
                 ..Default::default()
             };
-            mark(l);
+            mark_as(l, crate::gputime::KEY_COPY);
             // SAFETY: an open list; live host buffers, `len` bytes inside both regions, not overlapping.
             unsafe {
                 l.list.ResourceBarrier(&[b.clone()]);
@@ -1348,6 +1645,13 @@ pub(crate) fn dred_on() -> bool {
 }
 
 fn mark(l: &mut NovaList) {
+    let key = l.draw.pipeline;
+    mark_as(l, key);
+}
+
+/// `mark`, timed (NOVA_GPU_TIMES, gputime.rs) as `key`: the pipeline, or gputime::KEY_COPY.
+fn mark_as(l: &mut NovaList, key: usize) {
+    crate::gputime::stamp(&l.list, &mut l.times, key);
     if !dred_on() {
         return;
     }
@@ -2077,5 +2381,23 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             REC_TIME[3].fetch_add(t_views.elapsed().as_nanos() as u64, Relaxed);
         }
     }
+    dump::bound(l, hp, compute);
+    if compute && let Some(st) = hp.stages.first() {
+        l.recent_compute.rotate_left(1);
+        l.recent_compute[3] = st.shader.hash;
+        // (Local diagnostic: the last compute stages recorded on any list, for the readback copies' log.)
+        if READBACK_LOGS_LEFT.load(Relaxed) > 0 {
+            let mut r = RECENT_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+            if r.last() != Some(&st.shader.hash) {
+                if r.len() >= 12 {
+                    r.remove(0);
+                }
+                r.push(st.shader.hash);
+            }
+        }
+    }
     true
 }
+
+static RECENT_COMPUTE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static READBACK_LOGS_LEFT: AtomicU64 = AtomicU64::new(24);

@@ -31,6 +31,8 @@ mod library;
 mod placed;
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod gputime;
 
 use nova_d3d12x::device::{self, Backend};
 use nova_d3d12x::object::{HRESULT, Iid, NOTE, REPORT, This};
@@ -378,6 +380,8 @@ fn status() {
                     tex_buf_copies = draw::TEX_COPIES[0].load(Relaxed),
                     tex_tex_copies = draw::TEX_COPIES[1].load(Relaxed),
                     tex_copies_dropped = draw::TEX_COPIES[2].load(Relaxed),
+                    tex_to_buf_copies = draw::TEX_COPIES[3].load(Relaxed),
+                    tex_read_back = draw::READ_BACK.load(Relaxed),
                     tables_relocated = descriptor::RELOCATED.load(Relaxed),
                     ring_waits = descriptor::RING_WAITS.load(Relaxed),
                     cpu_ring_mb = placed::CPU_RING_BYTES.load(Relaxed) >> 20,
@@ -402,6 +406,7 @@ fn status() {
                     "nova textures"
                 );
                 draw::log_mesh_stats();
+                gputime::report();
                 let v = |i: usize| nova_d3d12x::view::COUNTS[i].load(Relaxed);
                 let d = |i: usize| descriptor::COUNTS[i].load(Relaxed);
                 tracing::warn!(
