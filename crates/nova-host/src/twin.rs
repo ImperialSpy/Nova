@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -66,7 +66,7 @@ struct Twins {
     by_colour: HashMap<usize, Arc<Twin>>,
 }
 
-static TWINS: Mutex<Option<Twins>> = Mutex::new(None);
+static TWINS: RwLock<Option<Twins>> = RwLock::new(None);
 /// Any twin made: lookups are skipped until then.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -172,7 +172,11 @@ fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<Plane> {
 }
 
 fn with<R>(f: impl FnOnce(&mut Twins) -> R) -> R {
-    f(TWINS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
+    f(TWINS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
+}
+
+fn with_read<R: Default>(f: impl FnOnce(&Twins) -> R) -> R {
+    TWINS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(R::default, f)
 }
 
 /// The colour twin of host depth texture `depth` an unordered access view names, made at the first such view: of a
@@ -180,7 +184,7 @@ fn with<R>(f: impl FnOnce(&mut Twins) -> R) -> R {
 /// depth plane's. `None` for a multisampled texture or another format.
 pub fn colour_for(device: &ID3D12Device, depth: &ID3D12Resource, stencil: bool) -> Option<ID3D12Resource> {
     let key = depth.as_raw() as usize;
-    if let Some(t) = with(|all| all.by_depth.get(&key).cloned()) {
+    if let Some(t) = with_read(|all| all.by_depth.get(&key).cloned()) {
         return Some(pick(&t, stencil));
     }
     // SAFETY: a live resource.
@@ -259,7 +263,7 @@ pub fn use_depth(l: &mut NovaList, depth: &ID3D12Resource, how: DepthUse) {
     if !ANY.load(Relaxed) {
         return;
     }
-    let Some(t) = with(|all| all.by_depth.get(&(depth.as_raw() as usize)).cloned()) else {
+    let Some(t) = with_read(|all| all.by_depth.get(&(depth.as_raw() as usize)).cloned()) else {
         return;
     };
     if how != DepthUse::Overwrite && t.newer.load(Relaxed) == TWIN_NEWER {
@@ -285,7 +289,7 @@ pub fn use_colour(l: &mut NovaList, colour: &ID3D12Resource) {
     if !ANY.load(Relaxed) {
         return;
     }
-    let Some(t) = with(|all| all.by_colour.get(&(colour.as_raw() as usize)).cloned()) else {
+    let Some(t) = with_read(|all| all.by_colour.get(&(colour.as_raw() as usize)).cloned()) else {
         return;
     };
     if t.newer.load(Relaxed) == DEPTH_NEWER {

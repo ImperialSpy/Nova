@@ -867,7 +867,7 @@ impl HostList for NovaList {
     fn command(&mut self, c: &nova_d3d12x::host::Command<'_>) {
         let t0 = std::time::Instant::now();
         crate::draw::command(self, c);
-        TIMING[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.draw.rec_total_ns += t0.elapsed().as_nanos() as u64;
     }
 }
 
@@ -944,16 +944,6 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
             if due {
                 crate::mem::refresh_cpu_mirrors();
             }
-        }
-    }
-    // Refresh CPU-rewritten single-mip placed textures (UI/glyph atlases, video planes) once per frame right BEFORE
-    // `placed::record()` so glyphs uploaded by the CPU land in the same frame they are drawn.
-    {
-        let f = PRESENT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-        if TEX_WATCH_FRAME.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
-            let t_tex = std::time::Instant::now();
-            crate::placed::refresh_cpu_textures();
-            TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
     // Textures to detile before these lists read them (placed.rs).
@@ -1970,8 +1960,6 @@ static LAST_PRESENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 pub static PRESENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Frame number for which `execute()` already ran `refresh_cpu_mirrors()` (avoids triple-sweeping in menu/video).
 static MIRROR_SWEEP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-/// Frame number for which `execute()` already ran `refresh_cpu_textures()` (syncs UI/glyph uploads to the same frame).
-static TEX_WATCH_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     let cur_frame = PRESENT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1988,8 +1976,9 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         crate::mem::refresh_cpu_mirrors();
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    // Refresh CPU-rewritten single-mip placed textures if `execute()` did not already sweep this frame.
-    if TEX_WATCH_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
+    // Refresh CPU-rewritten single-mip placed textures (Bink video planes, UI/glyph atlases) at frame end so
+    // multi-buffered video frames stay strictly in order.
+    {
         let t_tex = std::time::Instant::now();
         crate::placed::refresh_cpu_textures();
         TIMING[2].fetch_add(t_tex.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

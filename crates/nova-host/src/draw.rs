@@ -87,9 +87,9 @@ pub struct Root {
     table_reloc: [(u64, u32, Option<u32>); SLOTS],
     /// Per-list cache of `(handle, max_span, prepped_textures)` so unchanged root tables skip `prepare_table`.
     table_prepped: [(u64, u32, bool); SLOTS],
-    /// 16-entry per-list ring cache of recently relocated `(handle, max_span, relocated_slot)` so alternating
-    /// between material/light tables A/B/C on the same slot reuses the `dyn_ring` copy in ~5 ns!
-    recent_reloc: [(u64, u32, u32); 16],
+    /// 64-entry per-list ring cache of recently relocated `(handle, max_span, relocated_slot)` so alternating
+    /// between material/light tables on the same slot reuses the `dyn_ring` copy in ~5 ns!
+    recent_reloc: [(u64, u32, u32); 64],
     recent_next: usize,
 }
 
@@ -102,7 +102,7 @@ impl Default for Root {
             constants: Box::new([[0; 64]; SLOTS]),
             table_reloc: [(0, 0, None); SLOTS],
             table_prepped: [(0, 0, false); SLOTS],
-            recent_reloc: [(0, 0, 0); 16],
+            recent_reloc: [(0, 0, 0); 64],
             recent_next: 0,
         }
     }
@@ -112,7 +112,7 @@ impl Root {
     fn clear_table_cache(&mut self) {
         self.table_reloc = [(0, 0, None); SLOTS];
         self.table_prepped = [(0, 0, false); SLOTS];
-        self.recent_reloc = [(0, 0, 0); 16];
+        self.recent_reloc = [(0, 0, 0); 64];
         self.recent_next = 0;
     }
 
@@ -139,7 +139,7 @@ impl Root {
             }
         }
         self.recent_reloc[self.recent_next] = (handle, span, slot);
-        self.recent_next = (self.recent_next + 1) & 15;
+        self.recent_next = (self.recent_next + 1) & 63;
     }
 }
 
@@ -158,8 +158,11 @@ pub struct State {
     pipeline_has_depth: bool,
     /// Cached whether the currently bound compute pipeline is `CS_ScreenProbes_TemporalResolve`.
     is_probe_resolve: bool,
-    /// Reusable scratch buffer for textures collected during `relocate_table`.
+    /// Reusable scratch buffer for textures collected during `relocate_table` / `prepare_table`.
     reloc_texs: Vec<(ID3D12Resource, bool)>,
+    /// Per-list recording time accumulators (flushed once in `closing()` to avoid cross-core atomic false sharing).
+    pub(crate) rec_total_ns: u64,
+    rec_ns: [u64; 6],
     /// What was last set on the host list (to set it again only when it changed).
     set_pipeline: usize,
     set_heaps: [usize; 2],
@@ -231,7 +234,12 @@ fn note_replay(l: &mut NovaList, c: &Command<'_>) {
                 r.vertex[i] = Some(views.and_then(|v| v.get(i - start as usize).copied()));
             }
         }
-        Command::Targets { targets, depth } => r.targets = Some((targets.to_vec(), depth)),
+        Command::Targets { targets, depth } => {
+            let (v, d) = r.targets.get_or_insert_with(|| (Vec::new(), None));
+            v.clear();
+            v.extend_from_slice(targets);
+            *d = depth;
+        }
         _ => {}
     }
 }
@@ -489,12 +497,22 @@ fn dsv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Res
 
 /// The list closes: nothing to put back (states.rs: the next list's prelude starts from where this one leaves
 /// its textures).
-pub fn closing(_l: &mut NovaList) {}
+pub fn closing(l: &mut NovaList) {
+    if l.draw.rec_total_ns != 0 {
+        crate::present::TIMING[3].fetch_add(std::mem::take(&mut l.draw.rec_total_ns), Relaxed);
+    }
+    for (i, ns) in l.draw.rec_ns.iter_mut().enumerate() {
+        if *ns != 0 {
+            REC_TIME[i].fetch_add(std::mem::take(ns), Relaxed);
+        }
+    }
+}
 
 pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
     // On unless NOVA_DEPTH_CLEAR=0 (once it removed the device; since 878abcb it runs, and without it depth is never
     // cleared).
-    if !l.open || !on() || std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "0") {
+    static CLEAR_OFF: OnceLock<bool> = OnceLock::new();
+    if !l.open || !on() || *CLEAR_OFF.get_or_init(|| std::env::var("NOVA_DEPTH_CLEAR").is_ok_and(|v| v == "0")) {
         return;
     }
     // (A clear writes: DEPTH_WRITE whatever the view's flags.)
@@ -539,15 +557,39 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
         Command::Pipeline(p) => {
             if l.draw.pipeline != p as usize {
                 l.draw.pipeline = p as usize;
-                let pp = nova_d3d12x::pipeline::pipeline(p);
-                l.draw.pipeline_has_depth = pp.is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0));
-                l.draw.is_probe_resolve = crate::ambient::level() > 0.0
-                    && pp.is_some_and(|pp| {
-                        pp.shaders.iter().any(|s| {
-                            s.stage == "compute"
-                                && s.bytes.windows(b"CS_ScreenProbes_TemporalResolve".len()).any(|w| w == b"CS_ScreenProbes_TemporalResolve")
-                        })
-                    });
+                static PIPE_INFO: std::sync::RwLock<Option<std::collections::HashMap<usize, (bool, bool)>>> =
+                    std::sync::RwLock::new(None);
+                let cached = PIPE_INFO
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|m| m.get(&(p as usize)).copied());
+                let (has_depth, is_probe) = match cached {
+                    Some(v) => v,
+                    None => {
+                        let pp = nova_d3d12x::pipeline::pipeline(p);
+                        let v = (
+                            pp.is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0)),
+                            crate::ambient::level() > 0.0
+                                && pp.is_some_and(|pp| {
+                                    pp.shaders.iter().any(|s| {
+                                        s.stage == "compute"
+                                            && s.bytes
+                                                .windows(b"CS_ScreenProbes_TemporalResolve".len())
+                                                .any(|w| w == b"CS_ScreenProbes_TemporalResolve")
+                                    })
+                                }),
+                        );
+                        PIPE_INFO
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert_with(Default::default)
+                            .insert(p as usize, v);
+                        v
+                    }
+                };
+                l.draw.pipeline_has_depth = has_depth;
+                l.draw.is_probe_resolve = is_probe;
             }
         }
         Command::Heaps(h) => {
@@ -751,7 +793,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             } else {
                 None
             };
-            REC_TIME[4].fetch_add(t_ind.elapsed().as_nanos() as u64, Relaxed);
+            l.draw.rec_ns[4] += t_ind.elapsed().as_nanos() as u64;
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
             }
@@ -2099,7 +2141,7 @@ fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option
             dsv.as_ref().map(|h| h as *const _),
         )
     };
-    REC_TIME[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    l.draw.rec_ns[5] += t0.elapsed().as_nanos() as u64;
 }
 
 /// The host value of a user-data dword the host computes.
@@ -2408,7 +2450,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     }
                 }
             }
-            REC_TIME[0].fetch_add(t_rel.elapsed().as_nanos() as u64, Relaxed);
+            l.draw.rec_ns[0] += t_rel.elapsed().as_nanos() as u64;
             // Batch `prepare_table` ONCE per table slot `s`, skipping unchanged tables already prepared in this list.
             let t_prep = std::time::Instant::now();
             for (tex, is_uav) in reloc_texs.drain(..) {
@@ -2435,7 +2477,6 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 };
                 l.states.want(&l.list, &tex, wanted);
             }
-            l.draw.reloc_texs = reloc_texs;
             let mut m = table_mask;
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
@@ -2452,7 +2493,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 };
                 let do_ensure = relocated[s].is_none();
                 if do_ensure || want_textures {
-                    for (tex, is_uav) in crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures) {
+                    reloc_texs.clear();
+                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs);
+                    for (tex, is_uav) in reloc_texs.drain(..) {
                         let raw = tex.as_raw();
                         if !compute
                             && (l.draw.colour.iter().any(|c| c.as_raw() == raw)
@@ -2479,7 +2522,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 }
                 l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_textures || (ph == handle && ptex));
             }
-            REC_TIME[1].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
+            l.draw.reloc_texs = reloc_texs;
+            l.draw.rec_ns[1] += t_prep.elapsed().as_nanos() as u64;
             let root = &l.draw.roots[r_idx];
             // Views the program picks from a table by a root constant (victory-shader RootIndexedView: byte offset +
             // constant << shift from the table's start; victory-gpu draw.rs brings them into its fresh tables the same
@@ -2505,7 +2549,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
                 crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
             }
-            REC_TIME[2].fetch_add(t_bl.elapsed().as_nanos() as u64, Relaxed);
+            l.draw.rec_ns[2] += t_bl.elapsed().as_nanos() as u64;
             let t_views = std::time::Instant::now();
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
                 MEMORY_USERS.fetch_add(1, Relaxed);
@@ -2605,7 +2649,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     }
                 }
             }
-            REC_TIME[3].fetch_add(t_views.elapsed().as_nanos() as u64, Relaxed);
+            l.draw.rec_ns[3] += t_views.elapsed().as_nanos() as u64;
         }
     }
     dump::bound(l, hp, compute);

@@ -695,6 +695,41 @@ unsafe fn copy_pairs(
         unsafe { device.CopyDescriptorsSimple(1, pairs[0].0, pairs[0].1, kind) };
         return;
     }
+    if pairs.len() <= 64 {
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+        let mut dst_sizes = [0u32; 64];
+        let mut src_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+        let mut src_sizes = [0u32; 64];
+        let (mut dc, mut sc) = (0usize, 0usize);
+        for &(d, s) in pairs {
+            if dc > 0 && d.ptr == dst_starts[dc - 1].ptr + (dst_sizes[dc - 1] as usize) * step {
+                dst_sizes[dc - 1] += 1;
+            } else {
+                dst_starts[dc] = d;
+                dst_sizes[dc] = 1;
+                dc += 1;
+            }
+            if sc > 0 && s.ptr == src_starts[sc - 1].ptr + (src_sizes[sc - 1] as usize) * step {
+                src_sizes[sc - 1] += 1;
+            } else {
+                src_starts[sc] = s;
+                src_sizes[sc] = 1;
+                sc += 1;
+            }
+        }
+        unsafe {
+            device.CopyDescriptors(
+                dc as u32,
+                dst_starts.as_ptr(),
+                Some(dst_sizes.as_ptr()),
+                sc as u32,
+                src_starts.as_ptr(),
+                Some(src_sizes.as_ptr()),
+                kind,
+            );
+        }
+        return;
+    }
     let mut dst_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(pairs.len());
     let mut dst_sizes: Vec<u32> = Vec::with_capacity(pairs.len());
     let mut src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(pairs.len());
@@ -739,14 +774,14 @@ pub fn prepare_table(
     n: u32,
     do_ensure: bool,
     want_textures: bool,
-) -> Vec<(ID3D12Resource, bool)> {
+    texs: &mut Vec<(ID3D12Resource, bool)>,
+) {
     let Some(g) = gpu() else {
-        return Vec::new();
+        return;
     };
     let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
     let mut cbs_len = 0usize;
     let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
-    let mut texs: Vec<(ID3D12Resource, bool)> = Vec::new();
     // Fast path: shared read lock — check if any slot actually needs `ensure` before taking a write lock!
     let need_write = with_read(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
@@ -810,8 +845,13 @@ pub fn prepare_table(
         false
     });
     if need_write {
-        let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
-        let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
+        const STACK_PAIRS: usize = 128;
+        let zero_pair = (D3D12_CPU_DESCRIPTOR_HANDLE::default(), D3D12_CPU_DESCRIPTOR_HANDLE::default());
+        let mut shadow_stack = [zero_pair; STACK_PAIRS];
+        let mut visible_stack = [zero_pair; STACK_PAIRS];
+        let mut pair_len = 0usize;
+        let mut shadow_overflow: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
+        let mut visible_overflow: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
         let mut copy_step = 0usize;
         let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         with(|all| {
@@ -849,8 +889,14 @@ pub fn prepare_table(
                     let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
                     let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
                     let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
-                    shadow_pairs.push((to_shadow, from));
-                    visible_pairs.push((to_visible, from));
+                    if pair_len < STACK_PAIRS {
+                        shadow_stack[pair_len] = (to_shadow, from);
+                        visible_stack[pair_len] = (to_visible, from);
+                        pair_len += 1;
+                    } else {
+                        shadow_overflow.push((to_shadow, from));
+                        visible_overflow.push((to_visible, from));
+                    }
                     ENSURED.fetch_add(1, Relaxed);
                     if let Some(hm) = all.get_mut(&(heap as usize)) {
                         if let Some(e) = hm.sources.get_mut(i as usize) {
@@ -893,11 +939,15 @@ pub fn prepare_table(
             }
         });
         // Run batched D3D12 descriptor copies OUTSIDE the `HEAPS` lock so all 8 worker threads copy in parallel!
-        if !shadow_pairs.is_empty() {
+        if pair_len > 0 {
             // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
             unsafe {
-                copy_pairs(&g.device, &shadow_pairs, copy_step, copy_kind);
-                copy_pairs(&g.device, &visible_pairs, copy_step, copy_kind);
+                copy_pairs(&g.device, &shadow_stack[..pair_len], copy_step, copy_kind);
+                copy_pairs(&g.device, &visible_stack[..pair_len], copy_step, copy_kind);
+                if !shadow_overflow.is_empty() {
+                    copy_pairs(&g.device, &shadow_overflow, copy_step, copy_kind);
+                    copy_pairs(&g.device, &visible_overflow, copy_step, copy_kind);
+                }
             }
         }
     }
@@ -907,7 +957,6 @@ pub fn prepare_table(
     for r in cbs_overflow {
         r.run();
     }
-    texs
 }
 
 /// Brings in any bindless slots copied into a visible view heap by title `memcpy` (for shaders using SLOT_STRIDES = 255
