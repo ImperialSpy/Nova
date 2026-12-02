@@ -1,5 +1,5 @@
 param(
-    # The dumped title's executable (or its install folder).
+    # The dumped title's executable, or its install folder.
     [Parameter(Mandatory)][string]$Game,
     # One folder per run (queue-timeline-<time>) is made under this.
     [string]$OutputRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) 'results'),
@@ -80,7 +80,10 @@ $diag = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $diag -PathType Leaf)) { throw "Build the $Build profile first. See docs/replay.md." }
 if ($InputRecord -and $InputReplay) { throw 'Use either -InputRecord or -InputReplay.' }
 if ($InputReplay -and -not (Test-Path -LiteralPath $InputReplay -PathType Leaf)) { throw "Input replay file not found at $InputReplay" }
-if (-not (Test-Path -LiteralPath $Game -PathType Leaf)) { throw "Game executable not found at $Game" }
+. (Join-Path $PSScriptRoot 'find-title.ps1')
+$found = Resolve-TitleExe $Game
+if (-not $found) { throw "No title executable at $Game" }
+$Game = $found
 if ($OutputRoot.Contains(',')) { throw 'The trace destination must not contain a comma.' }
 if ($HostTexturePack) {
     if (-not $RtxIo) { throw 'Use -RtxIo with -HostTexturePack.' }

@@ -12,7 +12,7 @@ $watcher = Join-Path $scripts 'watch-rig.ps1'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('play-rig-tests-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $home_ = Join-Path $root 'home'
-$game = Join-Path $root 'game'
+$game = Join-Path $root 'game\title.exe'
 $fake = Join-Path $root 'bin\victory.exe'
 New-Item -ItemType Directory -Force (Join-Path $home_ 'logs'), (Join-Path $home_ 'cache\pipelines'), (Join-Path $home_ 'data\7952987A'), (Split-Path $game), (Split-Path $fake) | Out-Null
 Set-Content $game 'placeholder' -Encoding ASCII

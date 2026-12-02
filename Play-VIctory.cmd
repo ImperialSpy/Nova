@@ -5,8 +5,8 @@ if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
   exit /b 2
 )
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\game"
-if not exist "%VICTORY_GAME_DIR%" (
-  echo Set VICTORY_GAME_DIR to your own dump folder containing the title's executable. 1>&2
+if not exist "%VICTORY_GAME_DIR%\" (
+  echo Set VICTORY_GAME_DIR to your own dump folder, the one with the title's executable. 1>&2
   exit /b 2
 )
 set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"

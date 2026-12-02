@@ -50,6 +50,10 @@ param(
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'find-title.ps1')
+# A dump folder: the title's executable in it, found by what it is.
+$found = Resolve-TitleExe $Exe
+if ($found) { $Exe = $found }
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'

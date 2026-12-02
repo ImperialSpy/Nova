@@ -253,7 +253,7 @@ fn changed_copy(exe: &Path) -> String {
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of the supported retail version (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
+            "{} is not the unchanged retail executable this layer supports (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
             exe.display()
         ),
     }
@@ -1819,7 +1819,7 @@ mod tests {
     fn a_changed_executable_is_told_what_starts_without_the_patch() {
         let dir = std::env::temp_dir().join(format!("victory-changed-exe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("the title's executable");
+        let exe = dir.join("title.exe");
         std::fs::write(&exe, b"not the retail build").unwrap();
         let told = super::changed_copy(&exe);
         assert!(told.contains(&exe.display().to_string()) && told.contains("restore it"), "{told}");

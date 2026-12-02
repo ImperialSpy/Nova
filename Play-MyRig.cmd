@@ -1,7 +1,7 @@
 @echo off
 rem Double click: checks this PC, then starts the game with settings worked out for it (scripts\play-rig.ps1,
 rem docs\rig-launcher.md). ASCII only.
-rem   Play-MyRig.cmd                     check, then play (asks once for the title's executable)
+rem   Play-MyRig.cmd                     check, then play (asks once for the game's folder)
 rem   Play-MyRig.cmd -Check              only the checks, the settings and the command
 rem   Play-MyRig.cmd -Summary            what the newest run's log says
 rem   Play-MyRig.cmd -Cores pcores       the title's threads on the fast cores as well (compare with -Summary)

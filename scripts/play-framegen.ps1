@@ -28,10 +28,12 @@ $repo = Split-Path $PSScriptRoot -Parent
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
+. (Join-Path $PSScriptRoot 'find-title.ps1')
+. (Join-Path $PSScriptRoot 'find-title.ps1')
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
     # -LiteralPath: folder names with [ ] (common in downloads) are not wildcard patterns.
-    if (-not $d -or -not (Test-Path -LiteralPath (Join-Path $d 'the title's executable'))) { return $false }
+    if (-not $d -or -not (Find-TitleExe $d)) { return $false }
     return (Test-Path -LiteralPath (Join-Path $d 'shaders.rpf')) -or (Test-Path -LiteralPath (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
@@ -53,7 +55,7 @@ if (-not (Test-GameDir $GameDir)) {
     Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
     exit 1
 }
-$gameExe = Join-Path $GameDir 'the title's executable'
+$gameExe = Find-TitleExe $GameDir
 
 switch ($Mode) {
     '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }

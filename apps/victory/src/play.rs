@@ -1,6 +1,6 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's the title's executable, is all
+//! program alone, put beside the title's executable, is all
 //! there is to start. What `scripts\play-nvidia.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
@@ -35,8 +35,49 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// The title's executable, looked for beside this program.
-const GAME: &str = "the title's executable";
+/// Finds the title's executable in `dir`: an `.exe` that is an Xbox build (a PE
+/// image with an `.xbld` section), not this program; the largest when there are
+/// several. The dump's executable is found by what it is, not by its name.
+pub(crate) fn find_title(dir: &Path) -> Option<PathBuf> {
+    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let is_exe = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let Ok(meta) = entry.metadata() else { continue };
+        if !is_exe || !meta.is_file() || std::fs::canonicalize(&path).ok() == me || !is_xbox_build(&path) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(size, _)| meta.len() > *size) {
+            best = Some((meta.len(), path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Whether the PE image at `path` has an `.xbld` section (an Xbox build).
+fn is_xbox_build(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![0u8; 4096];
+    let Ok(read) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
+        return false;
+    };
+    let head = &head[..read];
+    let u16_at = |at: usize| head.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let u32_at = |at: usize| head.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if head.get(..2) != Some(b"MZ".as_slice()) {
+        return false;
+    }
+    let Some(pe) = u32_at(0x3c) else { return false };
+    if head.get(pe..pe + 4) != Some(b"PE\0\0".as_slice()) {
+        return false;
+    }
+    let (Some(sections), Some(optional)) = (u16_at(pe + 6), u16_at(pe + 20)) else {
+        return false;
+    };
+    let table = pe + 24 + optional;
+    (0..sections).any(|i| head.get(table + i * 40..table + i * 40 + 8).is_some_and(|name| name.starts_with(b".xbld")))
+}
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -229,8 +270,8 @@ const S_SIZES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("5
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: the title's executable beside
-    /// this program, else in the current folder.
+    /// The title's executable, or its folder. Without it: the title's
+    /// executable beside this program, else in the current folder.
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
@@ -1364,11 +1405,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
+        Some(dir) if dir.is_dir() => find_title(dir)
+            .with_context(|| format!("no Xbox build's .exe in {}: name the title's executable", dir.display()))?,
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
+        None => [here.clone(), PathBuf::from(".")].iter().find_map(|dir| find_title(dir)).with_context(|| {
             format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
+                "no title executable beside this program ({}): put the program into your own dump's folder, \
+                 or name the title's executable (`victory play <path to the dump's .exe>`)",
                 here.display()
             )
         })?,
@@ -1857,21 +1900,51 @@ mod tests {
         );
     }
 
+    /// A minimal PE header with one section of the given name.
+    fn pe_with_section(name: &[u8]) -> Vec<u8> {
+        let mut image = vec![0u8; 1024];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        image[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+        let table = 0x80 + 24 + 0xf0;
+        image[table..table + name.len()].copy_from_slice(name);
+        image
+    }
+
+    #[test]
+    fn the_title_is_found_by_its_xbox_section_not_its_name() {
+        let dir = std::env::temp_dir().join(format!("victory-find-title-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(find_title(&dir), None);
+        std::fs::write(dir.join("tool.exe"), pe_with_section(b".text")).unwrap();
+        std::fs::write(dir.join("notes.txt"), pe_with_section(b".xbld")).unwrap();
+        assert_eq!(find_title(&dir), None, "a PC program and a non-.exe are not the title");
+        std::fs::write(dir.join("Anything.EXE"), pe_with_section(b".xbld")).unwrap();
+        assert_eq!(find_title(&dir), Some(dir.join("Anything.EXE")));
+        let mut bigger = pe_with_section(b".xbld");
+        bigger.resize(4096, 0);
+        std::fs::write(dir.join("second.exe"), bigger).unwrap();
+        assert_eq!(find_title(&dir), Some(dir.join("second.exe")), "the largest Xbox build wins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
         let plain = |p: &str| without_verbatim_prefix(Path::new(p));
         assert_eq!(
-            plain(r"\\?\C:\Games\Title"),
-            Path::new(r"C:\Games\Title")
+            plain(r"\\?\C:\Games\Title\title.exe"),
+            Path::new(r"C:\Games\Title\title.exe")
         );
         // What `canonicalize` gives a title on a network share or mapped drive: still a share.
         assert_eq!(
-            plain(r"\\?\UNC\nas\games\Title"),
-            Path::new(r"\\nas\games\Title")
+            plain(r"\\?\UNC\nas\games\Title\title.exe"),
+            Path::new(r"\\nas\games\Title\title.exe")
         );
         assert_eq!(
-            plain(r"D:\dump"),
-            Path::new(r"D:\dump")
+            plain(r"D:\dump\title.exe"),
+            Path::new(r"D:\dump\title.exe")
         );
     }
 

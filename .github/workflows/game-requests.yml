@@ -27,7 +27,7 @@ jobs:
           script: |
             // RULES-START
             // What the game itself is called in a request: a dump, its files, the 200+ GB download, the leak.
-            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|\x67\x74\x61 ?(?:vi|6)\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|the title|scarlett exe|(?:main|retail|original|xbox|console|real) (?:game )?exe(?:cutable)?\b|game ?exe(?:cutable)?\b|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
+            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|\x67\x74\x61 ?(?:vi|6)\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|scarlett exe|(?:main|retail|original|xbox|console|real) (?:game )?exe(?:cutable)?\b|game ?exe(?:cutable)?\b|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
             const ASKS = [
               // where/how ... get/find/download ... <game>
               new RegExp(String.raw`\b(?:where|how)\b[^.?!\n]{0,25}?\b(?:get|find|download|obtain|grab|buy|acquire)\b[^.?!\n]{0,15}?` + GAME, 'i'),
@@ -49,7 +49,7 @@ jobs:
               .replace(/```[\s\S]*?```/g, ' ')
               .replace(/`[^`\n]*`/g, ' ')
               .split('\n').filter((l) => !/^\s*>/.test(l)).join('\n');
-            // A short post that names the game or its files anywhere (the title "the title's executable")
+            // A short post that names the game or its files anywhere (the title, its executable)
             // and asks where or how to get or find something anywhere else ("where can i find this file?").
             const NAMES = new RegExp(GAME, 'i');
             const WHERE = /\b(?:where\b[^.?!\n]{0,25}?|how\s+(?:do|can|could|to|did|would|should)\s+(?:i|we|u|you|one|people)?\s*)\b(?:get|find|download|obtain|grab|buy|acquire)\b/i;

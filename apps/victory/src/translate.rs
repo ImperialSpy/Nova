@@ -495,7 +495,7 @@ mod scan_tests {
     #[test]
     fn keeps_unknown_and_extensionless_files() {
         for path in [
-            "the title's executable",
+            "title.exe",
             "chunk.bin",
             "shader.pack",
             "no-extension",

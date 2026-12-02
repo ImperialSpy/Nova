@@ -47,24 +47,19 @@ function Read-YesNo([string]$Question, [bool]$Default) {
     return $answer -match '^[Yy]'
 }
 
-function Resolve-GameExe([string]$Path) {
-    if (-not $Path) { return $null }
-    if (Test-Path -LiteralPath $Path -PathType Container) { $Path = Join-Path $Path 'the title's executable' }
-    if (Test-Path -LiteralPath $Path -PathType Leaf) { return (Resolve-Path -LiteralPath $Path).ProviderPath }
-    return $null
-}
+. (Join-Path $PSScriptRoot 'find-title.ps1')
 
 # 1. Paths: the dump's executable, and where caches and saves go.
 $saved = Read-Store
 if (-not $Exe -and -not $Ask) { $Exe = $saved['Exe'] }
 if (-not $PSBoundParameters.ContainsKey('DataDir') -and -not $Ask) { $DataDir = $saved['DataDir'] }
-$game = Resolve-GameExe $Exe
+$game = Resolve-TitleExe $Exe
 while (-not $game) {
     if ($Exe) { Write-Host "Not found: $Exe" -ForegroundColor Yellow }
-    Write-Host 'Your own dump of the title (console release): the folder with the title's executable,'
-    Write-Host 'or the file itself. Keep it outside this repository.'
-    $Exe = Read-Answer 'Game folder or the title's executable' $saved['Exe']
-    $game = Resolve-GameExe $Exe
+    Write-Host 'Your own dump of the title: its folder (the executable in it is found by itself), or the'
+    Write-Host 'executable. Keep it outside this repository.'
+    $Exe = Read-Answer 'Game folder' $saved['Exe']
+    $game = Resolve-TitleExe $Exe
 }
 if ($game.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) {
     Write-Host 'The dump is inside the repository folder. Move it out: nothing from the game may be committed.' -ForegroundColor Red

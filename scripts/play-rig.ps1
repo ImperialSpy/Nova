@@ -26,7 +26,7 @@
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads files without a BOM as ANSI).
 [CmdletBinding()]
 param(
-    # The title's the title's executable. Not given: VICTORY_GAME_DIR, the last one used, victory.toml's
+    # The title's executable, or its folder. Not given: VICTORY_GAME_DIR, the last one used, victory.toml's
     # game_dir, else asked.
     [string]$Exe,
     # victory.exe. Not given: the last one used, the one beside the title, else target\release here.
@@ -709,24 +709,25 @@ if ($Compare) { Show-Compare; return }
 # ---------------------------------------------------------------------------------------------------------------
 # The title and victory.exe
 # ---------------------------------------------------------------------------------------------------------------
+. (Join-Path $PSScriptRoot 'find-title.ps1')
+. (Join-Path $PSScriptRoot 'find-title.ps1')
 $state = Read-State
 $game = $null
 $candidates = @()
 if ($Exe) { $candidates += $Exe }
-if ($env:VICTORY_GAME_DIR) { $candidates += (Join-Path $env:VICTORY_GAME_DIR 'the title's executable') }
+if ($env:VICTORY_GAME_DIR) { $candidates += $env:VICTORY_GAME_DIR }
 if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
 $toml = Join-Path $repo 'victory.toml'
-if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += (Join-Path $Matches[1] 'the title's executable') }
+if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += $Matches[1] }
 foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c = Join-Path $c 'the title's executable' }
-    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $c).Path; break }
+    $found = Resolve-TitleExe $c
+    if ($found) { $game = $found; break }
 }
 if (-not $game -and $interactive) {
-    $typed = (Read-Host 'Path to your own dump''s the title's executable (or its folder)').Trim('"', ' ')
-    if ($typed -and (Test-Path -LiteralPath $typed -PathType Container)) { $typed = Join-Path $typed 'the title's executable' }
-    if ($typed -and (Test-Path -LiteralPath $typed -PathType Leaf)) { $game = (Resolve-Path -LiteralPath $typed).Path }
+    $typed = ([string](Read-Host 'Your own dump''s folder (or its executable)')).Trim('"', ' ')
+    $game = Resolve-TitleExe $typed
 }
-if (-not $game) { Write-Host 'No the title's executable: give it with -Exe (it is remembered), or set VICTORY_GAME_DIR.'; exit 2 }
+if (-not $game) { Write-Host 'No title executable found: give the dump''s folder with -Exe (it is remembered), or set VICTORY_GAME_DIR.'; exit 2 }
 
 $runner = $null
 foreach ($c in @($Victory, $(if ($state.PSObject.Properties['victory']) { $state.victory }), (Join-Path (Split-Path $game -Parent) 'victory.exe'), (Join-Path $repo 'target\release\victory.exe'))) {

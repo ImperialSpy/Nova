@@ -1,5 +1,5 @@
 param(
-    # The dumped title's executable (or its install folder).
+    # The dumped title's executable, or its install folder.
     [Parameter(Mandatory)][string]$Game,
     # One run per entry: a -Set value of comma-separated NAME=value pairs, or 'base' for none.
     [Parameter(Mandatory)][string[]]$Sets,

@@ -471,7 +471,7 @@ enum Command {
     ClearShaders,
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
-    /// title's the title's executable). F1 in the game is the settings
+    /// title's executable). F1 in the game is the settings
     /// menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
@@ -511,7 +511,8 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
-    /// Prepare, map and bind a title executable; with --execute, run it.
+    /// Prepare, map and bind a title executable (or the title in a dump
+    /// folder); with --execute, run it.
     Run {
         exe: PathBuf,
         /// What unimplemented imports do when called.
@@ -773,6 +774,14 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // A dump folder: the title's executable in it, found by what it is.
+            #[cfg(windows)]
+            let exe = if exe.is_dir() {
+                play::find_title(&exe)
+                    .ok_or_else(|| anyhow::anyhow!("no Xbox build's .exe in {}", exe.display()))?
+            } else {
+                exe
+            };
             victory_hle::runtime::set_title_args(title_args);
             // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.

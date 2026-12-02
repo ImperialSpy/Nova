@@ -344,7 +344,11 @@ if (-not (Test-Path $victory)) {
     } finally { Pop-Location }
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
 }
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
+. (Join-Path $PSScriptRoot 'find-title.ps1')
+# A dump folder: the title's executable in it, found by what it is.
+$found = Resolve-TitleExe $Exe
+if (-not $found) { Write-Host "No title executable at $Exe."; exit 1 }
+$Exe = $found
 # Absolute before the folder changes below: the title is started from the repository's folder, where a
 # relative path would not be found (the check above looks from the folder the launcher was started in).
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
