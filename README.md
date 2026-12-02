@@ -39,6 +39,90 @@ Thank you to **Lucid** for all the work, time, and engineering that made this po
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
+## Build and run with the measured settings
+
+This branch carries the whole layer: the runtime, the shader translator and the
+launch scripts. You don't need to download VIctory-NVIDIA or any other fork. NVIDIA's
+DLSS and frame generation files are not part of it (NVIDIA's licence doesn't allow
+that), and the settings below don't use them. `Get-NVIDIA-DLSS.cmd` fetches them
+only if you want DLSS later.
+
+**You need:** Windows 10 or 11 (x64), 32 GB of RAM or more, an SSD, a GeForce RTX
+card with a recent driver, [Rust](https://rustup.rs) (the pinned toolchain is fetched
+by the first build), the Visual Studio Build Tools with "Desktop development with
+C++", git, and **your own dump** of the title's console release (the folder
+with the title's executable), kept outside the repository.
+
+**The easy way:**
+
+```powershell
+git clone -b victory-scarlett https://github.com/ImperialSpy/Nova
+cd Nova
+.\Play-Nova.cmd
+```
+
+`Play-Nova.cmd` (`scripts\play-nova.ps1`):
+
+1. Asks for your game folder (or the title's executable) and a data folder for
+   caches and saves (empty for `%LOCALAPPDATA%\victory`). It remembers both in
+   `%LOCALAPPDATA%\victory\play-nova.txt`, so later starts don't ask.
+2. Builds `target\release\victory.exe` when it is missing. When the code is newer
+   than the build (after a `git pull`), it offers to build again. A build takes a
+   few minutes.
+3. On Windows 10, offers to fetch Microsoft's newer Direct3D 12 runtime (about 22 MB).
+   The translated shaders need shader model 6.6, which Windows 10's own runtime
+   doesn't have.
+4. Starts the game with the settings below.
+
+| Option | What |
+|---|---|
+| `-Ask` | ask for the paths again |
+| `-Rebuild` | build again even when the build is current |
+| `-Check` | everything except starting the game |
+
+**By hand**, the same thing:
+
+```powershell
+cargo build --release --locked -p victory
+scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump' -Res 1440 -Dlss off -FgType dlss -NoFrameGenReady -IgnoreSavedSettings -More @{
+  VICTORY_READONLY_BAR='1'; VICTORY_PLACED_READS='1'; VICTORY_PLACED_ORDER='0'
+  VICTORY_BVH_BUILDER='0'; VICTORY_FRAMEGEN='0'; VICTORY_FSR_FRAMEGEN='0' }
+```
+
+**The settings:** Series X profile, scene and output at 2560x1440 (native, not
+upscaled), the title's own anti-aliasing (no DLSS), ray tracing off, frame generation
+off, and no frame rate cap. `play-foxhound.ps1` adds its base set (submission, copies,
+textures, memory). These switches go on top:
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_READONLY_BAR=1` | a game buffer the card only reads gets its one host copy in card memory, written by the CPU over the bus (resizable BAR), instead of a PC-memory copy copied to the card every frame. Needs resizable BAR |
+| `VICTORY_PLACED_READS=1` | a small data fill that reads only what an earlier copy in the list writes is done on the card from the copy's source, so the submission doesn't wait for the card |
+| `VICTORY_PLACED_ORDER=0` | what the measured runs used: a copy inside a drawing list holds back the whole submission. The default (1) wasn't measured with these settings |
+| `VICTORY_BVH_BUILDER=0` | the title's ray tracing off. Its compute passes, which do nothing without it, are skipped by default (`VICTORY_RT_SKIP_DEAD`) |
+| `VICTORY_FRAMEGEN=0`, `VICTORY_FSR_FRAMEGEN=0` | no frame generation |
+
+**Measured** on Windows 11 with a GeForce RTX 4070 Ti SUPER 16 GB, these settings,
+release build:
+
+| | Before | After |
+|---|---|---|
+| Read-only BAR copies, first 155 s of play: frames a second | 32.1 | 35.8 (+11.5%) |
+| 95th / 99th percentile frame | 54.2 / 77.0 ms | 48.8 / 69.1 ms |
+| Frames over 50 ms | 10.7% | 5.6% |
+| Worst frame | 2,236 ms | 307 ms |
+| Skipping the ray-tracing passes, standing still: GPU time a frame | 33.4 ms | 31.9 ms |
+| Frames a second | 26.7 | 28.0 |
+| Median / 95th percentile frame | 37.5 / 43.0 ms | 36.2 / 41.5 ms |
+
+The game is limited by the GPU: the card is busy about 97% of each frame. Faster
+cards gain the most.
+
+The first start of a new build translates and compiles shaders, so it stutters;
+later starts reuse them. F1 opens the settings menu, but `Play-Nova.cmd` always
+starts with the settings above and ignores choices saved there.
+`scripts\play-foxhound.ps1` without `-IgnoreSavedSettings` applies them.
+
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
@@ -68,6 +152,9 @@ Thank you to **Lucid** for all the work, time, and engineering that made this po
 ## Quick start: how to run it
 
 **The easy way: one file, nothing to build**
+
+That file is the upstream VIctory-NVIDIA release. It doesn't have this branch's
+gains: for those, see [Build and run with the measured settings](#build-and-run-with-the-measured-settings).
 
 1. Download `victory.exe` from the
    [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
@@ -262,8 +349,8 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone -b victory-scarlett https://github.com/ImperialSpy/Nova
+cd Nova
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump'
 ```
@@ -2138,8 +2225,8 @@ and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone -b victory-scarlett https://github.com/ImperialSpy/Nova
+cd Nova
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
