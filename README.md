@@ -1166,6 +1166,7 @@ For logs and tests:
 | `VICTORY_RANGE_LOCK` | 0, 1 (1 = on) | off (not set) | *Advanced.* Reads of game memory wait only for memory remaps that touch the same addresses, instead of for every remap. While the world streams, remaps happen most of the time. | Aims to cut waiting (up to 550 ms a frame summed over threads at scene changes in another fork); not on by default. |
 | `VICTORY_RANGE_MEMO` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Each buffer copy remembers more of the ranges it already took whole, so a range asked for again is not read again. 0 remembers only the last and the longest. | Faster: some 60 MB a frame were being read again from game memory without it. |
 | `VICTORY_READBACK_POOL` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Buffers used to read textures back from the card (water heights boats float on, exposure readings) are pooled and kept mapped instead of made each time. | Not measured; 0 is for comparisons. |
+| `VICTORY_READONLY_BAR` | 1 = on | off (not set) | *Advanced.* Read-only host copies in BAR memory: a game buffer the GPU only reads (made without unordered access, or wholly marked GPU read-only) gets its one host copy in card memory the CPU writes over the bus (resizable BAR), instead of a PC-memory copy that is copied to the card each frame. Needs a card with resizable BAR. | One A/B on an RTX 4070 Ti SUPER, first 155 s of play: 32.1 to 35.8 frames a second (+11.5%); frames over 50 ms 10.7% to 5.6%, over 100 ms 0.58% to 0.28%; worst frame 2,236 ms to 307 ms; CPU copies 11.2 to 9.8 ms a frame. |
 | `VICTORY_READ_BACK_POOL` | 0, 1 (1 = on) | off (not set) | *Advanced.* Read-back buffers for the game's texture-to-buffer copies are reused from a pool instead of made new each time. | Saves a couple of buffer creations a frame; not measured. |
 | `VICTORY_REFRESH_AHEAD` | 0, 1 (0 = off) | 1 (on) | *Advanced.* The buffer copies a submission's shaders write are brought up to date together on several threads before its steps, instead of one by one. | Faster: 580 copies a frame took 3.4 to 6.5 ms on one thread before. |
 | `VICTORY_REFRESH_FRONT` | 0, 1 (1 = on) | on in victory.exe (needed by VICTORY_JOIN_PARTS=8); off otherwise | *Advanced.* Everything a submission refreshes is brought up to date in one go before its steps, instead of in groups where the steps ask for it. | No gain on its own (17.1 ms of refreshes a frame without, 18.3 with); needed for joined parts. |
@@ -2085,6 +2086,20 @@ rooms.
 | Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
 
 foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
+
+Read-only host copies in BAR memory (`VICTORY_READONLY_BAR=1`, off by default) were
+measured on another PC (RTX 4070 Ti SUPER, 16 GB), one run each over the first
+155 seconds of play:
+
+| | Off | On |
+|---|---|---|
+| Frames a second (average) | 32.1 | 35.8 (+11.5%) |
+| 95th / 99th percentile frame | 54.2 / 77.0 ms | 48.8 / 69.1 ms |
+| Frames over 50 ms (dips) | 10.7% | 5.6% |
+| Frames over 100 ms (hitches) | 0.58% | 0.28% |
+| Worst frame | 2,236 ms | 307 ms |
+| CPU copies a frame | 11.2 ms, 40.7 MB | 9.8 ms, 37.0 MB |
+| Device losses | none | none |
 
 What is known to be wrong:
 
