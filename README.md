@@ -2,22 +2,24 @@
 
 <div align="center">
 
-## 💜 A huge THANK YOU to Lucid 💜
+## 💜 Created by Lucid 💜
 
-**Um enorme agradecimento à Lucid!**
+**Este projeto foi feito pela Lucid.**
 
-This fork would not exist without Lucid. Thank you for the work, the time,
-the testing and the help that made VIctory on NVIDIA possible.
-Obrigado de coração, Lucid! 🙏
+This project was created by **Lucid**, who also used [ImperialSpy/Nova](https://github.com/ImperialSpy/Nova)
+as a reference during development. [ImperialSpy](https://github.com/ImperialSpy) is making this
+repository available to the public here so everyone can test, study, and build upon it.
+
+Thank you to **Lucid** for all the work, time, and engineering that made this possible. 🙏
 
 </div>
 
 ---
 
-> **This copy** is kept by [ImperialSpy](https://github.com/ImperialSpy), side by
-> side with [ImperialSpy/Nova](https://github.com/ImperialSpy/Nova). It is the
-> VIctory-scarlett source snapshot of 2026-12-02, imported as is; all credit goes
-> to the original authors listed in [Credits](#credits).
+> **Attribution:** This `victory-scarlett` branch is a public mirror of **Lucid**'s
+> project (which also referenced [ImperialSpy/Nova](https://github.com/ImperialSpy/Nova)),
+> published here by [ImperialSpy](https://github.com/ImperialSpy). Full credit goes to
+> **Lucid** and the original upstream authors listed in [Credits](#credits).
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
