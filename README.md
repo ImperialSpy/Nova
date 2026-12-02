@@ -84,9 +84,8 @@ cd Nova
 
 ```powershell
 cargo build --release --locked -p victory
-scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump' -Res 1440 -Dlss off -FgType dlss -NoFrameGenReady -IgnoreSavedSettings -More @{
-  VICTORY_READONLY_BAR='1'; VICTORY_PLACED_READS='1'; VICTORY_PLACED_ORDER='0'
-  VICTORY_BVH_BUILDER='0'; VICTORY_FRAMEGEN='0'; VICTORY_FSR_FRAMEGEN='0' }
+scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump' -Res 1440 -Dlss off -FgType dlss -NoFrameGenReady -RayTracingOff -More @{
+  VICTORY_READONLY_BAR='1'; VICTORY_PLACED_READS='1'; VICTORY_PLACED_ORDER='0' }
 ```
 
 **The settings:** Series X profile, scene and output at 2560x1440 (native, not
@@ -119,9 +118,8 @@ The game is limited by the GPU: the card is busy about 97% of each frame. Faster
 cards gain the most.
 
 The first start of a new build translates and compiles shaders, so it stutters;
-later starts reuse them. F1 opens the settings menu, but `Play-Nova.cmd` always
-starts with the settings above and ignores choices saved there.
-`scripts\play-foxhound.ps1` without `-IgnoreSavedSettings` applies them.
+later starts reuse them. F1 opens the settings menu. Choices saved there take
+precedence over the launcher defaults on restart and on future launches.
 
 ## Frame generation: what your card supports
 

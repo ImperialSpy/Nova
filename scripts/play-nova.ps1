@@ -138,20 +138,16 @@ $measured = @{
     VICTORY_READONLY_BAR = '1'    # read-only host copies in BAR memory: 32.1 -> 35.8 fps, worst frame 2,236 -> 307 ms
     VICTORY_PLACED_READS = '1'    # small fills read from an earlier copy's source on the card, not waited for
     VICTORY_PLACED_ORDER = '0'    # as measured: a copy inside a list holds back the whole submission
-    VICTORY_BVH_BUILDER = '0'     # the title's ray tracing off; its idle compute passes are skipped by default
-    VICTORY_FRAMEGEN = '0'
-    VICTORY_FSR_FRAMEGEN = '0'
 }
 if ($DataDir) {
     $env:VICTORY_CACHE_DIR = Join-Path $DataDir 'cache'
     $env:VICTORY_DATA_DIR = Join-Path $DataDir 'data'
 }
 Write-Host ''
-Write-Host 'Settings: Series X profile, 2560x1440 native, no DLSS, ray tracing off, frame generation off,'
+Write-Host 'Defaults: Series X profile, 2560x1440 native, no DLSS, ray tracing off, frame generation off,'
 Write-Host '          read-only BAR copies and placed reads on.'
 Write-Host 'The first start of a new build makes its shaders and stutters; later starts are smooth.'
-Write-Host 'F1 in the game opens the settings menu. Choices saved there are not applied by this launcher'
-Write-Host '(it always starts with the measured settings); scripts\play-foxhound.ps1 applies them.'
+Write-Host 'F1 in the game opens the settings menu. Saved choices apply on restart and future launches.'
 if ($Check) {
     Write-Host ''
     Write-Host 'Check only: not starting the game.'
@@ -164,7 +160,7 @@ $launch = @{
     Dlss = 'off'
     FgType = 'dlss'
     NoFrameGenReady = $true
-    IgnoreSavedSettings = $true
+    RayTracingOff = $true
     More = $measured
 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @launch
