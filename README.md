@@ -2,7 +2,7 @@
 
 <div align="center">
 
-## ðŸ’œ Created by Lucid ðŸ’œ
+## Created by Lucid
 
 **Este projeto foi feito pela Lucid.**
 
@@ -10,7 +10,7 @@ This project was created by **Lucid**, who also used [ImperialSpy/Nova](https://
 as a reference during development. [ImperialSpy](https://github.com/ImperialSpy) is making this
 repository available to the public here so everyone can test, study, and build upon it.
 
-Thank you to **Lucid** for all the work, time, and engineering that made this possible. ðŸ™
+Thank you to **Lucid** for all the work, time, and engineering that made this possible. 
 
 </div>
 
