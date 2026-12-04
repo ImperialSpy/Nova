@@ -1,4 +1,4 @@
-﻿//! Hardware ray tracing (`NVRT_HW_RT=1`, `lower/rayquery.rs`): the
+//! Hardware ray tracing (`NVRT_HW_RT=1`, `lower/rayquery.rs`): the
 //! lifting of the console's traversal loops to DXR 1.1 `RayQuery`.
 //!
 //! - A node test that is not a traversal loop (the synthetic program of

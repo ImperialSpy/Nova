@@ -1,4 +1,4 @@
-﻿//! `amd_fidelityfx_loader_xbox.dll`: the title's FidelityFX API, five
+//! `amd_fidelityfx_loader_xbox.dll`: the title's FidelityFX API, five
 //! functions over chains of descriptions, each starting with a type id and
 //! the next one's address. With DLSS or frame generation on
 //! (`nvrt_gpu::streamline`, `NVRT_DLSS=1`, `NVRT_FRAMEGEN=1`), the

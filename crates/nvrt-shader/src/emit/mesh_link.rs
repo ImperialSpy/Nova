@@ -1,4 +1,4 @@
-﻿//! Link oversized mesh output signatures against the paired pixel program.
+//! Link oversized mesh output signatures against the paired pixel program.
 //! Do this after translating the original exports. Their half packing and all
 //! root bindings are then identical for every use of the same title shader.
 use super::{

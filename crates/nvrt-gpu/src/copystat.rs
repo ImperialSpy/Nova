@@ -1,4 +1,4 @@
-﻿//! Diagnostics: where the submission copies of title memory go (which
+//! Diagnostics: where the submission copies of title memory go (which
 //! ranges, how often, of what memory) and what limits their rate, logged
 //! with the frame-rate line. `NVRT_COPY_MODE=plain` copies without the
 //! mapped-page guard, `none` skips the copies (both for timing only).
@@ -264,7 +264,7 @@ static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 /// pipelines): how many, and their microseconds.
 static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
-/// With `nvrt_GPU_TIMING`: the commands' time on the card since the last
+/// With `NVRT_GPU_TIMING`: the commands' time on the card since the last
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);

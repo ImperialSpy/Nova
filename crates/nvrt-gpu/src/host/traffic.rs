@@ -1,4 +1,4 @@
-﻿//! Diagnostics: which host copies' bytes cross the bus, and which way: per
+//! Diagnostics: which host copies' bytes cross the bus, and which way: per
 //! copy (title address, bytes) what was sent up and what shaders wrote that
 //! was fetched, a frame; and how many different 64 KiB pieces of it. Every
 //! five seconds, the eight that move most. For placing resources: a copy whose

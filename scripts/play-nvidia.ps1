@@ -1,4 +1,4 @@
-﻿# Starts your own copy of the title on Nova with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Starts your own copy of the title on Nova with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump'
@@ -72,8 +72,8 @@ param(
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
     # Switches to add or override: a hashtable (`-More @{NVRT_X='1'}`), or, where a hashtable
-    # cannot be written â€” Steam's launch options hand every argument over as it was typed, and
-    # anything else starting this with -File does too, and no parameter can be given twice â€”
+    # cannot be written — Steam's launch options hand every argument over as it was typed, and
+    # anything else starting this with -File does too, and no parameter can be given twice —
     # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
     [object[]]$More = @()
 )
@@ -154,15 +154,15 @@ $settings = @{
     NVRT_AMBIENT = '0.8'; NVRT_AMBIENT_AIR = '1.5'; NVRT_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     NVRT_EARLY_DEPTH = '1'
-    # é»˜è®¤è·³è¿‡äººè„¸é‡å®šä½å’Œçƒ­æµªï¼›äººè„¸é‡å®šä½çš„æ–° Wave32 è·¯å¾„ç”± PLAY_FACES_FIX å¯ç”¨ã€‚
+    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
     # Left out: the face-relocation compute and the heat-haze pass
     NVRT_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `nova warm` can make them ahead
-    nvrt_PIPELINE_BOOK = '1'
+    NVRT_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
     # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
     # a face needs is dropped.
-    nvrt_PIPELINE_LOWEST = '0'; nvrt_PIPELINE_WORKERS = $pipelineWorkers; nvrt_PIPELINE_SLOW = '0'
+    NVRT_PIPELINE_LOWEST = '0'; NVRT_PIPELINE_WORKERS = $pipelineWorkers; NVRT_PIPELINE_SLOW = '0'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     NVRT_SLOT_EVICT = '1'
     NVRT_ALLOCATOR_TRIM = '1'
@@ -273,7 +273,7 @@ foreach ($item in $More) {
         continue
     }
     # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
-    # comma-separated there. A comma inside a value is left alone â€” NVRT_LEAVE_OUT has one â€”
+    # comma-separated there. A comma inside a value is left alone — NVRT_LEAVE_OUT has one —
     # so only a comma in front of another NAME= separates.
     foreach ($pair in ("$item" -split ',(?=\s*NVRT_[A-Z0-9_]+\s*=)')) {
         if ($pair -match '^\s*(NVRT_[A-Z0-9_]+)\s*=(.*)$') {
@@ -390,7 +390,7 @@ if ($env:PLAY_ADA_MFG -eq '1') {
 # Switches left over in this window are cleared; path settings and the card stay, as the launcher's KEPT
 # keeps them (apps\Nova\src\play.rs; Nova.toml gives the paths otherwise). Cleared, NVRT_HOME sent
 # the preload's and the game's caches to %LOCALAPPDATA% (#751).
-$paths = 'NVRT_MENU_PAD', 'NVRT_HOME', 'NVRT_ADAPTER', 'NVRT_CONFIG', 'nvrt_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG'
+$paths = 'NVRT_MENU_PAD', 'NVRT_HOME', 'NVRT_ADAPTER', 'NVRT_CONFIG', 'NVRT_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG'
 Get-ChildItem Env:NVRT_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 # Play mode's defaults that are part of the shader translation key (apps\Nova\src\play.rs): without them
 # a cache made by `nova preload` is never hit and every shader is translated again in play (#4067).

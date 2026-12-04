@@ -1,4 +1,4 @@
-﻿//! IR to DXIL, one machine instruction at a time (decision 0003).
+//! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
 //! their operands. Lane masks exist only as the per-lane booleans of
@@ -747,7 +747,7 @@ use analysis::{
     lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need, uav_order,
 };
 
-/// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -787,7 +787,7 @@ pub(super) fn half_meets() -> bool {
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
 
-/// äººè„¸é‡å®šä½è®¡ç®—äº§ç”Ÿçš„ä¼šåˆç‚¹æ•°é‡ï¼Œæ•´ä¸ªè¿›ç¨‹å…±ç”¨ä¸€ä¸ªè®¡æ•°å™¨ã€‚
+/// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Of those sites, the ones that order a shader LDS read, and a shader LDS write.
 static MEET_LDS_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1485,7 +1485,7 @@ impl<'a> Lower<'a> {
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
                     // two waves of 32, a group barrier before every LDS access keeps their order
-                    // â€“ where every thread of the group gets there (no lane branch around it,
+                    // – where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
                     // (with console waves meeting on their own, only the accesses whose order
                     // counts: [`LdsOrder`])
@@ -4506,7 +4506,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2Ï€ (a last-place difference).
+    /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -4524,7 +4524,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 Ã— 32-bit product.
+    /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -4538,7 +4538,7 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 Ã— anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
@@ -5000,7 +5000,7 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// äººè„¸é‡å®šä½çš„ 128 çº¿ç¨‹ç»„æŒ‰æ¯ä¸ª 32-lane Wave ç‹¬ç«‹ä¼šåˆï¼›è¿™é‡Œç”Ÿæˆè¯¥ Wave çš„ç­‰å¾…å—ã€‚
+    /// 人脸重定位的 128 线程组按每个 32-lane Wave 独立会合；这里生成该 Wave 的等待块。
     /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
@@ -6436,7 +6436,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (Ã—64 for st64).
+        // offsets by the element size (×64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -6666,7 +6666,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as Â±0 first (MODE is not modelled).
+    // flushing them they would order as ±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -7714,7 +7714,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the dwords of one console load are read by one call for up
-    /// to four of them (`bitcode::opt::WIDE` of `nvrt_SHADER_OPT`), not
+    /// to four of them (`bitcode::opt::WIDE` of `NVRT_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
         super::shader_opt() & super::bitcode::opt::WIDE != 0
@@ -10896,7 +10896,7 @@ impl<'a> Lower<'a> {
         let tie = self.s.m.bin(c, Bin::And, at, odd);
         let up = self.s.m.bin(c, Bin::Or, above, tie);
         let up = self.s.m.select(c, up, one, zero);
-        // Rebias the exponent (1023 â†’ 127); a carry out of the mantissa
+        // Rebias the exponent (1023 → 127); a carry out of the mantissa
         // steps the exponent, up to infinity.
         let bias = k(self, 1023 - 127);
         let e32 = self.s.m.bin(c, Bin::Sub, e, bias);

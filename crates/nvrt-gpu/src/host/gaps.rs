@@ -1,4 +1,4 @@
-﻿//! Partition the fence observer's empty time using the last observed lane state.
+//! Partition the fence observer's empty time using the last observed lane state.
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 

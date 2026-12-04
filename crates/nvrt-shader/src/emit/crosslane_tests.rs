@@ -1,4 +1,4 @@
-﻿//! End-to-end RTX/D3D12 hardware tests of RDNA2 cross-lane instructions
+//! End-to-end RTX/D3D12 hardware tests of RDNA2 cross-lane instructions
 //! (`DPP16`, `DPP8`/`DPP8FI`, and `ds_swizzle_b32`) under divergent `EXEC`
 //! masks, verified against an exact CPU reference model of the AMD RDNA2
 //! (GFX10.3) ISA.

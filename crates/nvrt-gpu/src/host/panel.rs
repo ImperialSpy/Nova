@@ -1,4 +1,4 @@
-﻿//! Slim vertical Top-Left F3 stats panel (with 2-minute sparkline graphs),
+//! Slim vertical Top-Left F3 stats panel (with 2-minute sparkline graphs),
 //! startup notice banner, and F2 performance advisor, rendered with smooth
 //! anti-aliased Consolas text, 1px drop shadow, and a neon color theme.
 

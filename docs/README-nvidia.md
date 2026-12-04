@@ -1,4 +1,4 @@
-﻿# Nova
+# Nova
 
 A fork of [Nova](https://github.com/ImperialSpy/Nova), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. Nova is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
@@ -114,7 +114,7 @@ Logs go to `%LOCALAPPDATA%\Nova\logs`, saves to `%LOCALAPPDATA%\Nova\data`. Clos
 ### Warming up (once per build or driver)
 
 The first run of a build compiles pipelines while playing and stutters. Runs write down every pipeline the title
-makes (`nvrt_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
+makes (`NVRT_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
 
 ```powershell
 $env:NVRT_HOST_WAVE = '32'
@@ -135,7 +135,7 @@ Every `NVRT_...` switch is described in a comment where the code reads it. The l
 | `NVRT_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
 | `NVRT_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
 | `NVRT_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `nvrt_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
+| `NVRT_GPU_RO_SKIP`, `_CHECK` | on (`0` off), off | subtracts GPU-read-only (`PAGE_GRAPHICS_*`) sub-ranges from shader UAV write declarations; `_CHECK=1` keeps full ranges and warns if a GPU compare sees any write in them |
 | `NVRT_AMBIENT`, `NVRT_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
 | `NVRT_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
 | `NVRT_PRELUDE_UPLOADS`, `NVRT_SHOW_NEW_LATER`, `NVRT_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |

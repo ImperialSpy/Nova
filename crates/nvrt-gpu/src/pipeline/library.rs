@@ -1,4 +1,4 @@
-﻿//! Compiled host pipelines kept on disk, and the title pipelines worth
+//! Compiled host pipelines kept on disk, and the title pipelines worth
 //! starting early (decision 0007, "Pipeline cache").
 //!
 //! 1. Every host pipeline goes into the host's pipeline library, named by
@@ -113,7 +113,7 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
-/// Time spent in the loads from the library and in the makes, in Âµs (for the log).
+/// Time spent in the loads from the library and in the makes, in µs (for the log).
 pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory

@@ -1,4 +1,4 @@
-﻿//! `xgameruntime.dll`: the console game runtime (XGame*, XUser*, XTaskQueue*...).
+//! `xgameruntime.dll`: the console game runtime (XGame*, XUser*, XTaskQueue*...).
 //!
 //! Titles rarely import it. A stub linked into the title loads the DLL with
 //! `LoadLibraryExA` (answered with a pseudo handle, see `kernel`), looks up

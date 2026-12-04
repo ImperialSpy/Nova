@@ -1,4 +1,4 @@
-﻿//! `XCurl.dll`, the console's libcurl (an OS component there, not in the
+//! `XCurl.dll`, the console's libcurl (an OS component there, not in the
 //! package), as an unplugged console answers it: as `modules::net` has
 //! it, nothing is reachable, so every transfer fails with
 //! `CURLE_COULDNT_RESOLVE_HOST`, reported where libcurl reports it (the
@@ -926,7 +926,7 @@ mod tests {
         }
         curl_slist_free_all(list);
 
-        assert_eq!(taken(curl_easy_escape(std::ptr::null_mut(), c"a b/Ã©".as_ptr(), 0)), "a%20b%2F%C3%A9");
+        assert_eq!(taken(curl_easy_escape(std::ptr::null_mut(), c"a b/é".as_ptr(), 0)), "a%20b%2F%C3%A9");
         let mut n = 0;
         assert_eq!(taken(curl_easy_unescape(std::ptr::null_mut(), c"a%20b%2f".as_ptr(), 0, &mut n)), "a b/");
         assert_eq!(n, 4);

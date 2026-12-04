@@ -1,4 +1,4 @@
-﻿//! `NVRT_SKIP_TO_IIS=1` (off without it): the title's own `-skipToIIS`
+//! `NVRT_SKIP_TO_IIS=1` (off without it): the title's own `-skipToIIS`
 //! switch, on without a command line.
 //!
 //! What the title does (the title's executable, image offsets):

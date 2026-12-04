@@ -1,4 +1,4 @@
-﻿//! Title DLL loading errors and confinement to `title_dir`.
+//! Title DLL loading errors and confinement to `title_dir`.
 #![cfg(windows)]
 
 #[test]

@@ -1,4 +1,4 @@
-﻿//! List calls that only write down their arguments (`NVRT_THIN=1`); what
+//! List calls that only write down their arguments (`NVRT_THIN=1`); what
 //! they mean is worked out by threads of ours, beside the title's.
 //!
 //! Why: the title makes 45,000 to 60,000 list calls a frame. Each was

@@ -1,4 +1,4 @@
-﻿# Copy-back by memory class
+# Copy-back by memory class
 
 On the console the CPU and the GPU share one memory. Here every title buffer has a host copy, and what
 shaders write into a copy is compared after the submission and merged back into title memory, where
@@ -50,7 +50,7 @@ NVRT_WC_NO_BACK_MIN_BYTES=1024
 
 - **The time is in passes, not bytes.** After the existing 1 MiB write-combined rule, most of what is
   left is compare passes over small write-combined copies (about 650 a frame in the opening), each a
-  pass of its own, about 15 Âµs of frame each. The byte floor leaves them on the card.
+  pass of its own, about 15 µs of frame each. The byte floor leaves them on the card.
 - **Exposure.** What the title reads back from write-combined memory lies in copies of 64 to 256 bytes:
   a floor of 64 bytes overexposes the opening; 256 or 1024 keeps it right.
 - **Data read through another copy.** Small write-combined buffers also hold data that a later pass

@@ -1,4 +1,4 @@
-﻿//! Stubs for imports nobody implements yet.
+//! Stubs for imports nobody implements yet.
 //!
 //! Each unresolved import gets 32 bytes of generated code:
 //!

@@ -1,4 +1,4 @@
-﻿use std::{fs::File, io::Write, os::windows::fs::FileExt, time::Instant};
+use std::{fs::File, io::Write, os::windows::fs::FileExt, time::Instant};
 #[path = "../../crates/nvrt-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 fn main() {

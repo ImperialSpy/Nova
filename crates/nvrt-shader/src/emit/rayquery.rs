@@ -1,4 +1,4 @@
-﻿//! Hardware DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal loops
+//! Hardware DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal loops
 //! (`NVRT_HW_RT=1`).
 //!
 //! Console ray-tracing compute shaders expand HLSL `RayQuery::TraceRayInline` /
@@ -302,7 +302,7 @@ pub(super) struct Plan {
     /// explicitly inside `emit_ray_query`).
     pub skipped_blocks: HashSet<usize>,
     /// Blocks inside lifted queries that are actually lowered (callback blocks)
-    /// â€” NOT skipped from wave64/LDS analysis!
+    /// — NOT skipped from wave64/LDS analysis!
     pub callback_blocks: HashSet<usize>,
     /// Instructions outside `skipped_blocks` that become dead once the BVH
     /// loops are lifted (TLAS+48 root load -> 0 or 1, pre-loop stack init
@@ -1381,7 +1381,7 @@ fn analyze_bvh32_structure(
     }
 
     // 2. Entry preds and single exit target block (Template B loops may have 1..3
-    //    exit latches â€” box-node exit & post-BLAS pop-stack exits â€” often via
+    //    exit latches — box-node exit & post-BLAS pop-stack exits — often via
     //    1-instruction `s_branch label_exit` trampoline blocks, all jumping to
     //    the SAME single `exit` block!).
     let mut outer_blocks = outer_blocks;
@@ -4669,14 +4669,14 @@ fn classify_live_outs(
         }
 
         // Check if `v` is a scalar lane mask / EXEC-saved register only read by
-        // `Structured` (e.g. `s_andn2_b32 s_active, s_active, exec`) â€” skip if
+        // `Structured` (e.g. `s_andn2_b32 s_active, s_active, exec`) — skip if
         // every outside use is in a `Structured` mask or `s_mov_b32 exec, ...`.
         if is_only_exec_or_dead_outside(ir, v, loop_blocks) {
             continue;
         }
 
         // Check if `v` is provably BVH-internal traversal scratch (its definitions
-        // inside `loop_blocks` lie strictly outside `tri.hit_and_cb_blocks` â€” e.g.
+        // inside `loop_blocks` lie strictly outside `tri.hit_and_cb_blocks` — e.g.
         // wave-stack `v_writelane_b32` or box-sort scratch VGPRs that only appear
         // live outside because a post-loop register-allocated array slot like
         // `for (i=0..4) v_cndmask(arr[1], arr[1], x, i==1)` leaves its initial
@@ -4919,7 +4919,7 @@ fn find_callback_accumulator_next(
     found
 }
 
-/// Returns true if every reachable use of `start` outside `loop_blocks âˆª other_skipped`
+/// Returns true if every reachable use of `start` outside `loop_blocks ∪ other_skipped`
 /// (following PHIs outside those blocks) is an implicit old-destination VGPR read
 /// (`!is_explicit_read`), meaning the register is overwritten unconditionally before any
 /// real read outside the loop.
@@ -5651,7 +5651,7 @@ fn find_merged_attr_loads(
     }
 }
 
-/// Builds the execution condition `(reach âˆ§ guard)` holding at `site`.
+/// Builds the execution condition `(reach ∧ guard)` holding at `site`.
 fn make_load_cond(st: &crate::structure::Structured, site: Site) -> Vec<(Bool, bool)> {
     let mut cond = Vec::with_capacity(2);
     let reach = st.reach[site.0];
@@ -5670,7 +5670,7 @@ fn make_load_cond(st: &crate::structure::Structured, site: Site) -> Vec<(Bool, b
 /// If `v` is defined by a guarded VGPR instruction whose guard `def_g` can be
 /// `false` when `load_cond` holds, returns `(Some(old_dst), new_can_reach)` where
 /// `old_dst` is the pre-instruction VGPR value preserved for `!def_g` lanes and
-/// `new_can_reach` is true iff `load_cond âˆ§ def_g` is satisfiable.
+/// `new_can_reach` is true iff `load_cond ∧ def_g` is satisfiable.
 fn guarded_vgpr_split(
     ir: &IrIndex<'_>,
     st: &crate::structure::Structured,

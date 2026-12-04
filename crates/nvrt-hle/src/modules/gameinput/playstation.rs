@@ -1,4 +1,4 @@
-﻿//! PlayStation pads read straight from HID: the PS4's DualShock 4 (both
+//! PlayStation pads read straight from HID: the PS4's DualShock 4 (both
 //! revisions and Sony's wireless adapter) and the PS5's DualSense and
 //! DualSense Edge. They are not XInput devices, so without a remapper (Steam
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or

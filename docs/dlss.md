@@ -1,4 +1,4 @@
-﻿# DLSS and DLSS Frame Generation (NVIDIA Streamline)
+# DLSS and DLSS Frame Generation (NVIDIA Streamline)
 
 Two switches, both off by default:
 
@@ -55,7 +55,7 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 The first launch after precompilation or an update can take a few minutes.
 If the screen stays black after three minutes, try these checks one at a time.
 
-1. In the NVIDIA App, open **Graphics â†’ Program Settings**, then select or
+1. In the NVIDIA App, open **Graphics → Program Settings**, then select or
    add `nova.exe`. Set its **DLSS Override** options to **Off** or
    **Use the 3D application setting**, then launch again.
 2. If the screen is still black, open PowerShell in the folder containing
@@ -205,35 +205,35 @@ holds for `NVRT_FSR_PATH=1`. Use both switches on Series X.
 At start: `Streamline: DLSS Super Resolution is supported on this GPU`
 (requirements), `Streamline loaded (manual hooking, no downloads)`, the `display`
 line with `through the title's FidelityFX path`. At the device: `Streamline: DLSS
-Super Resolution loaded streamline=â€¦ ngx=â€¦` (and frame generation, Reflex),
+Super Resolution loaded streamline=… ngx=…` (and frame generation, Reflex),
 `the direct queue was made through the device proxy`, `our swap chain is
 Streamline's proxy`. At the title: `FidelityFX: the title's import goes through
 ours`, `FidelityFX: the title made its upscaler` (flags, sizes), `FidelityFX:
 the title's first upscale dispatch` (every field), `DLSS: upscaling recorded in
 place of the title's FidelityFX` (render and output sizes, DLSS mode, optimal
-size, formats; again when they change). Every second: `DLSS per frame: â€¦
-upscalings by DLSS, â€¦ failed, â€¦ left to the title's FidelityFX` and `DLSS Frame
-Generation: â€¦ presents with it on, â€¦ off, â€¦ frames shown by it (status â€¦)`.
+size, formats; again when they change). Every second: `DLSS per frame: …
+upscalings by DLSS, … failed, … left to the title's FidelityFX` and `DLSS Frame
+Generation: … presents with it on, … off, … frames shown by it (status …)`.
 While Streamline warns that the card's memory is past its budget (`warning:
-out of VRAM`, 39), the first line ends with `â€¦ of them with the card's memory
+out of VRAM`, 39), the first line ends with `… of them with the card's memory
 past its budget`: those upscalings are recorded all the same.
 `FidelityFX: the title's own upscaling runs: <why>` names each reason once.
 
-Frame generation: `DLSS Frame Generation switched frame=â€¦ on=â€¦ code=â€¦` at each
+Frame generation: `DLSS Frame Generation switched frame=… on=… code=…` at each
 change; `DLSS Frame Generation: first frame with depth and motion vectors
 tagged` (sizes, the states of the two textures, near, far, jitter,
 motion-vector scale, `interface_plane`, `interface_free_copy`); `video memory
 as the system counts it, right before the first present with frame generation
-on` and `â€¦ 240 presents with frame generation on later`; `DLSS Frame
+on` and `… 240 presents with frame generation on later`; `DLSS Frame
 Generation status changed` (anything but 0 is a fault); `DLSS Frame Generation:
-a present failed hresult=â€¦`. Series X: `DLSS Frame Generation: the colour
+a present failed hresult=…`. Series X: `DLSS Frame Generation: the colour
 without the interface is copied in front of the title's interface composite
 (first time)` (size, format, pipeline), `DLSS Frame Generation: this pipeline
 draws into the texture the title presents` (once per pipeline), and every ten
 frame-rate lines `DLSS Frame Generation, colour without the interface, last ten
-lines: â€¦ copies in front of the title's interface composite, â€¦ presents tagged
-with one, â€¦ presents with frame generation on had none; â€¦ interface composite
-draws into a presented texture (â€¦ after a copy in their list), â€¦ draws of other
+lines: … copies in front of the title's interface composite, … presents tagged
+with one, … presents with frame generation on had none; … interface composite
+draws into a presented texture (… after a copy in their list), … draws of other
 pipelines into one`.
 
 ## The first run with frame generation in the title
@@ -247,12 +247,12 @@ Before it, once: `nova upscaler-check --present` (below, line 1).
    interface, status 0x0`, then `Streamline shut down: ok (0)`, exit code 0.
    (Fewer than 360 shown, 291 in one run of 2026-11-27, when the PC is busy:
    frame generation drops a generated frame that comes too late.)
-2. It started: `Streamline loaded â€¦ dlss=true framegen=true`, `Streamline: DLSS
-   Frame Generation loaded`, `Streamline: Reflex low latency â€¦ on=true code=0`,
+2. It started: `Streamline loaded … dlss=true framegen=true`, `Streamline: DLSS
+   Frame Generation loaded`, `Streamline: Reflex low latency … on=true code=0`,
    `the direct queue was made through the device proxy`, `our swap chain is
    Streamline's proxy`. `frame generation stays off` or `not running (see
    above)` anywhere: it does not run; the line before says why.
-3. It switched on in the world: `DLSS Frame Generation switched â€¦ on=true
+3. It switched on in the world: `DLSS Frame Generation switched … on=true
    code=0` at the first frame with an upscaling, then `first frame with depth
    and motion vectors tagged` with `near=0.15 far=10000`, `depth_inverted=true`,
    `interface_free_copy=true`.
@@ -268,7 +268,7 @@ Before it, once: `nova upscaler-check --present` (below, line 1).
    observed`. A pink tint over the picture is frame generation's own sign of
    an invalid state.
 6. Off and on: at the pause menu, a load or a video, `DLSS Frame Generation
-   switched â€¦ on=false` when the title stops upscaling and `on=true` when it
+   switched … on=false` when the title stops upscaling and `on=true` when it
    upscales again; the per-second line then counts presents `off`. If the
    pause menu keeps upscaling, frame generation stays on behind it.
 7. The interface: the ten-second line has as many `copies` as `presents tagged
@@ -294,14 +294,14 @@ Before it, once: `nova upscaler-check --present` (below, line 1).
    within a second to a sharp, steady picture. Wrong sign: it stays soft and
    crawls. Try `-1,1`, `1,-1`, `-1,-1`; take the sharpest steady one. The
    jitter changes nothing for frame generation itself.
-10. Video memory: the two `video memory â€¦ frame generation on` lines; the
+10. Video memory: the two `video memory … frame generation on` lines; the
    difference of `in use` is what frame generation took (NVIDIA: about 489 MB
    at 1440p). `in use` over the budget of the card's own memory, or the PC's
    shared memory growing by hundreds of MB in the memory line, means it does
    not fit: use a smaller DLSS mode. So does `DLSS: Streamline recorded an
    upscaling with the card's memory past its budget`.
-11. A removed device: `host GPU device removed after â€¦`, `; device removed:
-   â€¦`, `DLSS Frame Generation: a present failed hresult=0x887a0005` (removed),
+11. A removed device: `host GPU device removed after …`, `; device removed:
+   …`, `DLSS Frame Generation: a present failed hresult=0x887a0005` (removed),
    `0x887a0006` (hung) or `0x887a0007` (reset), the window gone with exit code
    0x887a0005. With `NVRT_STREAMLINE_LOG=<folder>` Streamline's own log has
    the plugin's last words.

@@ -1,10 +1,10 @@
-﻿use std::{fs, process::Command};
+use std::{fs, process::Command};
 
 #[test]
 fn warming_an_empty_folder_uses_the_configured_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let local = tmp.path().join("AppData");
-    let home = tmp.path().join("Nova ç©º Ã©");
+    let home = tmp.path().join("Nova 空 é");
     let input = tmp.path().join("empty");
     fs::create_dir(&input).unwrap();
 

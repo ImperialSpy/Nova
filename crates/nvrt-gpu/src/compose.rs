@@ -1,4 +1,4 @@
-﻿//! Presented planes as one image: the console's display shows each plane's
+//! Presented planes as one image: the console's display shows each plane's
 //! source rectangle scaled into its place on the screen, and puts the
 //! second (the interface) over the first (the scene). The game presents two
 //! planes on Series S; a title with a dynamic resolution presents part of

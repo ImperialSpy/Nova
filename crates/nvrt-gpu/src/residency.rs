@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage, and the
+//! Host-memory admission for speculative texture work and reusable upload storage, and the
 //! placement ledger: which heap class the API reports for the host buffers the layer creates, and
 //! which copies had to stay in system memory.
 use std::sync::OnceLock;
@@ -275,8 +275,8 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 /// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
-/// RAM, and the L0 caches of ours â€” the pools of upload and shared buffers,
-/// the submission send spares, the buffers made ahead â€” add up past what is
+/// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
+/// the submission send spares, the buffers made ahead — add up past what is
 /// left over for the game there: a 16 GB PC reached the 8 GiB shared cap in
 /// ~95 s of world load and died on a host command list (`0x8007000E`,
 /// issue #1520; the launcher's auto cap for them, 85a529b, was lost when the

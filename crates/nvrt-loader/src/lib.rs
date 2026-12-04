@@ -1,4 +1,4 @@
-﻿//! Runs a title's original x86-64 code natively, inside our process.
+//! Runs a title's original x86-64 code natively, inside our process.
 //!
 //! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2
 //! CPU, so the machine code needs no translation. What differs is the

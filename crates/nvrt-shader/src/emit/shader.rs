@@ -1,4 +1,4 @@
-﻿//! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
+//! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 

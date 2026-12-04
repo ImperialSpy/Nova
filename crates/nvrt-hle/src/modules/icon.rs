@@ -1,4 +1,4 @@
-﻿//! The window and taskbar icon, taken at run time from the user's own game
+//! The window and taskbar icon, taken at run time from the user's own game
 //! installation: the title's manifest (`MicrosoftGame.config`, beside its
 //! executable) names its logos in the `ShellVisuals` element (Microsoft's
 //! public manifest schema: `Square44x44Logo`, `Square150x150Logo`,

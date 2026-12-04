@@ -1,4 +1,4 @@
-﻿//! Host D3D12 checks for emitted shaders: pipeline creation and, for
+//! Host D3D12 checks for emitted shaders: pipeline creation and, for
 //! tests, drawing a full-screen triangle and reading the target back.
 
 use std::ffi::CString;

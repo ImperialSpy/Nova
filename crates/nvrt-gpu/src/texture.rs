@@ -1,4 +1,4 @@
-﻿//! Texture contents the title writes itself (decision 0007, "Texture
+//! Texture contents the title writes itself (decision 0007, "Texture
 //! memory"): streamed pages, layout-library copies, movie frames, glyph
 //! atlases. Such a texture lives in console memory in its tiled layout;
 //! before a submission samples its host copy, the memory is detiled into a
@@ -97,7 +97,7 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
-    /// Detiled on the card (`crate::gpudetile`, `nvrt_GPU_DETILE`):
+    /// Detiled on the card (`crate::gpudetile`, `NVRT_GPU_DETILE`):
     /// `buffer` then holds the title's bytes as they lie in its memory
     /// (and the levels' mask and the pattern tables after them), and this
     /// what the card detiles them into and the list copies from.
@@ -131,7 +131,7 @@ struct SpareLinear(ID3D12Resource);
 unsafe impl Send for SpareLinear {}
 
 /// The spare detile targets, all gone: every sibling spare pool trims when
-/// the card's memory is under pressure, and this one did not â€” up to
+/// the card's memory is under pressure, and this one did not — up to
 /// `LINEAR_POOL_MOST` of idle device-local bytes stayed committed while
 /// the texture queue refused uploads at the budget line. The buffers
 /// re-make on demand ([`linear_buffer`]).
@@ -2627,7 +2627,7 @@ impl Staging {
         size
     }
 
-    /// Whether this staging buffer is detiled on the card (`nvrt_GPU_DETILE`).
+    /// Whether this staging buffer is detiled on the card (`NVRT_GPU_DETILE`).
     pub(super) fn is_gpu(&self) -> bool {
         self.gpu.is_some()
     }
@@ -3251,7 +3251,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    // On the card's way (`nvrt_GPU_DETILE`): the dispatches, if every
+    // On the card's way (`NVRT_GPU_DETILE`): the dispatches, if every
     // subresource can be detiled so, and the buffer they write. Only full
     // textures starting at mip 0 use the GPU path so `footprints` matches
     // `0..mips` per slice and the upload buffer begins at GPU offset 0.

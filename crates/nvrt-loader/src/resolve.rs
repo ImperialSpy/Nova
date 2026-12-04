@@ -1,4 +1,4 @@
-﻿//! How imports get their addresses.
+//! How imports get their addresses.
 
 use nvrt_pe::ImportSymbol;
 

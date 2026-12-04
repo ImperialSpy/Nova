@@ -1,4 +1,4 @@
-﻿//! The recorder: what the host layer makes and records with D3D12, seen at
+//! The recorder: what the host layer makes and records with D3D12, seen at
 //! the D3D12 boundary (`super::hook`), and one frame of it written down
 //! (`super::snap`). On with `NVRT_RECORD=<folder>` only; without it
 //! nothing is hooked.

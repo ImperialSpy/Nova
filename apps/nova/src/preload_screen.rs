@@ -1,4 +1,4 @@
-﻿//! `nova preload`'s window: the neural brain of [`crate::brain`] filling up from its centre
+//! `nova preload`'s window: the neural brain of [`crate::brain`] filling up from its centre
 //! outwards as the preload goes, the percentage of the whole, the step it is at and how far into
 //! it, and a Skip that ends the preload (what it did is kept) so the game starts at once. Every
 //! launcher's preload shows it: `nova play`'s first start and F1's PRELOAD SHADERS,

@@ -1,4 +1,4 @@
-﻿//! `nova play`, and `Nova` started with no command at all (a double
+//! `nova play`, and `Nova` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's executable, is all
 //! there is to start. What `scripts\play-nvidia.ps1` does, built in.
@@ -160,11 +160,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("NVRT_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("NVRT_EARLY_DEPTH", "1"),
-    // é»˜è®¤è·³è¿‡äººè„¸é‡å®šä½å’Œçƒ­æµªè¿‡ç¨‹ï¼›å¯ç”¨äººè„¸ä¿®å¤çš„å¯åŠ¨å™¨ä¼šåªä¿ç•™çƒ­æµªè·³è¿‡ã€‚
+    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("NVRT_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `nova warm`
-    ("nvrt_PIPELINE_BOOK", "1"),
+    ("NVRT_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("NVRT_SLOT_EVICT", "1"),
@@ -210,7 +210,7 @@ const KEPT: &[&str] = &[
     "NVRT_HOME",
     "NVRT_ADAPTER",
     "NVRT_CONFIG",
-    "nvrt_GAME_DIR",
+    "NVRT_GAME_DIR",
     "NVRT_CACHE_DIR",
     "NVRT_DATA_DIR",
     "NVRT_STREAMLINE_DIR",
@@ -232,7 +232,7 @@ const KEPT: &[&str] = &[
 
 /// A `NVRT_...` variable (in any case, as Windows reads the names) that is not a kept path.
 fn stale_switch(name: &str) -> bool {
-    name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("NVRT_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+    name.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("NVRT_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
@@ -1056,7 +1056,7 @@ pub(crate) fn load_mfg() {
 
 /// The same for `nova run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `NVRT_MFG_UNLOCKER=1` into the
-/// environment and never named the DLL â€” that was `nova play`'s doing â€” so the mod was on in
+/// environment and never named the DLL — that was `nova play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
 /// `nova play` uses (#955, #1089: with `NVRT_FRAMEGEN=1`, the one thing it unlocks), and
 /// with that off it is left out and not fetched either; the reason is said in this window and in
@@ -1532,7 +1532,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // title's first frame instead of making them while the world loads.
     // `--set NVRT_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // With or without frame generation: draws wait for their pipelines
-    // (nvrt_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
+    // (NVRT_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
     // A named NVRT_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("NVRT_WARMUP_RESTART");
     let named_cache = std::env::var_os("NVRT_CACHE_DIR").is_some();
@@ -1842,28 +1842,28 @@ mod tests {
 
     /// The clearing takes every `NVRT_...` variable however it is
     /// cased, and leaves the kept paths: Windows reads the names without
-    /// case, so `NVRT_framegen` would answer a `NVRT_FRAMEGEN`
+    /// case, so `nvrt_framegen` would answer a `NVRT_FRAMEGEN`
     /// lookup and survive the settings.
     #[test]
-    fn a_differently_cased_NVRT_leftover_is_cleared_too() {
+    fn a_differently_cased_nvrt_leftover_is_cleared_too() {
         let names = [
-            "NVRT_framegen",
-            "NVRT_Fps",
-            "nvrt_GAME_DIR",
-            "OTHER_Nova",
-            "NVRT_lowercase",
+            "nvrt_framegen",
+            "Nvrt_Fps",
+            "NVRT_GAME_DIR",
+            "OTHER_NVRT",
+            "nvrt_lowercase",
         ];
         let gone = leftovers(names.into_iter().map(String::from));
         assert_eq!(
             gone,
-            ["NVRT_framegen", "NVRT_Fps", "NVRT_lowercase"]
+            ["nvrt_framegen", "Nvrt_Fps", "nvrt_lowercase"]
         );
     }
 
     #[test]
     fn restart_arguments_keep_the_title_path_out_of_powershell_source() {
-        let launcher = Path::new(r"C:\Playerâ€™s files\nova.exe");
-        let title = Path::new(r"D:\Jeux é›ª\Player's game.exe");
+        let launcher = Path::new(r"C:\Player’s files\nova.exe");
+        let title = Path::new(r"D:\Jeux 雪\Player's game.exe");
         let mut settings = BTreeMap::new();
         for (ready, disabled) in [(false, false), (true, false), (true, true)] {
             let o = Play {

@@ -1,4 +1,4 @@
-﻿//! Which console the title runs on. Titles pick settings (resolution,
+//! Which console the title runs on. Titles pick settings (resolution,
 //! memory budgets) by it, so the user chooses; Series X unless told.
 
 use std::sync::atomic::{AtomicBool, Ordering};

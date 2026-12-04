@@ -1,4 +1,4 @@
-﻿//! Work for a list that a thread of ours does while the title records on:
+//! Work for a list that a thread of ours does while the title records on:
 //! the pass over the heap's buffer views (`crate::draw`), which took 12 to 17
 //! ms of one recording thread at the frame's first list that needs it, with
 //! the submission of that list, and of those behind it, waiting.

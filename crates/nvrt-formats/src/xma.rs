@@ -1,4 +1,4 @@
-﻿//! XMA2, the console's hardware audio codec: mono or stereo WMA Pro frames of
+//! XMA2, the console's hardware audio codec: mono or stereo WMA Pro frames of
 //! 512 samples per channel, packed into 2048-byte packets.
 //!
 //! A packet starts with a 32-bit header (MSB first): the number of frames
@@ -484,8 +484,8 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
-/// the coefficients: the pre-rotation `exp(-iÏ€k/n)` and post-rotation
-/// `exp(-iÏ€(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
+/// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
+/// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
 /// order and its butterfly rotations. Each value is computed with the same
 /// expression (for the butterflies the same running product) the transform
 /// used to work out on every call, so it gives the same bits.
@@ -557,7 +557,7 @@ impl Rotations {
     }
 
     /// The butterfly stages of an in-place radix-2 forward DFT
-    /// (`exp(-2Ï€i nk/N)`) on points already in bit-reversed order.
+    /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         let mut len = 2;
@@ -578,7 +578,7 @@ impl Rotations {
     }
 }
 
-/// One block of butterflies: `a + wÂ·b` into `a`, `a âˆ’ wÂ·b` into `b`.
+/// One block of butterflies: `a + w·b` into `a`, `a − w·b` into `b`.
 #[inline(always)]
 fn butterfly_block(
     are: &mut [f64],

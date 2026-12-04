@@ -1,4 +1,4 @@
-﻿# The preload's progress window: the title's splash screen with the step the preload is at, how far it is, and
+# The preload's progress window: the title's splash screen with the step the preload is at, how far it is, and
 # about how long is left. play-nvidia.ps1 dot-sources this and passes it every line `nova preload` prints;
 # the window runs on a thread of its own, so it stays responsive while the preload is quiet. Skip (or Esc) ends
 # the preload (what it did is kept) and lets the game start; the window closes when the game's window opens.

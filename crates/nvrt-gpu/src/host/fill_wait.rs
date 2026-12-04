@@ -1,4 +1,4 @@
-﻿//! Diagnostics, `NVRT_FILL_WAIT_CHECK=1`: whether the wait for flights
+//! Diagnostics, `NVRT_FILL_WAIT_CHECK=1`: whether the wait for flights
 //! a fill under their shader writes stands behind changes the bytes it fills
 //! with. The fills of a waiting submission whose source flights may write are
 //! read before the wait and again after it; per source, how often they were

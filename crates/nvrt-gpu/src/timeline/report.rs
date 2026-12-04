@@ -1,4 +1,4 @@
-﻿//! What was recorded, put in order: the Chrome trace, and the text summary
+//! What was recorded, put in order: the Chrome trace, and the text summary
 //! with the chain each present came out of.
 
 use std::collections::{BTreeMap, HashMap};

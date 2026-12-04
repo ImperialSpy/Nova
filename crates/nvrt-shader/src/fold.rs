@@ -1,4 +1,4 @@
-﻿//! Console wave64 compute programs on hosts of 32-lane waves, exactly: each host
+//! Console wave64 compute programs on hosts of 32-lane waves, exactly: each host
 //! lane runs two console lanes (`docs/wave64-folded.md`).
 //!
 //! [`fold`] rewrites a console wave64 compute program into a wave32 program with

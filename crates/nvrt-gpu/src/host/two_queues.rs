@@ -1,4 +1,4 @@
-﻿//! Where each host submission would go if the title's compute queues had a
+//! Where each host submission would go if the title's compute queues had a
 //! host queue of their own, and what it would have to wait for there
 //! (`NVRT_ASYNC_QUEUE=plan`). Only a plan: everything still runs on the one
 //! direct queue, as before; the frame line says how the plan came out.

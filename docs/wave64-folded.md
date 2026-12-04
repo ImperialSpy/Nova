@@ -1,4 +1,4 @@
-﻿# Wave64 programs on 32-lane hosts: two console lanes per host lane
+# Wave64 programs on 32-lane hosts: two console lanes per host lane
 
 Status: implemented 2026-11-27 (`crates/nvrt-shader/src/fold.rs`), on by
 default (`NVRT_WAVE_FOLDED=0` turns it off). See "Implementation" at the end.

@@ -1,4 +1,4 @@
-﻿//! Mirrors without the title's rays: light for the mirror's view.
+//! Mirrors without the title's rays: light for the mirror's view.
 //!
 //! The title draws what a mirror shows as a second view of its own: the
 //! scene again from behind the glass (programs `*MirrorReflection*`), into

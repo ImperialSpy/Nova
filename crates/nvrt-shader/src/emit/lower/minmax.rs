@@ -1,4 +1,4 @@
-﻿//! The hardware's maximum, minimum and median of floats (`v_max_f32`,
+//! The hardware's maximum, minimum and median of floats (`v_max_f32`,
 //! `v_min_f32`, `v_max3_f32`, `v_min3_f32`, `v_med3_f32`): DXIL's
 //! `FMax`/`FMin` with -0 ordered below +0 and a NaN taking the median to the
 //! least. Two exact rewrites of `emit::cost` make them cheaper on any host

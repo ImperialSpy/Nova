@@ -1,4 +1,4 @@
-﻿//! Scalar loads of descriptor fields as data, including sizes and guest addresses.
+//! Scalar loads of descriptor fields as data, including sizes and guest addresses.
 
 use super::{
     Attr, Bin, Fields, Inst, Lower, Operand, Reg, ResourceType, Role, RootType, Site, Source, Tag,

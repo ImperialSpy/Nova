@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Runs the title unattended with the diagnostics build (through `nova play`,
 the launcher's own settings), drives the menus into the world and summarises
@@ -52,7 +52,7 @@ or pass -Build.
 
 .EXAMPLE
 .\scripts\bench.ps1 -Label baseline
-.\scripts\bench.ps1 -Label no-opt -Switches @{ nvrt_SHADER_OPT = '0' }
+.\scripts\bench.ps1 -Label no-opt -Switches @{ NVRT_SHADER_OPT = '0' }
 .\scripts\bench.ps1 -Compare <run folder>,<run folder>
 
 .EXAMPLE
@@ -94,7 +94,7 @@ param(
     # ready (made ready, off: `play`'s own start), or 2 to 6 (frames shown for
     # each one rendered; the fps reported stay the rendered ones).
     [ValidateSet('off', 'ready', '2', '3', '4', '5', '6')][string]$FrameGen = 'off',
-    # nvrt_PIPELINE_BOOK: write down the pipelines the title makes (for
+    # NVRT_PIPELINE_BOOK: write down the pipelines the title makes (for
     # `nova warm`).
     [ValidateSet('on', 'off')][string]$PipelineBook = 'on',
     # Run although the F1 menu's saved choices differ from these options.
@@ -535,7 +535,7 @@ $gameDir = Get-ConfigPath 'game_dir'
 $cacheDir = Get-ConfigPath 'cache_dir'
 $dataDir = Get-ConfigPath 'data_dir'
 if (-not $Exe) {
-    if (-not $gameDir -or $gameDir -eq '(not set)') { throw 'no game_dir configured (Nova.toml or nvrt_GAME_DIR), and no -Exe' }
+    if (-not $gameDir -or $gameDir -eq '(not set)') { throw 'no game_dir configured (Nova.toml or NVRT_GAME_DIR), and no -Exe' }
     $exes = @(Get-ChildItem -LiteralPath $gameDir -Filter '*.exe' -File)
     if ($exes.Count -ne 1) { throw "game_dir holds $($exes.Count) executables; name one with -Exe" }
     $Exe = $exes[0].FullName
@@ -575,7 +575,7 @@ if ($FirstBoot) {
 $playSet = [ordered]@{
     NVRT_KEYS_FILE     = $keys
     NVRT_CAPTURE       = $frames
-    nvrt_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
+    NVRT_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
 }
 if ($RayTracing -ne 'default') { $playSet['NVRT_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
 if ($FrameGen -eq 'off') {

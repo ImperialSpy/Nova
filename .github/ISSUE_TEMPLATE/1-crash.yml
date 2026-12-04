@@ -1,4 +1,4 @@
-﻿name: Crash or won't start
+name: Crash or won't start
 description: The game closes, freezes, hangs or stops on a start or loading screen.
 title: "[crash] "
 labels: [bug, crash]

@@ -1,4 +1,4 @@
-﻿# Nova
+# Nova
 
 <div align="center">
 
@@ -10,7 +10,7 @@ This project was created by **Lucid**, who also used [ImperialSpy/Nova](https://
 as a reference during development. [ImperialSpy](https://github.com/ImperialSpy) is making this
 repository available to the public here so everyone can test, study, and build upon it.
 
-Thank you to **Lucid** for all the work, time, and engineering that made this possible. 
+Thank you to **Lucid** for all the work, time, and engineering that made this possible.
 
 </div>
 
@@ -269,7 +269,7 @@ bindings file keeps the gamepad pictures.
   What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
   GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
   mod is left out rather than loaded for nothing, and the start says so.
-  Generated frames appear only in the game itself, with its window focused â€”
+  Generated frames appear only in the game itself, with its window focused —
   not on the title screen or while loading. The start's notice then reads
   `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
   you type y). `nova.exe get-mfg` downloads it by hand. The mod writes its own
@@ -404,11 +404,11 @@ which is what a Stadia controller needs (over Bluetooth it is a generic HID
 pad, not XInput, and Steam Input is what turns it into the virtual Xbox pad the
 title reads). Steam starts `nova.exe` itself:
 
-1. Steam, **Games â†’ Add a Non-Steam Game â†’ Browse** â†’ your `nova.exe`
+1. Steam, **Games → Add a Non-Steam Game → Browse** → your `nova.exe`
    (`target\release\nova.exe` after a build, or the release's), then
    **Add Selected Programs**. Rename it if you like (right-click, Properties).
 
-2. Right-click it, **Properties â†’ Launch Options**, and put `play` and the path
+2. Right-click it, **Properties → Launch Options**, and put `play` and the path
    of **your own** game folder there:
 
    ```
@@ -419,7 +419,7 @@ title reads). Steam starts `nova.exe` itself:
    `play "D:\Games\MyDump" --set NVRT_AMBIENT=0.8`.
    A `nova.exe` beside the title's executable needs no launch options.
 
-3. Controllers: Steam, **Settings â†’ Controller** â€” turn on **Steam Input for
+3. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
    Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
    (a Stadia controller is a generic pad, so that second one is what makes
    Steam Input answer for it). Start the game from Steam and, in its controller
@@ -428,16 +428,16 @@ title reads). Steam starts `nova.exe` itself:
    The game has to be started from Steam for this: Steam Input only reaches a
    game Steam itself started. Pair the controller first (Stadia: hold
    **Stadia** + **Y** until the light flashes; Windows, Settings, Bluetooth),
-   and check under Settings â†’ Controller that Steam lists it.
+   and check under Settings → Controller that Steam lists it.
 
    If nothing answers in the game, start it once with
-   `... --set nvrt_GAMEPAD_LOG=1`: the log
+   `... --set NVRT_GAMEPAD_LOG=1`: the log
    (`%LOCALAPPDATA%\Nova\logs`, the file the console names on its `Log:`
    line) then says, per pad slot, which XInput path answered and what the pad
    sent, or that no pad answered it at all.
 
    **F1's MOUSE AND KEYBOARD (`NVRT_MNK=1`) turns the pad reader off
-   altogether** â€” the mouse and the keyboard stand in for the pad instead, and
+   altogether** — the mouse and the keyboard stand in for the pad instead, and
    then neither the Stadia controller nor Steam Input's virtual pad is read.
    For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
    `mouse/keyboard on: ...` at the start says when it is on).
@@ -448,7 +448,7 @@ title reads). Steam starts `nova.exe` itself:
 - The F1 menu's saved settings stay where the script keeps them
   (`Nova-settings.txt` in this folder), because this runs the same script.
 - **Release download instead:** if `nova.exe` sits in your dump's folder, add
-  *that* to Steam with no launch options â€” started with no arguments it plays
+  *that* to Steam with no launch options — started with no arguments it plays
   the title beside it. Its switches are the built-in launcher's own, though,
   and its F1 menu saves to `%LOCALAPPDATA%\Nova\Nova-settings.txt`.
 
@@ -951,27 +951,27 @@ For logs and tests:
 | `NVRT_MESH_LINK` | 1 = on | off (not set) | *Advanced.* Links mesh shaders whose output is too big for the card with the pixel shader they feed. An experiment. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `NVRT_MESH_OUTPUT_STRICT` | 1 = on | off (not set) | *Advanced.* Refuses mesh shaders whose output passes the card's 32 KB limit instead of sending them anyway. For testing whether one hangs the card. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured: a test. |
 | `NVRT_MINMAX_NONZERO` | 0, 1 (0 = off) | 1 (on) | *Advanced.* When translating shaders, a check for two zeros in a max or min is left out where one side is a fixed number that is not zero. The result is exactly the same. Changing it makes every shader be translated again. | Slightly cheaper shaders (GPU); not measured. Changing it rebuilds the shader cache. |
-| `nvrt_PIPELINE_ASKED_WORKERS` | a number from 0 to 8 | 0 | *Advanced.* Extra shader builder threads that only build what a draw is waiting for (full-screen passes first). One pass had waited over 3 minutes behind slow shaders holding every builder. | Fewer long waits for missing shaders on a fresh cache; uses more CPU. |
-| `nvrt_PIPELINE_BOOK` | 0, 1 (1 = on) | 1 in nova.exe, off otherwise | *Advanced.* Writes down every shader combination the game creates, so they can all be built ahead of play (nova warm), once per change of the program or the graphics driver. | None in play; makes shader preloading possible, which removes stutter. |
-| `nvrt_PIPELINE_BOOST` | 0, 1 (0 = off) | 1 (on) | *Advanced.* A shader builder thread working on a shader a draw is waiting for runs at the game's priority while the draw waits. Builders otherwise run at the lowest priority. | Shorter waits for missing shaders. |
-| `nvrt_PIPELINE_COMPUTE_WAIT` | 0, 1 (0 = off) | 1 (on) | *Advanced.* A compute job waits until its shader is built instead of being skipped. Some run only once per scene; skipped, the picture could stay wrong for minutes (an old room blended over the screen). | A one-time hitch when a new shader is met, instead of a broken picture. |
-| `nvrt_PIPELINE_COMPUTE_WAIT_MS` | a number of milliseconds | 3000 ms | *Advanced.* How much waiting for compute shaders a frame may do before later compute jobs fall back to the normal budget. Keeps a first run from freezing so long that the game's watchdog ends it. | Higher allows longer hitches on a fresh cache. |
-| `nvrt_PIPELINE_FAST_CORES` | a CPU logical processor number | off (not set) | *Advanced.* A shader known to take 10 seconds or more to build is built on the fast cores from this processor number upward (for CPUs with fast and slow cores). | Not measured. |
-| `nvrt_PIPELINE_HITS_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the shaders known to be slow, the quickest are built first, so fast cache loads do not wait behind long builds. | Not measured on its own; loads waited 12 to 21 s behind builds without it. |
-| `nvrt_PIPELINE_KEEP_FREE` | a number of builder threads | 0 (off) | *Advanced.* Shaders built ahead of time may use all builder threads but this many, so a shader a draw asks for always finds a free builder. | Not measured. |
-| `nvrt_PIPELINE_LOWEST` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Shader builder threads run at the lowest priority, below all the game's threads, except while a draw waits for them. 0 runs them just below normal, as before. | Keeps the game smoother while shaders build in the background. |
-| `nvrt_PIPELINE_MOST_DROPPED` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the shaders requested, the one the most draws were skipped for is built first. On a fresh cache the world's main shaders could wait behind hundreds of others while the screen stayed black. | Not measured. |
-| `nvrt_PIPELINE_NOW_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Shaders asked for by this frame or the one before are built first, before older requests of scenes already left. | Not measured. |
-| `nvrt_PIPELINE_PREFETCH` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Shaders known from earlier runs are started as soon as the game creates its first shader, before it asks for each. 0 starts them only when the game creates them. | Fewer missing shaders while loading. |
-| `nvrt_PIPELINE_QUICK_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* When the next shader to build is a compute one, the quickest known compute shader goes first, so quick ones do not wait behind builds of 20 seconds or more. | Not measured. |
-| `nvrt_PIPELINE_SLOW` | 0, 1 | not set (limit on a fresh cache, lifted once a saved library serves the run) | *Advanced.* Limits shaders known to take long, that no draw asked for yet, to a quarter of the builder threads. 1 keeps the limit with a warm cache too; 0 builds in the order the game creates them. | Without the limit a fresh cache ran the first 90 s of the world at 0.5 to 1.6 s a frame. |
-| `nvrt_PIPELINE_SLOW_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the slow shaders, the longest are built first, those of 10 s or more at normal priority, so one that takes minutes is not started last. | Not measured. |
-| `nvrt_PIPELINE_SLOW_QUIET` | 0, all, or a fraction such as 3/4 | 0 (a quarter of the builders) | *Advanced.* How many builder threads may build slow shaders while the game asks for nothing else. | Higher builds the slow ones sooner in quiet moments; uses more CPU. |
-| `nvrt_PIPELINE_WAIT_ALL` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Every draw waits for its shader to be built (up to 10 s a frame) instead of being skipped after half a second. Skipped draws made whole stands of trees vanish for a second. 0 skips them. | A hitch when a new shader is met instead of missing objects; preload shaders to avoid both. |
-| `nvrt_PIPELINE_WAIT_FREE` | 0, 1 (1 = on) | off (not set) | *Advanced.* A draw waits only for a shader a builder can work on now; if all builders are busy, its draws are skipped at once. Full-screen passes still wait. | Fewer long frames on a fresh cache (2 to 3 fps without it in one case), with more missing objects. |
-| `nvrt_PIPELINE_WAIT_MS` | a number of milliseconds | 500 ms | *Advanced.* How long a frame may wait in total, over all threads, for shaders that are not built yet before draws are skipped. | Higher gives longer hitches and fewer missing objects. |
-| `nvrt_PIPELINE_WAIT_SHARED` | 0, 1 (0 = off) | 1 (on) | *Advanced.* The frame's waiting budget for shaders is shared by all threads. 0 gives each thread its own, which let five threads wait 2.5 s in one frame. | Faster: shorter hitches while shaders build. |
-| `nvrt_PIPELINE_WORKERS` | a number from 1 to 64 | three quarters of the CPU's threads, 2 to 24 (at most 8 on PCs with little RAM) | *Advanced.* How many threads build shaders. They run below the game's own threads. | More builds a fresh cache faster but uses more CPU and RAM. |
+| `NVRT_PIPELINE_ASKED_WORKERS` | a number from 0 to 8 | 0 | *Advanced.* Extra shader builder threads that only build what a draw is waiting for (full-screen passes first). One pass had waited over 3 minutes behind slow shaders holding every builder. | Fewer long waits for missing shaders on a fresh cache; uses more CPU. |
+| `NVRT_PIPELINE_BOOK` | 0, 1 (1 = on) | 1 in nova.exe, off otherwise | *Advanced.* Writes down every shader combination the game creates, so they can all be built ahead of play (nova warm), once per change of the program or the graphics driver. | None in play; makes shader preloading possible, which removes stutter. |
+| `NVRT_PIPELINE_BOOST` | 0, 1 (0 = off) | 1 (on) | *Advanced.* A shader builder thread working on a shader a draw is waiting for runs at the game's priority while the draw waits. Builders otherwise run at the lowest priority. | Shorter waits for missing shaders. |
+| `NVRT_PIPELINE_COMPUTE_WAIT` | 0, 1 (0 = off) | 1 (on) | *Advanced.* A compute job waits until its shader is built instead of being skipped. Some run only once per scene; skipped, the picture could stay wrong for minutes (an old room blended over the screen). | A one-time hitch when a new shader is met, instead of a broken picture. |
+| `NVRT_PIPELINE_COMPUTE_WAIT_MS` | a number of milliseconds | 3000 ms | *Advanced.* How much waiting for compute shaders a frame may do before later compute jobs fall back to the normal budget. Keeps a first run from freezing so long that the game's watchdog ends it. | Higher allows longer hitches on a fresh cache. |
+| `NVRT_PIPELINE_FAST_CORES` | a CPU logical processor number | off (not set) | *Advanced.* A shader known to take 10 seconds or more to build is built on the fast cores from this processor number upward (for CPUs with fast and slow cores). | Not measured. |
+| `NVRT_PIPELINE_HITS_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the shaders known to be slow, the quickest are built first, so fast cache loads do not wait behind long builds. | Not measured on its own; loads waited 12 to 21 s behind builds without it. |
+| `NVRT_PIPELINE_KEEP_FREE` | a number of builder threads | 0 (off) | *Advanced.* Shaders built ahead of time may use all builder threads but this many, so a shader a draw asks for always finds a free builder. | Not measured. |
+| `NVRT_PIPELINE_LOWEST` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Shader builder threads run at the lowest priority, below all the game's threads, except while a draw waits for them. 0 runs them just below normal, as before. | Keeps the game smoother while shaders build in the background. |
+| `NVRT_PIPELINE_MOST_DROPPED` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the shaders requested, the one the most draws were skipped for is built first. On a fresh cache the world's main shaders could wait behind hundreds of others while the screen stayed black. | Not measured. |
+| `NVRT_PIPELINE_NOW_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Shaders asked for by this frame or the one before are built first, before older requests of scenes already left. | Not measured. |
+| `NVRT_PIPELINE_PREFETCH` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Shaders known from earlier runs are started as soon as the game creates its first shader, before it asks for each. 0 starts them only when the game creates them. | Fewer missing shaders while loading. |
+| `NVRT_PIPELINE_QUICK_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* When the next shader to build is a compute one, the quickest known compute shader goes first, so quick ones do not wait behind builds of 20 seconds or more. | Not measured. |
+| `NVRT_PIPELINE_SLOW` | 0, 1 | not set (limit on a fresh cache, lifted once a saved library serves the run) | *Advanced.* Limits shaders known to take long, that no draw asked for yet, to a quarter of the builder threads. 1 keeps the limit with a warm cache too; 0 builds in the order the game creates them. | Without the limit a fresh cache ran the first 90 s of the world at 0.5 to 1.6 s a frame. |
+| `NVRT_PIPELINE_SLOW_FIRST` | 0, 1 (1 = on) | off (not set) | *Advanced.* Of the slow shaders, the longest are built first, those of 10 s or more at normal priority, so one that takes minutes is not started last. | Not measured. |
+| `NVRT_PIPELINE_SLOW_QUIET` | 0, all, or a fraction such as 3/4 | 0 (a quarter of the builders) | *Advanced.* How many builder threads may build slow shaders while the game asks for nothing else. | Higher builds the slow ones sooner in quiet moments; uses more CPU. |
+| `NVRT_PIPELINE_WAIT_ALL` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Every draw waits for its shader to be built (up to 10 s a frame) instead of being skipped after half a second. Skipped draws made whole stands of trees vanish for a second. 0 skips them. | A hitch when a new shader is met instead of missing objects; preload shaders to avoid both. |
+| `NVRT_PIPELINE_WAIT_FREE` | 0, 1 (1 = on) | off (not set) | *Advanced.* A draw waits only for a shader a builder can work on now; if all builders are busy, its draws are skipped at once. Full-screen passes still wait. | Fewer long frames on a fresh cache (2 to 3 fps without it in one case), with more missing objects. |
+| `NVRT_PIPELINE_WAIT_MS` | a number of milliseconds | 500 ms | *Advanced.* How long a frame may wait in total, over all threads, for shaders that are not built yet before draws are skipped. | Higher gives longer hitches and fewer missing objects. |
+| `NVRT_PIPELINE_WAIT_SHARED` | 0, 1 (0 = off) | 1 (on) | *Advanced.* The frame's waiting budget for shaders is shared by all threads. 0 gives each thread its own, which let five threads wait 2.5 s in one frame. | Faster: shorter hitches while shaders build. |
+| `NVRT_PIPELINE_WORKERS` | a number from 1 to 64 | three quarters of the CPU's threads, 2 to 24 (at most 8 on PCs with little RAM) | *Advanced.* How many threads build shaders. They run below the game's own threads. | More builds a fresh cache faster but uses more CPU and RAM. |
 | `NVRT_PRELOAD_USED_MIN` | a number of pipelines | 1000 | *Advanced.* A preload builds only the pipelines earlier runs used when their list holds at least this many; a shorter list (a run that ended at the menu or crashed) means every known pipeline is built instead. | None in game; changes how long a preload takes. |
 | `NVRT_QUAD_DIVERGENT` | 0 = off | on (not set) | *Advanced.* Lets shaders that compare neighbouring pixels inside branches translate. 0 refuses them, which dropped every draw with such a shader: about a quarter of the game's shaders. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None; 0 breaks the picture. |
 | `NVRT_RAW_HIGH` | 1 = on | off (not set) | *Advanced.* Lets some compute shaders whose memory addresses cannot be fully traced translate instead of being refused. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
@@ -984,7 +984,7 @@ For logs and tests:
 | `NVRT_SCREEN_EARLY` | 1 = on | off (not set) | *Advanced.* Full-screen passes are queued for building as soon as the game creates them, not only when first drawn, so they do not wait behind thousands of other shaders. Can stop the game's 30-second watchdog from closing it during long shader builds. | Fewer long waits on an empty shader cache. |
 | `NVRT_SCREEN_WAIT_MS` | a number of milliseconds (0 = like other passes) | 10000 ms | *Advanced.* How long a draw over the whole screen waits for its shader to be built before it is skipped for that frame. Kept under the game's 30-second watchdog. | Lower: fewer long stalls, more skipped draws while shaders build. |
 | `NVRT_SCREEN_WAIT_ONCE` | 1 = on | off (not set) | *Advanced.* A full-screen pass whose wait ran out once is not waited for again; its draws are skipped until the shader is built. In one run most such second waits ran out anyway. | Shorter loading stalls on an empty shader cache. |
-| `nvrt_SHADER_OPT` | 0 = none, a number (bit set) | 447 (every clean-up but one) | *Advanced.* Which clean-up steps run over each translated shader. All are exact; 0 or fewer steps are for telling a translation fault from a clean-up fault. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | 0 makes shaders slower; not measured. |
+| `NVRT_SHADER_OPT` | 0 = none, a number (bit set) | 447 (every clean-up but one) | *Advanced.* Which clean-up steps run over each translated shader. All are exact; 0 or fewer steps are for telling a translation fault from a clean-up fault. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | 0 makes shaders slower; not measured. |
 | `NVRT_STRICT_JOINS` | 1 = on | off (not set) | *Advanced.* Refuses shaders where a value the translator cannot express is quietly taken as zero. About 40 shaders (vehicle paint, foliage) then stop drawing; used to count them. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured: a test. |
 | `NVRT_THREAD_TICKET` | 0 = off | on (not set) | *Advanced.* Shaders whose console thread groups span several of the card's groups take their thread numbers from a shared counter. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `NVRT_TRANSLATE_JOBS` | a number, or auto | no limit (not set) | *Advanced.* How many shaders the background builders translate at once. auto: your processor count less 14 (the console's threads), at least 1. The game's own threads are never held back. | Lower leaves more CPU to the game while shaders build; they finish later. |
@@ -1041,7 +1041,7 @@ For logs and tests:
 | `NVRT_FULL_CARD_PASS` | 0 = off | on (not set) | *Advanced.* When the card is full, textures that need new card memory are put aside for about four seconds (or until there is room), so the pass goes on to textures it can update. 0 looks at the same ones again every pass. | Not measured. |
 | `NVRT_FULL_FINGERPRINT` | 1 = on | off (not set) | *Advanced.* To notice changed textures, all of a texture's memory is hashed instead of three parts of it. Catches a streamed-in variant (another shirt in the same memory) that the parts miss. | More CPU (hashes all of each texture). |
 | `NVRT_GONE_NEUTRAL` | 0 = off | on (not set) | *Advanced.* A texture the game streamed out shows a neutral texture, and goes first in the queue when its memory comes back. 0 shows black until the pass gets to it again (shirts, walls and faces stayed black). | Not measured. |
-| `nvrt_GPU_DETILE` | 1 = on, alt = 20 s on, 20 s off in turn | off (not set) | *Advanced.* Textures are rearranged from the console's memory layout on the graphics card instead of the CPU. | Moves texture work from the CPU to the GPU. |
+| `NVRT_GPU_DETILE` | 1 = on, alt = 20 s on, 20 s off in turn | off (not set) | *Advanced.* Textures are rearranged from the console's memory layout on the graphics card instead of the CPU. | Moves texture work from the CPU to the GPU. |
 | `NVRT_HEAP_LOOK_QUIET` | 1 = on | off (not set) | *Advanced.* When the heap pass looks at a slot for a draw, the look itself does not mark the slot to be looked at again next pass. | Not measured. |
 | `NVRT_HEAP_RECHECK` | 0 = off | on (not set) | *Advanced.* Textures that shaders pick by number are looked at again after their upload, to catch later changes. | Not measured. |
 | `NVRT_HEAP_SPREAD` | 0 = the old way | on (not set) | *Advanced.* The slots looked at again without a write are spread over passes, each at every sixteenth. 0 looks at all of them every sixteenth pass, about 115 ms at once. | 0 causes a hitch every sixteenth frame. |
@@ -1251,7 +1251,7 @@ For logs and tests:
 | `NVRT_FLUSH_SIFT` | 0 = off | on (not set) | *Advanced.* With very many memory refreshes at once, those known to copy nothing are sifted out on all threads before Windows is asked about the rest. 0 asks about all of them, as before. | Not measured. |
 | `NVRT_FORWARD_PLACED` | 1 = on | off (not set) | *Advanced.* Fills that read only bytes an earlier copy of the same submission put there take those bytes directly, instead of waiting for GPU work that may write the copy's destination. | Not measured. |
 | `NVRT_FRONT_SIFT` | 0 = off | on (not set) | *Advanced.* With very many memory refreshes in front of a submission, those known to copy nothing are sifted out on all threads before Windows is asked about the rest. | Not measured. |
-| `nvrt_GPU_RO_SKIP` | 0 = off | on (not set) | *Advanced.* Ranges of memory that shaders only read are left out of what shaders are declared to write, so they are not checked for changes. | Not measured. |
+| `NVRT_GPU_RO_SKIP` | 0 = off | on (not set) | *Advanced.* Ranges of memory that shaders only read are left out of what shaders are declared to write, so they are not checked for changes. | Not measured. |
 | `NVRT_GUARD_ASK` | 1 = on | off (not set) | *Advanced.* 1 always asks Windows whether watched memory is a mapped view, instead of trusting what the program already knows. | Not measured. |
 | `NVRT_GUARD_HOLES` | 0 = the old way | on (not set) | *Advanced.* Memory ranges that start in a part not mapped right now are still watched, judged by the first part that is there. 0 looks at the first address only; then such ranges were copied whole every refresh (570 MB a frame in one run). | 0 is much slower. |
 | `NVRT_GUARD_HOT` | a number of ms | off (not set) | *Advanced.* A block of memory the game writes again and again is left unguarded for this long, so it does not fault on every write. Nothing is missed: it is copied at each refresh while open. | Not measured. |
@@ -1409,7 +1409,7 @@ For logs and tests:
 | `NVRT_VEHICLE_AUTO_CENTER` | 1 = on | off (not set) | 1 swings the camera back behind a vehicle you drive. Off leaves the camera where you turned it. F8 switches it while playing. Also in F1: CONTROLS > VEHICLE AUTO-CENTER. | None. |
 | `NVRT_WHEEL_SCROLL_INVERT` | 1 = on | off (not set) | Reverses the mouse wheel in the game's menus, the map's zoom and the selection wheels. | None. |
 | `NVRT_WHEEL_SENS` | a number from 0.0005 to 0.1 | 0.008 | How fast the mouse moves the selection in the game's selection wheels (e.g. the weapon wheel), with MOUSE AND KEYBOARD on. | None. |
-| `nvrt_GAMEPAD_SHIM` | 1 = on | off (not set) | *Advanced.* Reads Xbox-style controllers through Microsoft's installed GameInput instead of the usual Windows XInput. Try it if a controller is not seen. | None. |
+| `NVRT_GAMEPAD_SHIM` | 1 = on | off (not set) | *Advanced.* Reads Xbox-style controllers through Microsoft's installed GameInput instead of the usual Windows XInput. Try it if a controller is not seen. | None. |
 | `NVRT_MOUSE_FLOOR` | a number from 0 to 0.95 | 0.25 | *Advanced.* When the mouse stands in for the right stick (mouse capture on, MOUSE AND KEYBOARD off): the least stick push once the mouse moves, so small moves get past the game's dead zone. | None. |
 | `NVRT_MOUSE_STICK` | 0 = off | on (not set) | *Advanced.* With mouse capture on and MOUSE AND KEYBOARD off, the mouse moves the stand-in controller's right stick and its buttons pull the triggers. 0 turns that off. | None. |
 | `NVRT_MOUSE_WARP` | 1 = on | off (not set) | *Advanced.* With mouse capture (and MOUSE AND KEYBOARD off), puts the pointer back in the middle of the window after each move, so turning does not stop at the window's edge. | None. |
@@ -1486,9 +1486,9 @@ For logs and tests:
 | `NVRT_CACHE_DIR` | a folder path | %LOCALAPPDATA%\Nova\cache (or the cache folder under NVRT_HOME) | Where translated shaders, pipelines and the patched game images are kept. Move it to another drive if C: is full (NVRT_HOME moves everything at once). With a folder named here, shaders of an older version are not deleted and the first-start preload runs only when its pipelines are missing. | None. |
 | `NVRT_DATA_DIR` | a folder path | %LOCALAPPDATA%\Nova\data (or NVRT_HOME\data) | Where your game saves are kept. Set it to keep saves on another drive. Set it as a Windows environment variable. | None. |
 | `NVRT_FIDELITYFX_DIR` | a folder path | found automatically: %LOCALAPPDATA%\Nova\amd-fidelityfx (where nova get-fsr puts them), or a fidelityfx folder beside nova.exe | The folder with AMD's FidelityFX files used for FSR 3 (and experimental FSR 4) frame generation. Only needed if you keep those files somewhere else; without them nova.exe offers once to download them (about 30 MB). | None. |
-| `nvrt_GAME_DIR` | a folder path | not set | The folder of your own copy of the game, for Play-Nova.cmd and the developer tools (which otherwise read it from Nova.toml). | None. |
+| `NVRT_GAME_DIR` | a folder path | not set | The folder of your own copy of the game, for Play-Nova.cmd and the developer tools (which otherwise read it from Nova.toml). | None. |
 | `NVRT_HOME` | a folder path | %LOCALAPPDATA%\Nova | The folder for everything of ours: settings, logs, shader caches, saves and downloads. Useful when C: is full (e.g. setx NVRT_HOME D:\Nova). Set it as a Windows environment variable, not in the settings file, which lives in this folder. | None. |
-| `nvrt_SHADER_CACHE_DAYS` | a number of days | off (not set: nothing removed) | Removes translated shaders not used for that many days from the shader cache. A cache kept across many versions reached 2.7 GB. | Saves disk space; removed shaders are built again if needed. |
+| `NVRT_SHADER_CACHE_DAYS` | a number of days | off (not set: nothing removed) | Removes translated shaders not used for that many days from the shader cache. A cache kept across many versions reached 2.7 GB. | Saves disk space; removed shaders are built again if needed. |
 | `NVRT_STREAMLINE_DIR` | a folder path | found automatically: %LOCALAPPDATA%\Nova\nvidia-sdk\Streamline\bin\x64 (where nova get-dlss puts them), or beside nova.exe | The folder with NVIDIA's Streamline, DLSS and frame generation files. Only needed if you keep them somewhere else. | None. |
 | `NVRT_ARCHIVE_CHECK` | 0 = skip the check | on (checked) | *Advanced.* Before the known game build starts, its .rpf archives are checked: each must be beside the executable and start as a valid archive. A missing or damaged one (for example from a resumed download) stops the start with a message naming it; 0 skips this check. | None. |
 | `NVRT_CONFIG` | a file path | Nova.toml | *Advanced.* Which config file (Nova.toml) names the game, cache and save folders, for the developer tools and runs that do not set them otherwise. | None. |
@@ -1567,10 +1567,10 @@ For logs and tests:
 | `NVRT_FOLD_DUMP` | a folder path | off (not set) | With NVRT_WAVE_WHY: saves the rewritten shader code as text to this folder. For translator developers. |
 | `NVRT_FRAME_SAMPLES` | 1 = on | off (not set) | Logs the time between presents, every frame, with the frame-rate line. |
 | `NVRT_FSR_FRAMEGEN_DEBUG` | 1 = on | off (not set) | Draws FSR 3 frame generation's tear and pacing lines over the picture. |
-| `nvrt_GAMEPAD_LOG` | 1 = on | off (not set) | Logs once per controller slot which way the controller was read, to tell a controller that does not work from one that is not seen at all. |
-| `nvrt_GPU_RO_CHECK` | 1 = on | off (not set) | Checks that no shader ever writes the memory ranges assumed read-only, and warns if one does. Turns nvrt_GPU_RO_SKIP off. |
-| `nvrt_GPU_TIMES` | 1 = on | off (not set) | Times every noted GPU command, summed by shader, for a report every five seconds, without changing how work is sent. Only in diagnostics builds, not in the release nova.exe. |
-| `nvrt_GPU_TIMING` | 1 = on | off (not set) | Each list of a submission runs and is timed on its own, with slow ones logged command by command. Only in diagnostics builds, not in the release nova.exe. |
+| `NVRT_GAMEPAD_LOG` | 1 = on | off (not set) | Logs once per controller slot which way the controller was read, to tell a controller that does not work from one that is not seen at all. |
+| `NVRT_GPU_RO_CHECK` | 1 = on | off (not set) | Checks that no shader ever writes the memory ranges assumed read-only, and warns if one does. Turns NVRT_GPU_RO_SKIP off. |
+| `NVRT_GPU_TIMES` | 1 = on | off (not set) | Times every noted GPU command, summed by shader, for a report every five seconds, without changing how work is sent. Only in diagnostics builds, not in the release nova.exe. |
+| `NVRT_GPU_TIMING` | 1 = on | off (not set) | Each list of a submission runs and is timed on its own, with slow ones logged command by command. Only in diagnostics builds, not in the release nova.exe. |
 | `NVRT_HW_RT_WHY` | 1, 2 | off (not set) | Logs why ray-tracing loops in shaders could or could not be moved to the card's RT cores; 2 says more. |
 | `NVRT_IMAGE_HOLD` | name=offset:bytes=value, ... | off (not set) | Holds values in the game's memory still (e.g. the world clock) ten times a second, so test runs compared with each other show the same scene. For testing only. |
 | `NVRT_IMAGE_WATCH` | name=offset:bytes, ... | off (not set) | Logs chosen values from the game's memory once a second, e.g. its own streaming counters, to compare two runs. |
@@ -1591,7 +1591,7 @@ For logs and tests:
 | `NVRT_MEM_PROBE` | a number of seconds | off (not set) | Every so many seconds, measures how fast the CPU reads and writes memory the card also sees, against plain memory, and logs it. For a slowdown some runs show a few minutes in. |
 | `NVRT_MENU_NO_DLSS_NOTE` | none | not a setting | Internal: the message nova.exe shows when something was turned off because DLSS is off (frame generation, or a Series S size that needs DLSS). Never saved or read as a setting. |
 | `NVRT_PAD_LOG` | 1 = on | off (not set) | Logs every button change of a Stadia controller with its raw codes, to check the button layout. |
-| `nvrt_PIPELINE_DROP_LOG` | 0, 1 (0 = off) | 1 (on) | Logs which shaders a frame's skipped draws were waiting for (at most 4 lines a second). |
+| `NVRT_PIPELINE_DROP_LOG` | 0, 1 (0 = off) | 1 (on) | Logs which shaders a frame's skipped draws were waiting for (at most 4 lines a second). |
 | `NVRT_POKE` | &lt;rva>:&lt;byte>,... in hex | off (not set) | Debugging aid: writes those bytes into the game's memory twice a second. Only in builds with diagnostics. |
 | `NVRT_POOL_STATS` | 0, 1 (1 = on) | off (not set) | Logs every five seconds how full the texture memory blocks are and how textures are spread across them. |
 | `NVRT_POP_ALL` | 0, 1 (1 = on) | off (not set) | With NVRT_POP_WATCH and NVRT_POP_FOLDER, saves a small picture of every frame watched, not only those around a texture pop. |
@@ -1606,9 +1606,9 @@ For logs and tests:
 | `NVRT_REFRESH_CHECK` | 0, 1 (1 = on) | off (not set) | After each refresh of a copy, samples game memory and logs blocks that changed without any notice (where the card would read old bytes). |
 | `NVRT_RELAY_TIMING` | 1 = on | off (not set) | Writes log lines with how long the relay thread waited for the card and for its locks when those waits are slow. For finding where a frame's time goes. |
 | `NVRT_REMAP_TIMING` | 1 = on | off (not set) | Logs slow page-mapping operations of the game: how long they waited for locks and how long the mapping took. |
-| `nvrt_SHADER_CAPS` | 1 = on | off (not set) | A pipeline the driver refuses, although the card supports everything it asks for, is tried once more straight from the driver and the result logged. For bug reports from cards we do not have. |
-| `nvrt_SHADER_LOOP_LIMIT` | a number | 1048576 | How many times a translated shader loop may run before it is left (diagnostics builds only). A much lower limit shows whether runaway loops make frames slow. Changing it makes the shaders build again, so expect stutters until they are rebuilt. |
-| `nvrt_SHADER_SAVE` | a folder path | off (not set) | Saves each shader the game uses, as the game gave it and as translated, into that folder under the hash crash reports name it by. Also used by the developer shader tools. |
+| `NVRT_SHADER_CAPS` | 1 = on | off (not set) | A pipeline the driver refuses, although the card supports everything it asks for, is tried once more straight from the driver and the result logged. For bug reports from cards we do not have. |
+| `NVRT_SHADER_LOOP_LIMIT` | a number | 1048576 | How many times a translated shader loop may run before it is left (diagnostics builds only). A much lower limit shows whether runaway loops make frames slow. Changing it makes the shaders build again, so expect stutters until they are rebuilt. |
+| `NVRT_SHADER_SAVE` | a folder path | off (not set) | Saves each shader the game uses, as the game gave it and as translated, into that folder under the hash crash reports name it by. Also used by the developer shader tools. |
 | `NVRT_SLOT_CHECK` | 1 = on | off (not set) | A thread walks the descriptor heap and logs slots that point at freed memory, before a crash happens. Decodes AMD descriptors only. |
 | `NVRT_STACKS` | seconds, comma-separated | off (not set) | Prints where every thread is at the given times after the start, to find what the game waits on. |
 | `NVRT_STACKS_AT_KILL` | 1 = on | off (not set) | When the game ends itself on purpose (its watchdog, 30 s after frames stop), prints where every other thread was stuck. |
@@ -1690,7 +1690,7 @@ For logs and tests:
 | `NVRT_FFX_DLL` | a file path | not set | Only for a developer test: names the game's FidelityFX upscaler DLL; not read by the game. |
 | `NVRT_FRAMEGEN_CYCLE` | a number of presents | off (not set) | Switches frame generation between 2x, 4x, off and 6x every that many presents, as the menu would, to test switching. |
 | `NVRT_FSR_PATH` | 1 = on | off (not set) | For comparing upscalers on Series S: the game's own FidelityFX upscaling at NVRT_DLSS_MODE's size, without DLSS. On Series X without DLSS it is left out. |
-| `nvrt_GPU_LOAD_MS` | a number of ms | off (not set) | Makes the game's own GPU timing (which otherwise reads almost nothing) say the card took this many ms a frame. For testing how the game reacts. |
+| `NVRT_GPU_LOAD_MS` | a number of ms | off (not set) | Makes the game's own GPU timing (which otherwise reads almost nothing) say the card took this many ms a frame. For testing how the game reacts. |
 | `NVRT_H` | none | not a setting | Not a setting: a fragment of a test name (it checks that NVRT_Home in any letter case is kept). It does nothing. |
 | `NVRT_HEAP_HOOKS_STRICT` | 1 = on | off (not set) | With NVRT_HEAP_HOOKS: a write into the heap that no hook caught stops the game, to find missing hooks. |
 | `NVRT_HEAP_WINDOWS` | a file path | not set | A file of code bytes from your own copy of the game that developer tests compare against. |
@@ -1743,10 +1743,10 @@ For logs and tests:
 | `NVRT_SAVE_OP` | set by a test | not set | Used only by a developer test of game saves. |
 | `NVRT_SAVE_STOP` | a step number (set by a test) | not set | Used only by a developer test that stops a save halfway, to check saves survive a crash. |
 | `NVRT_SCRATCH_E2E_CHILD` | set by a test | off (not set) | Not a setting: used internally by one automated test. |
-| `nvrt_SHADER_CENSUS` | a file path | off (not set) | Developer tool: counts what each translated shader contains and appends the counts to that file. |
-| `nvrt_SHADER_ONLY` | shader hashes (16 digits), comma-separated | off (not set) | Developer tool for `Nova shader`: looks only at the shaders with these hashes (the ones a log names). |
-| `nvrt_SHADER_SOURCE_HASH` | set by the build | set by the build | Not a setting: a value fixed when the program is built, used to key the shader cache. |
-| `nvrt_SHADER_SWITCHES` | set by the build | set by the build | Not a setting: a list fixed when the program is built of the switches the shader translator reads. |
+| `NVRT_SHADER_CENSUS` | a file path | off (not set) | Developer tool: counts what each translated shader contains and appends the counts to that file. |
+| `NVRT_SHADER_ONLY` | shader hashes (16 digits), comma-separated | off (not set) | Developer tool for `Nova shader`: looks only at the shaders with these hashes (the ones a log names). |
+| `NVRT_SHADER_SOURCE_HASH` | set by the build | set by the build | Not a setting: a value fixed when the program is built, used to key the shader cache. |
+| `NVRT_SHADER_SWITCHES` | set by the build | set by the build | Not a setting: a list fixed when the program is built of the switches the shader translator reads. |
 | `NVRT_SKIP_PIPELINES` | comma list of shader hashes | off (not set) | Diagnostics builds only: draws with the named shaders are skipped, to find which shader breaks the picture. |
 | `NVRT_SLOT_ORDER_COUNT` | none | not read | Not a setting: only named in a code comment as a counter that was left out when a change was ported. Setting it does nothing. |
 | `NVRT_TEST_D3D_DEBUG` | set = on | off (not set) | Not a setting for players: runs the frame recorder's automated test under the Direct3D debug layer. |
@@ -2340,7 +2340,7 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **ðŸ’œ Lucid ðŸ’œ**: a very big thank you. Much of what makes this fork work is
+- **💜 Lucid 💜**: a very big thank you. Much of what makes this fork work is
   owed to Lucid's effort, help and support. Muito obrigado, Lucid!
 
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by

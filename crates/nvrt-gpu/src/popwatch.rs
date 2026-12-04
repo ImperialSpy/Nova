@@ -1,4 +1,4 @@
-﻿//! Diagnostics: textures that pop. `NVRT_POP_WATCH=<from>-<to>[,<from>-<to>..]`
+//! Diagnostics: textures that pop. `NVRT_POP_WATCH=<from>-<to>[,<from>-<to>..]`
 //! (seconds since the start): every presented frame in those times is read
 //! back, made small on a thread of its own and compared with its neighbours,
 //! block by block. Counted and logged:

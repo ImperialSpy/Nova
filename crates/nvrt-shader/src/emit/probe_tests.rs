@@ -1,4 +1,4 @@
-﻿//! Not a test of the translator: what the host's compiler makes of DXIL.
+//! Not a test of the translator: what the host's compiler makes of DXIL.
 //! `NVRT_PROBE=<folder>` and `--ignored probe`: each `.dxil` there (a
 //! compute program with a constant buffer `b0` of four dwords and a raw
 //! buffer, slot 0 of the view heap) is run on the card. `sem*` programs are

@@ -1,4 +1,4 @@
-﻿//! Virtual drives over host folders: on the console, title storage is a
+//! Virtual drives over host folders: on the console, title storage is a
 //! drive of its own, and titles build paths on that assumption.
 //!
 //! Every title import that takes a path is bound here. A path on a virtual

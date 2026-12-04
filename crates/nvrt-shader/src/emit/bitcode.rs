@@ -1,4 +1,4 @@
-﻿//! A DXIL module and its LLVM 3.7 bitcode, written with unabbreviated
+//! A DXIL module and its LLVM 3.7 bitcode, written with unabbreviated
 //! records only (the format DXIL fixes; codes from LLVM's `LLVMBitCodes.h`).
 //!
 //! Values are symbolic while the module is built ([`V`]) and numbered when

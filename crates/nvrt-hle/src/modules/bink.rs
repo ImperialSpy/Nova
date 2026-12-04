@@ -1,4 +1,4 @@
-﻿//! Skipping the title's Bink movies (`NVRT_SKIP_BINK`). The title's own
+//! Skipping the title's Bink movies (`NVRT_SKIP_BINK`). The title's own
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at

@@ -1,4 +1,4 @@
-﻿//! Generic HID pads: any HID joystick or gamepad that XInput does not list
+//! Generic HID pads: any HID joystick or gamepad that XInput does not list
 //! and that is not one of the Sony pads [`super::playstation`] reads. The
 //! no-name USB pads sold as "PC Controller" or "USB Gamepad" (DragonRise and
 //! alike), Logitech's pads in DirectInput mode and Nintendo's Switch Pro

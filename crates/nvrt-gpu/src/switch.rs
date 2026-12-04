@@ -1,4 +1,4 @@
-﻿//! The `NVRT_*` on/off switches (`NVRT_D3D12_DEBUG=1` and its siblings).
+//! The `NVRT_*` on/off switches (`NVRT_D3D12_DEBUG=1` and its siblings).
 
 use std::ffi::OsStr;
 

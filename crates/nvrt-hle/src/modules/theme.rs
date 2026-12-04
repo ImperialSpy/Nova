@@ -1,4 +1,4 @@
-﻿//! A title bar that follows the system theme.
+//! A title bar that follows the system theme.
 //!
 //! The user's apps setting (`AppsUseLightTheme` under
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`; 0 is

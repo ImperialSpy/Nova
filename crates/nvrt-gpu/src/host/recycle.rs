@@ -1,4 +1,4 @@
-﻿//! Buffers a list uses for one recording, taken again instead of made anew
+//! Buffers a list uses for one recording, taken again instead of made anew
 //! (`NVRT_BUFFER_POOL=1`; off by default).
 //!
 //! While a place streams in, a list's own buffers are made by the thousand:

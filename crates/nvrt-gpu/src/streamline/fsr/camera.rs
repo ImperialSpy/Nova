@@ -1,4 +1,4 @@
-﻿//! Camera inputs from the title's fullscreen velocity pass. Take the
+//! Camera inputs from the title's fullscreen velocity pass. Take the
 //! camera sample at draw recording, then associate it with an upscale in
 //! command-list submission order.
 

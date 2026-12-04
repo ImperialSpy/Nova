@@ -1,4 +1,4 @@
-﻿# Native Graphics controls proposal
+# Native Graphics controls proposal
 
 Nova's F1 menu already gives players a way to change graphics
 and diagnostics options while the game is open. A native Graphics row
@@ -7,7 +7,7 @@ own keyboard and controller navigation.
 
 | | F1 settings | Native Graphics prototype |
 |---|---|---|
-| Where it opens | Nova overlay over the game | The game's own Settings â†’ Graphics tab |
+| Where it opens | Nova overlay over the game | The game's own Settings → Graphics tab |
 | What it controls | DLSS, frame generation, output size, FPS cap, lighting and diagnostics | Two Nova-owned rows for Upscaler and Frame generation, beside the restored stock Graphics rows |
 | Applying changes | Some options apply live. Others are saved for restart. | The Upscaler choice is saved and used on the next launch. Frame generation currently saves the choice. |
 
@@ -57,11 +57,11 @@ impl Choice for DlssFrameGeneration {
     const HELP: Text = Text::own("NVRT_dlss_fg_help", "Choose a frame multiplier.");
     const OPTIONS: &'static [Opt<Self>] = &[
         Opt { value: Self::Off, label: Text::own("NVRT_dlss_fg_off", "Off"), toml: "off" },
-        Opt { value: Self::X2, label: Text::own("NVRT_dlss_fg_x2", "2Ã—"), toml: "x2" },
-        Opt { value: Self::X3, label: Text::own("NVRT_dlss_fg_x3", "3Ã—"), toml: "x3" },
-        Opt { value: Self::X4, label: Text::own("NVRT_dlss_fg_x4", "4Ã—"), toml: "x4" },
-        Opt { value: Self::X5, label: Text::own("NVRT_dlss_fg_x5", "5Ã—"), toml: "x5" },
-        Opt { value: Self::X6, label: Text::own("NVRT_dlss_fg_x6", "6Ã—"), toml: "x6" },
+        Opt { value: Self::X2, label: Text::own("NVRT_dlss_fg_x2", "2×"), toml: "x2" },
+        Opt { value: Self::X3, label: Text::own("NVRT_dlss_fg_x3", "3×"), toml: "x3" },
+        Opt { value: Self::X4, label: Text::own("NVRT_dlss_fg_x4", "4×"), toml: "x4" },
+        Opt { value: Self::X5, label: Text::own("NVRT_dlss_fg_x5", "5×"), toml: "x5" },
+        Opt { value: Self::X6, label: Text::own("NVRT_dlss_fg_x6", "6×"), toml: "x6" },
     ];
 
     fn from_config(config: &crate::Config) -> Self {
@@ -94,6 +94,6 @@ fn commit_dlss_frame_generation(
 
 The launcher already uses `NVRT_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/ImperialSpy/Nova)
 
-[F1 menu implementation](../crates/nvrt-gpu/src/host/menu.rs) Â·
-[Upstream prototype](https://github.com/ImperialSpy/Nova) Â·
+[F1 menu implementation](../crates/nvrt-gpu/src/host/menu.rs) ·
+[Upstream prototype](https://github.com/ImperialSpy/Nova) ·
 [Native Graphics design discussion](https://github.com/ImperialSpy/Nova)

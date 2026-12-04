@@ -1,4 +1,4 @@
-﻿//! A level-0 sample of a 3D texture with a linear, clamping immediate
+//! A level-0 sample of a 3D texture with a linear, clamping immediate
 //! sampler, by the card and by hand (`NVRT_FILTER_3D`): the same
 //! trilinear values.
 

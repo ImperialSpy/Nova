@@ -1,4 +1,4 @@
-﻿//! Pooled device-local scratch buffers (`UAV_SPARE`) for [`HostList`].
+//! Pooled device-local scratch buffers (`UAV_SPARE`) for [`HostList`].
 //!
 //! Creating a committed `D3D12_HEAP_TYPE_DEFAULT` UAV buffer costs a synchronous
 //! `CreateCommittedResource` (64 KiB minimum alignment), `MakeResident`, and

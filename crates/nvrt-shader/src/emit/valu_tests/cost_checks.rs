@@ -1,4 +1,4 @@
-﻿//! The rewrites of `emit::cost` on the host: each
+//! The rewrites of `emit::cost` on the host: each
 //! program is translated with every rewrite off, with one on, and with all on,
 //! then run with the same inputs (denormals, zeros of both signs, NaNs,
 //! infinities and ordinary numbers in every operand) on the card and on WARP;

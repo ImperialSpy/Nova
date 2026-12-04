@@ -1,4 +1,4 @@
-﻿//! Fewer compares of big copies in the card's memory (`NVRT_LAZY_COMPARE_MB=<MiB>`,
+//! Fewer compares of big copies in the card's memory (`NVRT_LAZY_COMPARE_MB=<MiB>`,
 //! off by default).
 //!
 //! A copy whose shader writes are declared is compared on the card after

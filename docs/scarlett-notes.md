@@ -1,4 +1,4 @@
-﻿# Scarlett performance branch: what changed after Nova, and how to run it fastest
+# Scarlett performance branch: what changed after Nova, and how to run it fastest
 
 This tree is Nova (upstream `main` at `5fabb46e`, 2026-11-30) plus a dozen commits that
 take the Series X build of the title from ~14 FPS to ~34-36 FPS on one PC. Everything here is a

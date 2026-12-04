@@ -1,4 +1,4 @@
-﻿//! `NVRT_SAMPLED_MARKS=1` (off by default): which view heap slots
+//! `NVRT_SAMPLED_MARKS=1` (off by default): which view heap slots
 //! shaders read textures through. Translated shaders set a slot's bit in a
 //! device-local VRAM buffer (`nvrt_shader::emit::SLOT_SAMPLED`) when they
 //! read or sample a texture picked from the heap (once per wave for uniform
@@ -49,7 +49,7 @@ unsafe impl Sync for Marks {}
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 
 /// Readback cadence in frames when no texture slots are held back
-/// (~0.5â€“1.5 s, well inside slot eviction's idle window of ~300 frames).
+/// (~0.5–1.5 s, well inside slot eviction's idle window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
 
 /// Faster readback cadence when texture slots are held back for VRAM room so

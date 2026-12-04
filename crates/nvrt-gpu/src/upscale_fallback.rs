@@ -1,4 +1,4 @@
-﻿//! An upscaling when neither DLSS nor the title's FidelityFX can do it: the
+//! An upscaling when neither DLSS nor the title's FidelityFX can do it: the
 //! colour input's render-size region, sampled bilinearly into the whole
 //! output, by a compute pass at the upscaling's place in the title's list.
 //!

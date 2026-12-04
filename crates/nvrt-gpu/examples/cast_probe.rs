@@ -1,4 +1,4 @@
-﻿//! Can one texture be written as R32_UINT (unordered access) and read as
+//! Can one texture be written as R32_UINT (unordered access) and read as
 //! R9G9B9E5_SHAREDEXP (shader resource), as the title does with the memory of
 //! its HDR lighting textures? Today `texture::alias` keeps two host textures
 //! and copies the bits across (2.0 ms of card time a frame, 2026-12-01); one

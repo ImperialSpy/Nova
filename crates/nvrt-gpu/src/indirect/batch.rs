@@ -1,4 +1,4 @@
-﻿//! Clamps of many executions in one pass: the arguments of every indirect
+//! Clamps of many executions in one pass: the arguments of every indirect
 //! execution between two points where they may change are bounded together,
 //! at the first of them.
 //!

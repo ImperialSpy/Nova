@@ -1,4 +1,4 @@
-﻿//! What is recorded, and when. Every event goes into one buffer made ahead:
+//! What is recorded, and when. Every event goes into one buffer made ahead:
 //! a write takes a place in it (one atomic addition) and nothing else, so it
 //! can be done anywhere, the handler of write faults included.
 

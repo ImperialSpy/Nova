@@ -1,4 +1,4 @@
-﻿//! Names the faulting code when title code crashes.
+//! Names the faulting code when title code crashes.
 //!
 //! A vectored handler sees every exception first, so it only prints the
 //! kinds that end a process (access violations and the like, and
@@ -1092,7 +1092,7 @@ mod tests {
         }
     }
 
-    /// `level_a` â†’ `level_b` â†’ `level_c` â†’ [`capture_frames`]: three known
+    /// `level_a` → `level_b` → `level_c` → [`capture_frames`]: three known
     /// callers above the capture. `black_box` after each call keeps it from
     /// becoming a tail call, which would erase the caller's frame.
     #[inline(never)]

@@ -1,4 +1,4 @@
-﻿# Recording a frame and running it again
+# Recording a frame and running it again
 
 A diagnostics build can write down one frame's D3D12 work (what the host
 layer sends to the card, and the memory it reads) and run it again without

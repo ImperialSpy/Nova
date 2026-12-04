@@ -1,4 +1,4 @@
-﻿//! Pieces of card copies that came down while a later flight was writing
+//! Pieces of card copies that came down while a later flight was writing
 //! them (`NVRT_FETCH_CHECK`, with `NVRT_RELAY_COPY`).
 //!
 //! On the copy queue a fetch runs beside later submissions (`relay_copy`),

@@ -1,4 +1,4 @@
-﻿//! Rule #1, enforced at runtime: game-derived data never lands in the repo.
+//! Rule #1, enforced at runtime: game-derived data never lands in the repo.
 //!
 //! Everything Nova produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"

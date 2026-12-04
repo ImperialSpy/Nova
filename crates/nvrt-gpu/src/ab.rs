@@ -1,4 +1,4 @@
-﻿//! Diagnostics: switches that change while the title runs, so that one run
+//! Diagnostics: switches that change while the title runs, so that one run
 //! measures both sides in the same scene. `NVRT_AB=<seconds>,<switch>[,<switch>..]`:
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations

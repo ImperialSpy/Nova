@@ -1,4 +1,4 @@
-﻿//! Native 1:1 mouse camera aiming hook for the title
+//! Native 1:1 mouse camera aiming hook for the title
 //! (RVAs from the preferred base `0x140000000`), enabled by
 //! default (`NVRT_NATIVE_MOUSE=0` disables it).
 //!

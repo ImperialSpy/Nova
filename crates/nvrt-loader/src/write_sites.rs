@@ -1,4 +1,4 @@
-﻿//! Places in the title's code that write what is nearly always there already, changed at load to
+//! Places in the title's code that write what is nearly always there already, changed at load to
 //! look first (`DEFAULT_SITES`, and `NVRT_WRITE_SITES=<file>`; `off`: none): flags that are set, registers and
 //! constants moved to memory, 16 and 32 bytes of the vector registers.
 //!

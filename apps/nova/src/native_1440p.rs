@@ -1,4 +1,4 @@
-﻿//! A 2560x1440 SDR display for the supported Series X retail image (the game
+//! A 2560x1440 SDR display for the supported Series X retail image (the game
 //! release): the title presents at 3840x2160 on Series X, its scene drawn at
 //! 2560x1440 and scaled up by its own temporal pass. With 1440p asked for
 //! (`NVRT_NATIVE_1440P=1`, or `NVRT_RENDER_1080P=1` for a 1920x1080

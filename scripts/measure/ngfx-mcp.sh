@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 # ngfx-mcp.sh <calls.jsonl> [max_chars]   (NGFX_MCP=<path of ngfx-mcp.exe> if not the 2026.4.1 default)
 # Talks to Nsight Graphics' MCP server (ngfx-mcp.exe, protocol 2026-07-28) over stdio in one session.
 # Each line of calls.jsonl is {"name": "...", "arguments": {...}}; '$TRACE' is replaced by the

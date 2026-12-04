@@ -1,4 +1,4 @@
-﻿//! The device titles get from device creation, laid out as their inlined
+//! The device titles get from device creation, laid out as their inlined
 //! code expects: the object header, then device fields. Its table starts
 //! like the PC device interface (IUnknown, the object methods, then the
 //! device methods in PC order); console additions follow. Methods we have

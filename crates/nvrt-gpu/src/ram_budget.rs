@@ -1,6 +1,6 @@
-﻿//! A budget for the RAM the process holds (`NVRT_RAM_MB`, off by default).
+//! A budget for the RAM the process holds (`NVRT_RAM_MB`, off by default).
 //!
-//! From alt-layer (alt-layer-dev/alt-layer db9a8f09, `XCL_RAM_MB`, Foniass, from raylitebull's amd-dev
+//! From alt-layer (alt-layer-dev/alt-layer db9a8f09, Foniass, from raylitebull's amd-dev
 //! a68f609f; GPL-3.0-or-later as this crate).
 //!
 //! The title's pages are RAM here, and what the card reads of them is copied to the card's

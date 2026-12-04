@@ -1,4 +1,4 @@
-﻿//! Title query heaps and optional host occlusion measurements.
+//! Title query heaps and optional host occlusion measurements.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};

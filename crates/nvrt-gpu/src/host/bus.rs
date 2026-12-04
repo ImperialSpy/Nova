@@ -1,4 +1,4 @@
-﻿//! How fast shaders read and write a buffer, by where the buffer lies: the
+//! How fast shaders read and write a buffer, by where the buffer lies: the
 //! PC's memory (what a host copy of title memory is made in,
 //! [`Host::shared_buffer`]), the card's own ([`Host::uav_buffer`], the card's
 //! side of a copy), and card memory the CPU maps

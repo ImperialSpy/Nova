@@ -1,4 +1,4 @@
-﻿use std::fs::File;
+use std::fs::File;
 #[path = "../../crates/nvrt-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 fn main() {

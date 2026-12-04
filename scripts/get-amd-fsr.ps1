@@ -1,4 +1,4 @@
-﻿# Fetches the AMD files FSR 3 frame generation needs (about 30 MB) from AMD's own GitHub (the FidelityFX SDK,
+# Fetches the AMD files FSR 3 frame generation needs (about 30 MB) from AMD's own GitHub (the FidelityFX SDK,
 # GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by default amd-sdk\FidelityFX\bin here
 # (git-ignored), where scripts\play-nvidia.ps1 looks for them; `nova get-fsr` names one under
 # %LOCALAPPDATA%\Nova. They are AMD's, under AMD's licence (saved beside them: read it); this repository does

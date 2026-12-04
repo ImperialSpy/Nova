@@ -1,4 +1,4 @@
-﻿//! First uploads of textures picked by index on a copy queue of their own
+//! First uploads of textures picked by index on a copy queue of their own
 //! (`NVRT_UPLOAD_AHEAD`): read, detiled and copied by threads of ours as
 //! soon as the texture pass has made them, and the slots that wait for them
 //! shown when the copy has run. Recorded into the pass's list, as every other
@@ -13,7 +13,7 @@
 //! it as any texture.
 //!
 //! The RTX 4070 run found that a dedicated upload COPY queue could double
-//! DIRECT pass times (findings-rtx4070 Â§5.6). The optional admission control
+//! DIRECT pass times (findings-rtx4070 §5.6). The optional admission control
 //! uses the submitter's GPU wait share as a proxy for this contention, keeping
 //! the first-upload path but limiting its backlog and spacing COPY submissions.
 

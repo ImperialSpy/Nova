@@ -1,4 +1,4 @@
-﻿param(
+param(
     # The dumped title's executable, or its install folder.
     [Parameter(Mandatory)][string]$Game,
     # One folder per run (queue-timeline-<time>) is made under this.
@@ -110,9 +110,9 @@ $switches = @{
     NVRT_BVH_BUILDER = '0'
     NVRT_PLACED_READS = '1'
     NVRT_VRAM_UPLOAD = $VramUpload.ToLowerInvariant()
-    nvrt_GPU_FILL_GATHER = $(if ($GpuFillGather) { '1' } else { '0' })
-    nvrt_GPU_BUFFER_REFRESH = $(if ($GpuBufferRefresh) { '1' } else { '0' })
-    nvrt_GPU_TEXTURE_DETILE = $(if ($GpuTextureDetile) { '1' } else { '0' })
+    NVRT_GPU_FILL_GATHER = $(if ($GpuFillGather) { '1' } else { '0' })
+    NVRT_GPU_BUFFER_REFRESH = $(if ($GpuBufferRefresh) { '1' } else { '0' })
+    NVRT_GPU_TEXTURE_DETILE = $(if ($GpuTextureDetile) { '1' } else { '0' })
     NVRT_CARD_AWAKE = $(if ($CardAwake) { '1' } else { '0' })
     NVRT_CARD_MAX_STEPS = [string]$CardMaxSteps
     NVRT_SOFT_VIEWS = $views

@@ -1,4 +1,4 @@
-﻿//! Indirect execution's arguments, bounded before the GPU reads them. The
+//! Indirect execution's arguments, bounded before the GPU reads them. The
 //! title's own compute passes write most of them; a pass we drop or
 //! translate wrongly leaves whatever the memory held, and a draw of four
 //! billion vertices or a dispatch past the host's limits runs until the

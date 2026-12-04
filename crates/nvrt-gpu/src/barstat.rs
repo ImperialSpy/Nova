@@ -1,4 +1,4 @@
-﻿//! `NVRT_BARRIER_STATS=1`: what the host list's barriers are, and how many of the title's UAV barriers
+//! `NVRT_BARRIER_STATS=1`: what the host list's barriers are, and how many of the title's UAV barriers
 //! are provably unnecessary. Diagnostics only: off by default, and then one cached flag read per
 //! `ResourceBarrier` call and per dispatch.
 //!

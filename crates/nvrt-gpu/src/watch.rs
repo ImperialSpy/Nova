@@ -1,4 +1,4 @@
-﻿//! Which title memory the title wrote since a host copy took it (decision
+//! Which title memory the title wrote since a host copy took it (decision
 //! 0007, "Copies of title memory"). The runtime reserves title GPU memory
 //! with write watching (`nvrt-hle` xmem), so the kernel keeps a dirty bit
 //! per 4 KiB page; asking for a range's written pages also clears them. Host
@@ -230,7 +230,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 struct Journal {
-    /// Page number â†’ the asking that last found it written.
+    /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
@@ -265,7 +265,7 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
-/// Level 0: 32,768 Ã— 4 GiB; Level 1: 64 Ã— 64 MiB; Level 2: 1,024 Ã— 64 KiB.
+/// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
 type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];

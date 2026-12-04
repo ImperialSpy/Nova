@@ -1,4 +1,4 @@
-﻿//! One tracing setup for every binary.
+//! One tracing setup for every binary.
 //!
 //! Filter with `NVRT_LOG` (falls back to `RUST_LOG`), e.g.
 //! `NVRT_LOG=nvrt_loader=trace,info`. Debug and trace output exist

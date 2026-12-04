@@ -1,4 +1,4 @@
-﻿//! Static LDS alias and hazard analysis for splitting a console `WaveSize(64)` region
+//! Static LDS alias and hazard analysis for splitting a console `WaveSize(64)` region
 //! across two 32-lane host waves when branches keep barriers out of the region.
 //!
 //! Each `!all` connected region is accepted only when every LDS memory access inside it can

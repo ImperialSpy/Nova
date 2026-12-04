@@ -1,4 +1,4 @@
-﻿//! Stadia controllers over HID (Bluetooth or USB).
+//! Stadia controllers over HID (Bluetooth or USB).
 //!
 //! The console reports gamepads through GameInput; on a PC a Stadia
 //! controller is not an XInput device, so the title never sees it. This

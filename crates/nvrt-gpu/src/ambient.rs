@@ -1,4 +1,4 @@
-﻿//! A stand-in for the indirect light the title traces rays for.
+//! A stand-in for the indirect light the title traces rays for.
 //!
 //! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
 //! the title's rays find nothing. Its program that resolves the diffuse light

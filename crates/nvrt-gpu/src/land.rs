@@ -1,4 +1,4 @@
-﻿//! What shaders wrote goes into title memory on a few threads
+//! What shaders wrote goes into title memory on a few threads
 //! (`NVRT_LAND`, on by default; `=0` merges piece by piece on the thread
 //! that lands flights, as before).
 //!

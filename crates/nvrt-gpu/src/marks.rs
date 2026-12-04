@@ -1,4 +1,4 @@
-﻿//! Named GPU events around the copies we record (`NVRT_COPY_MARKS=1`, off by default).
+//! Named GPU events around the copies we record (`NVRT_COPY_MARKS=1`, off by default).
 //!
 //! A GPU trace (Nsight Graphics, PIX) lists every copy a frame makes but not who asked for
 //! it: the title's own copies and the ones we make to keep memory in step look alike there.

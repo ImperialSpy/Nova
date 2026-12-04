@@ -1,4 +1,4 @@
-﻿//! Glyph outlines from the host's fonts, for the key caps' labels. It reads
+//! Glyph outlines from the host's fonts, for the key caps' labels. It reads
 //! outlines through GDI and draws nothing.
 
 use std::ptr;

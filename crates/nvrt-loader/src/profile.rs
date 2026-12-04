@@ -1,4 +1,4 @@
-﻿//! Where the process's time goes: `NVRT_PROFILE=<from>,<to>,<ms>,<file>`
+//! Where the process's time goes: `NVRT_PROFILE=<from>,<to>,<ms>,<file>`
 //! samples the stacks of the busiest threads every `<ms>` milliseconds
 //! between two times (seconds, as `NVRT_STACKS`), and writes them counted
 //! to `<file>` at the end (several of them, one after another, with `;`

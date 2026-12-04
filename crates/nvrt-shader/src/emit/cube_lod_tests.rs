@@ -1,4 +1,4 @@
-﻿//! Cube samples with gradients select their level by the footprint (after
+//! Cube samples with gradients select their level by the footprint (after
 //! DexNom/Nova 921d8d3b).
 
 use super::host::{Dispatch, Host, Root, View};

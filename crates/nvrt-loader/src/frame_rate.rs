@@ -1,4 +1,4 @@
-﻿//! The title's frame rate (`NVRT_FRAME_INTERVAL_MS`, off without it): the
+//! The title's frame rate (`NVRT_FRAME_INTERVAL_MS`, off without it): the
 //! rate the game asks for is a setting of its own. Three
 //! sites that read that rate are changed together at load.
 //!
@@ -65,19 +65,19 @@ pub fn asked_interval_us() -> Option<u64> {
     us
 }
 
-/// `1000` â†’ 1000; outside 1,000..=1,000,000 â†’ `None`.
+/// `1000` → 1000; outside 1,000..=1,000,000 → `None`.
 pub fn parse_interval_us(spec: &str) -> Option<u64> {
     let us = spec.trim().parse::<u64>().ok()?;
     (1_000..=1_000_000).contains(&us).then_some(us)
 }
 
-/// `16.667` Ã¢â€ â€™ 16.667; 0 is allowed (no wait), more than a second is not.
+/// `16.667` → 16.667; 0 is allowed (no wait), more than a second is not.
 pub fn parse_interval_ms(spec: &str) -> Option<f64> {
     spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
 /// The frame rate the title is given for an interval: `1000 / ms` rounded
-/// (16.667 Ã¢â€ â€™ 60, 8.333 Ã¢â€ â€™ 120, 33.333 Ã¢â€ â€™ 30), 0 for no wait (the title's own
+/// (16.667 → 60, 8.333 → 120, 33.333 → 30), 0 for no wait (the title's own
 /// "no limit"). `NVRT_TITLE_FPS=<rate>` gives it outright, `off` leaves the
 /// title as it is (only our clock changes).
 pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {

@@ -1,4 +1,4 @@
-﻿//! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out,
+//! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out,
 //! and its sample-rate converter (Opus decoded then converted, or float PCM
 //! converted), driven by a pitch that ramps toward a target.
 //!

@@ -1,4 +1,4 @@
-﻿//! Ranges of title memory whose card writes are not fetched and landed at
+//! Ranges of title memory whose card writes are not fetched and landed at
 //! all (`NVRT_LAND_LEAVE=<file>`, off when unset): a list of ranges the
 //! read census (`NVRT_LAND_READS=1`) found other code never touches
 //! before the card writes them again. Ranges `0xaddress+0xbytes` a line or

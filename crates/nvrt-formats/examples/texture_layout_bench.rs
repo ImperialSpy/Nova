@@ -1,4 +1,4 @@
-﻿//! Run with `cargo run --release -p nvrt-formats --example texture_layout_bench`.
+//! Run with `cargo run --release -p nvrt-formats --example texture_layout_bench`.
 
 use std::hint::black_box;
 use std::time::Instant;

@@ -1,4 +1,4 @@
-﻿//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
+//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
 //! read, so a buffer a draw uses gets a persistent host buffer of its size
 //! on first use (system memory shaders may also write), and the ranges each
@@ -342,7 +342,7 @@ pub(crate) fn cards() -> bool {
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
-/// - `<= 12 GiB` (8â€“12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the opening
@@ -352,7 +352,7 @@ pub(crate) fn cards() -> bool {
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
 ///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5â€“15.2 GiB): `(1, 2048)` MiB. It was `(4, 2048)`: on the RTX 5080
+///   ~13.5–15.2 GiB): `(1, 2048)` MiB. It was `(4, 2048)`: on the RTX 5080
 ///   (budget 15,209 MB) the play run of 2026-11-26 made 57 copies in the
 ///   card's memory (925 MB of 2,048, none turned down for room), while the
 ///   CPU snapshotted 93-96 MB a frame and compared 105-132 MB, 82-100 MB of
@@ -361,7 +361,7 @@ pub(crate) fn cards() -> bool {
 ///   0.03 MB and nothing written back, and two of 3.75 MiB twice a frame.
 ///   On the card those are a compute pass and a fetch of the pieces that
 ///   changed. `NVRT_CARD_BUFFERS_MIN_MB=4` is the old line.
-/// - `>= 20 GiB` (24â€“32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
+/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so the copies
 ///   still leave headroom for textures and render targets.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
@@ -4272,22 +4272,22 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
 }
 
 /// Whether shader UAV write declarations exclude GPU-read-only sub-ranges
-/// (`nvrt_GPU_RO_SKIP=0` disables it; `nvrt_GPU_RO_CHECK=1` also leaves
+/// (`NVRT_GPU_RO_SKIP=0` disables it; `NVRT_GPU_RO_CHECK=1` also leaves
 /// full ranges declared so the compare pass can verify zero GPU writes hit
 /// them). On by default.
 pub(crate) fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !gpu_ro_check() && std::env::var_os("nvrt_GPU_RO_SKIP").is_none_or(|v| v != "0")
+        !gpu_ro_check() && std::env::var_os("NVRT_GPU_RO_SKIP").is_none_or(|v| v != "0")
     })
 }
 
-/// Verification mode (`nvrt_GPU_RO_CHECK=1`, off by default): keeps full
+/// Verification mode (`NVRT_GPU_RO_CHECK=1`, off by default): keeps full
 /// UAV ranges declared and warns if any GPU compare pass ever sees a changed
 /// 64 KiB piece inside a GPU-read-only region.
 pub(crate) fn gpu_ro_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_GPU_RO_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_GPU_RO_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// Bytes of shader UAV write declarations clipped away as GPU-read-only since
@@ -4330,7 +4330,7 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     tracing::info!(
         start = format_args!("{start:#x}"),
         len = format_args!("{len:#x}"),
-        "GPU-read-only title memory noted (nvrt_GPU_RO_SKIP={})",
+        "GPU-read-only title memory noted (NVRT_GPU_RO_SKIP={})",
         u8::from(gpu_ro_skip())
     );
 }
@@ -6164,7 +6164,7 @@ impl Shadow {
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
     /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
     /// sub-ranges whose title page protection forbids GPU writes
-    /// ([`title_memory_gpu_readonly`]) when `nvrt_GPU_RO_SKIP` is enabled.
+    /// ([`title_memory_gpu_readonly`]) when `NVRT_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
@@ -6228,7 +6228,7 @@ impl Shadow {
                         declared = format_args!("{address:#x}..{:#x}", address + len),
                         clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
                         kept = kept_desc.join(", "),
-                        "shader UAV write clipped GPU-read-only prefix/sub-range (nvrt_GPU_RO_SKIP=0 disables)"
+                        "shader UAV write clipped GPU-read-only prefix/sub-range (NVRT_GPU_RO_SKIP=0 disables)"
                     );
                 }
             }
@@ -6396,7 +6396,7 @@ impl Shadow {
         self.copy_back_with(address, len, None)
     }
 
-    /// Verification mode (`nvrt_GPU_RO_CHECK=1`): warns if any GPU-to-title
+    /// Verification mode (`NVRT_GPU_RO_CHECK=1`): warns if any GPU-to-title
     /// copy-back/merge writes changed bytes inside a GPU-read-only region.
     /// Covers card and non-card copies, compared and uncompared ranges, and
     /// both relay and synchronous paths.
@@ -6416,7 +6416,7 @@ impl Shadow {
                     range = format_args!("{at:#x}..{:#x}", at + len),
                     shadow = format_args!("{:#x}+{:#x}", self.start, self.len),
                     card = self.card.is_some(),
-                    "nvrt_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
+                    "NVRT_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
                 );
             }
         }
@@ -9868,7 +9868,7 @@ pub(crate) fn exact_alloc_size(len: u64) -> u64 {
 /// Byte budget for quarantined + ready recycled buffers in [`exact`]
 /// (`NVRT_EXACT_POOL_MB`; `0` disables pooling and bucket rounding; unset
 /// defaults to 64 MiB on a small host, 256 MiB under limited host RAM, else
-/// 320 MiB â€” a small host's L0 must not fill what Windows lets the card
+/// 320 MiB — a small host's L0 must not fill what Windows lets the card
 /// share, issue #1520).
 fn exact_pool_limit_from(small_ram: bool, limited_ram: bool, override_mb: Option<u64>) -> u64 {
     match override_mb {
@@ -10715,13 +10715,13 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (0, 2021));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (0, 2048));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5â€“15 GiB.
+        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (1, 2048));
         assert_eq!(default_card_limits_mb(Some(14 * GIB)), (1, 2048));
         assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 2048));
         assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 2048));
 
-        // 24â€“32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
+        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
         assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
         assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));

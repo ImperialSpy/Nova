@@ -1,4 +1,4 @@
-﻿# Copy bridges: the host copies between title memory and GPU backing
+# Copy bridges: the host copies between title memory and GPU backing
 
 The title's GPU memory was unified memory on the console: a GPU address is a CPU address, and the
 title's CPU steps and shaders touch the same bytes. On the PC the layer runs the title's code

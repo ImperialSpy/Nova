@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-hle"
 description = "Our implementation of the Xbox system API surface the title imports."
 version.workspace = true

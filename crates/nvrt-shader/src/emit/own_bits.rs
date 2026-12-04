@@ -1,4 +1,4 @@
-﻿//! Wave ORs that only steer a loop over each lane's own bits.
+//! Wave ORs that only steer a loop over each lane's own bits.
 //!
 //! The title's light loops are "scalarised": the lanes' light masks are ORed over the wave and
 //! the wave walks the set bits of the result together, each lane working only where its own

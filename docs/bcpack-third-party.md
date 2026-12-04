@@ -1,4 +1,4 @@
-﻿# BCPack third-party notices
+# BCPack third-party notices
 
 The BC2 constants in `crates/nvrt-formats/src/bcpack_bc2_tables.rs` and the
 BC2 reconstruction are adapted from Xbox2Windows, revision

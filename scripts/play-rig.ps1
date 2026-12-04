@@ -1,4 +1,4 @@
-﻿# Starts the title on Nova with settings worked out for THIS PC: the processor's fast and slow cores,
+# Starts the title on Nova with settings worked out for THIS PC: the processor's fast and slow cores,
 # the card and its memory, how much memory Windows can still commit, the disk, the monitor. A wrapper around
 # `nova.exe play`; the layer and the title's files are not changed.
 #
@@ -26,7 +26,7 @@
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads files without a BOM as ANSI).
 [CmdletBinding()]
 param(
-    # The title's executable, or its folder. Not given: nvrt_GAME_DIR, the last one used, Nova.toml's
+    # The title's executable, or its folder. Not given: NVRT_GAME_DIR, the last one used, Nova.toml's
     # game_dir, else asked.
     [string]$Exe,
     # nova.exe. Not given: the last one used, the one beside the title, else target\release here.
@@ -377,7 +377,7 @@ function Test-Rig($rig, [string]$NovaExe) {
             Write-Host ("           {0,-22} {1,5:N1} GB{2}" -f $_.Name, $_.GB, $(if ($_.Count -gt 1) { "  ($($_.Count) processes)" } else { '' }))
         }
         Write-Host  '         Closing browsers and chat apps before playing gives it back. This launcher also'
-        Write-Host  '         makes fewer pipelines at a time (nvrt_PIPELINE_WORKERS) while room is short.'
+        Write-Host  '         makes fewer pipelines at a time (NVRT_PIPELINE_WORKERS) while room is short.'
     }
     $wantLimit = $rig.RamGB + 32
     if ($rig.CommitLimitGB -lt $wantLimit) {
@@ -471,11 +471,11 @@ function Get-RigSettings($rig) {
     # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
     # choice on a 32 GB PC is 8. A preload makes most of them before the game, so few are left to make in play.
     if ($rig.CommitFreeGB -lt $CommitTightGB) {
-        $switchSet.nvrt_PIPELINE_WORKERS = '2'
-        $why.Add(("nvrt_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
+        $switchSet.NVRT_PIPELINE_WORKERS = '2'
+        $why.Add(("NVRT_PIPELINE_WORKERS=2 : only {0:N1} GB of commit free" -f $rig.CommitFreeGB))
     } elseif ($rig.CommitFreeGB -lt $CommitComfortGB) {
-        $switchSet.nvrt_PIPELINE_WORKERS = '4'
-        $why.Add(("nvrt_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
+        $switchSet.NVRT_PIPELINE_WORKERS = '4'
+        $why.Add(("NVRT_PIPELINE_WORKERS=4 : {0:N1} GB of commit free, under the {1} GB the game wants" -f $rig.CommitFreeGB, $CommitComfortGB))
     }
 
     if ($Cores -eq 'pcores' -and $rig.Hybrid) {
@@ -549,7 +549,7 @@ function Get-RunSummary([string]$path) {
         Res = $switches['NVRT_MENU_RES']
         Dlss = $switches['NVRT_MENU_DLSS']
         FrameGen = $switches['NVRT_MENU_FRAMEGEN']
-        Workers = $switches['nvrt_PIPELINE_WORKERS']
+        Workers = $switches['NVRT_PIPELINE_WORKERS']
         Room = $switches['NVRT_TEXTURE_ROOM_PERCENT']
         GameSeconds = $sorted.Count
         FpsMedian = & $pick 0.5
@@ -715,7 +715,7 @@ $state = Read-State
 $game = $null
 $candidates = @()
 if ($Exe) { $candidates += $Exe }
-if ($env:nvrt_GAME_DIR) { $candidates += $env:nvrt_GAME_DIR }
+if ($env:NVRT_GAME_DIR) { $candidates += $env:NVRT_GAME_DIR }
 if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
 $toml = Join-Path $repo 'Nova.toml'
 if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += $Matches[1] }
@@ -727,7 +727,7 @@ if (-not $game -and $interactive) {
     $typed = ([string](Read-Host 'Your own dump''s folder (or its executable)')).Trim('"', ' ')
     $game = Resolve-TitleExe $typed
 }
-if (-not $game) { Write-Host 'No title executable found: give the dump''s folder with -Exe (it is remembered), or set nvrt_GAME_DIR.'; exit 2 }
+if (-not $game) { Write-Host 'No title executable found: give the dump''s folder with -Exe (it is remembered), or set NVRT_GAME_DIR.'; exit 2 }
 
 $runner = $null
 foreach ($c in @($Nova, $(if ($state.PSObject.Properties['Nova']) { $state.Nova }), (Join-Path (Split-Path $game -Parent) 'nova.exe'), (Join-Path $repo 'target\release\nova.exe'))) {

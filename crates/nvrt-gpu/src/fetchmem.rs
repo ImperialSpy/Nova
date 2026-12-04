@@ -1,4 +1,4 @@
-﻿//! Fetch buffers that give way to a short PC instead of ending the title.
+//! Fetch buffers that give way to a short PC instead of ending the title.
 //!
 //! The relay's fetch of what shaders wrote to the
 //! card's memory (and the card-back path's) needs a buffer in the PC's

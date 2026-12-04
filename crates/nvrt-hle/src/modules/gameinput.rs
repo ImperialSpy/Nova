@@ -1,4 +1,4 @@
-﻿//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
+//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3) and, while XInput lists none (or, with
 //! `NVRT_DUALSENSE=1`, in the slots it leaves empty), from HID
 //! ([`playstation`]: DualShock 4, DualSense, DualSense Edge; [`generic`]:
@@ -673,7 +673,7 @@ pub(crate) fn a_device_id() -> [u8; 32] {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"Nova");
+        id[..4].copy_from_slice(b"Nova");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -1481,7 +1481,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` Âµs for a call of it that
+/// Stops the callback, then waits up to `timeout` µs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -3518,7 +3518,7 @@ mod host {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         static API: std::sync::OnceLock<Option<(GetState, SetState)>> = std::sync::OnceLock::new();
         *API.get_or_init(|| {
-            if !std::env::var_os("nvrt_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
+            if !std::env::var_os("NVRT_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
                 return None;
             }
             // Load only the installed GameInput DLL. Keep it loaded for the
@@ -3663,10 +3663,10 @@ mod host {
             let through_shim = gameinput_shim()
                 .is_some_and(|(get, _)| unsafe { get(slot as u32, &mut state) } == 0);
             self.shim_slots[slot] = through_shim;
-            // `nvrt_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
+            // `NVRT_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
             // that does not work can be told apart from a pad that is not there. GameInput's own
             // XInput says 1167 for every slot when the system one does not see the pad at all.
-            if std::env::var_os("nvrt_GAMEPAD_LOG").is_some_and(|v| v == "1") {
+            if std::env::var_os("NVRT_GAMEPAD_LOG").is_some_and(|v| v == "1") {
                 use std::sync::atomic::{AtomicU8, Ordering};
                 static SAID: AtomicU8 = AtomicU8::new(0);
                 if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
@@ -3679,14 +3679,14 @@ mod host {
                             buttons = format_args!("{:#x}", state.Gamepad.wButtons),
                             left_x = state.Gamepad.sThumbLX,
                             right_x = state.Gamepad.sThumbRX,
-                            "nvrt_GAMEPAD_LOG: a pad answered this slot"
+                            "NVRT_GAMEPAD_LOG: a pad answered this slot"
                         );
                     } else {
                         tracing::info!(
                             slot,
                             system = system,
                             gameinput = "no pad in this slot either",
-                            "nvrt_GAMEPAD_LOG: no pad answered this slot"
+                            "NVRT_GAMEPAD_LOG: no pad answered this slot"
                         );
                     }
                 }

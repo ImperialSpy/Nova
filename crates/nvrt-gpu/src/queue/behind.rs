@@ -1,4 +1,4 @@
-﻿//! Submissions prepared and sent by a thread of ours, in order, instead of by
+//! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`NVRT_ASYNC_SUBMIT=1`).
 //!
 //! The idea and the argument are fxceless/Nova-fork's, commit f85101b6

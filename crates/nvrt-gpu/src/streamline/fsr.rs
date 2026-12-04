@@ -1,4 +1,4 @@
-﻿//! AMD FSR 3 frame generation (the FidelityFX API's frame generation and its
+//! AMD FSR 3 frame generation (the FidelityFX API's frame generation and its
 //! frame interpolation swap chain), for cards DLSS Frame Generation does not
 //! run on. Off by default; loaded at run time from a folder of the user's.
 //!

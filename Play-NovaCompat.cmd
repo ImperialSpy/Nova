@@ -1,12 +1,12 @@
-﻿@echo off
+@echo off
 setlocal EnableExtensions DisableDelayedExpansion
 if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
   echo Usage: Play-Nova.cmd pareto-residency 1>&2
   exit /b 2
 )
-if not defined nvrt_GAME_DIR set "nvrt_GAME_DIR=%~dp0..\game"
-if not exist "%nvrt_GAME_DIR%\" (
-  echo Set nvrt_GAME_DIR to your own dump folder, the one with the title's executable. 1>&2
+if not defined NVRT_GAME_DIR set "NVRT_GAME_DIR=%~dp0..\game"
+if not exist "%NVRT_GAME_DIR%\" (
+  echo Set NVRT_GAME_DIR to your own dump folder, the one with the title's executable. 1>&2
   exit /b 2
 )
 set "runner=%~dp0Nova-3d-rtx-pareto-residency.exe"
@@ -37,5 +37,5 @@ if not defined NVRT_UPLOAD_AHEAD set "NVRT_UPLOAD_AHEAD=1"
 if not defined NVRT_LEVELS_ON_DEMAND set "NVRT_LEVELS_ON_DEMAND=1"
 if not defined NVRT_CARD_BUFFERS_MIN_KB set "NVRT_CARD_BUFFERS_MIN_KB=64"
 if not defined NVRT_LOG if not defined RUST_LOG set "NVRT_LOG=warn"
-"%runner%" run "%nvrt_GAME_DIR%" --console series-s --execute
+"%runner%" run "%NVRT_GAME_DIR%" --console series-s --execute
 exit /b %errorlevel%

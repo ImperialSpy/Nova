@@ -1,4 +1,4 @@
-﻿//! Fingerprints the shader translator, so that cached translations
+//! Fingerprints the shader translator, so that cached translations
 //! (`src/shader_cache.rs`) last until the translator itself changes and not
 //! only until the next build of anything. Comments and blank lines are left
 //! out, and of `Cargo.lock` only the packages the translator is built from:

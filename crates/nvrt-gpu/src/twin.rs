@@ -1,4 +1,4 @@
-﻿//! The write-only twin of the title's 174 MB buffer (`NVRT_HEAP_TWIN`, on;
+//! The write-only twin of the title's 174 MB buffer (`NVRT_HEAP_TWIN`, on;
 //! `0`: off; STRATEGY-v6 T2).
 //!
 //! The title's graphics heap stays in the PC's memory, private and watched

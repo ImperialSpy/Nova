@@ -1,4 +1,4 @@
-﻿//! The DXBC container: a header, then a table of FourCC-tagged parts.
+//! The DXBC container: a header, then a table of FourCC-tagged parts.
 //!
 //! ```text
 //! 0x00  "DXBC"

@@ -1,7 +1,7 @@
-﻿//! What the card's time goes to, by kind of list, in every run.
+//! What the card's time goes to, by kind of list, in every run.
 //!
 //! The card's clock (`crate::host`) says how long the card had work of
-//! ours, not which work. The timing run (`nvrt_GPU_TIMING`) names every
+//! ours, not which work. The timing run (`NVRT_GPU_TIMING`) names every
 //! title command but sends each list on its own, which changes the frame,
 //! and it never timed the lists the layer adds for itself: the one that
 //! brings copies in the card's memory up to date and hashes their pieces
@@ -20,7 +20,7 @@
 //! usual frame, not for placing one long frame.
 //!
 //! On by default in every build, diagnostics or not (it is the card's time by kind of list that
-//! `nvrt_GPU_TIMING` cannot give without changing the frame); `NVRT_CARD_METER=0` turns it off. Two
+//! `NVRT_GPU_TIMING` cannot give without changing the frame); `NVRT_CARD_METER=0` turns it off. Two
 //! queries and a resolve a list. The frame-rate line is followed by the
 //! per-kind totals ([`line`]).
 

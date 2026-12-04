@@ -1,4 +1,4 @@
-﻿//! NVIDIA DLSS Super Resolution and DLSS Frame Generation through NVIDIA
+//! NVIDIA DLSS Super Resolution and DLSS Frame Generation through NVIDIA
 //! Streamline, loaded at run time from a folder of the user's; both off by
 //! default.
 //!
@@ -390,7 +390,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
 /// generation is what may make DLSS Frame Generation run on a card the driver says has none.
-/// The launcher's variable alone proves nothing â€” the DLL can fail to load, and the launcher
+/// The launcher's variable alone proves nothing — the DLL can fail to load, and the launcher
 /// only reports that on the console.
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 
@@ -608,7 +608,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     // A card DLSS Frame Generation was asked of and did not run on.
     let no_dlss_fg = f.dlss_fg_asked && !f.dlss_fg_supported;
     // A card the driver names as having no DLSS Frame Generation (RTX 20 and 30) that runs it
-    // anyway: a mod unlocked it â€” MFG Unlocker, loaded here ([`mfg_loaded`]) or beside
+    // anyway: a mod unlocked it — MFG Unlocker, loaded here ([`mfg_loaded`]) or beside
     // nova.exe under Windows' own name (`winmm.dll` and the like).
     let unlocked_by_mod = f.mfg_loaded || (!f.adapter.is_empty() && !dlss_framegen_card(&f.adapter));
     if no_dlss_fg && !f.mfg_loaded {

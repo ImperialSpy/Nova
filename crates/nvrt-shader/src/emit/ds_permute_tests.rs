@@ -1,4 +1,4 @@
-﻿//! End-to-end tests for `ds_permute_b32` (forward cross-lane scatter) and
+//! End-to-end tests for `ds_permute_b32` (forward cross-lane scatter) and
 //! `ds_nop`: synthetic GFX10 programs lowered to DXIL, validated by `dxil.dll`
 //! when present, and run across all SM 6.6 D3D12 hardware adapters and WARP.
 

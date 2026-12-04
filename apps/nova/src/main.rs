@@ -1,4 +1,4 @@
-﻿//! `Nova`: the command-line front end.
+//! `Nova`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
@@ -421,7 +421,7 @@ enum Command {
         jobs: Option<NonZeroUsize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `nvrt_PIPELINE_BOOK=1` write them down), so that the
+    /// (runs with `NVRT_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped. One that
     /// ended a process is left out (`warm-bad.txt`) until the translator, the
@@ -825,8 +825,8 @@ fn main() -> Result<()> {
             // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // NVRT_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or Nova-settings.txt) turned it on: `nova play`
-            // names the DLL itself in `NVRT_MFG_UNLOCKER_DLL`, while this path â€” what
-            // scripts\play-nvidia.ps1 and the Steam program that runs it use â€” only ever set
+            // names the DLL itself in `NVRT_MFG_UNLOCKER_DLL`, while this path — what
+            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `NVRT_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`nova run` without `--execute`
             // binds the image and stops).

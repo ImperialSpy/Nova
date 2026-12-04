@@ -1,4 +1,4 @@
-﻿//! Diagnostics: how long the card itself works on our submissions, by its own
+//! Diagnostics: how long the card itself works on our submissions, by its own
 //! timestamps (`NVRT_CARD_SPANS=1`). The clock of the frame line
 //! (`card_clock_line`) counts from the call that sends a submission to the
 //! moment a thread of ours wakes behind its last signal: the time the system

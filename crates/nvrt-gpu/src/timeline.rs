@@ -1,4 +1,4 @@
-﻿//! Diagnostics: a timeline of a few frames. `NVRT_TIMELINE=<file>` writes
+//! Diagnostics: a timeline of a few frames. `NVRT_TIMELINE=<file>` writes
 //! one, from the first present after `NVRT_TIMELINE_AT` seconds (60) on
 //! and for `NVRT_TIMELINE_FRAMES` frames (3);
 //! `NVRT_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of

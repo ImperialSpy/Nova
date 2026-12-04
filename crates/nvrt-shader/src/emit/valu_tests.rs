@@ -1,4 +1,4 @@
-﻿//! End-to-end tests of synthetic GFX10 VALU shaders lowered to DXIL, validated
+//! End-to-end tests of synthetic GFX10 VALU shaders lowered to DXIL, validated
 //! by `dxil.dll` when present, and executed on the host GPU and WARP.
 //!
 //! Covers RDNA2 hardware semantics that differ from naive DXIL lowering:

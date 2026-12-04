@@ -1,4 +1,4 @@
-﻿//! Host work that a host library records into a title's command list in
+//! Host work that a host library records into a title's command list in
 //! place of a console one (DLSS in place of the title's FidelityFX
 //! upscaling, `crate::streamline`): the title textures' host copies in the
 //! states the library is told, prepared as a compute shader's inputs would

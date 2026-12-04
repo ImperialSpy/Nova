@@ -1,4 +1,4 @@
-﻿//! Original, deterministic SR fixture. No title inputs; only the check command uses it.
+//! Original, deterministic SR fixture. No title inputs; only the check command uses it.
 use super::*;
 mod io;
 pub mod fg;

@@ -1,4 +1,4 @@
-﻿//! Console wave64 compute programs folded for a host of 32-lane waves ([`crate::fold`]):
+//! Console wave64 compute programs folded for a host of 32-lane waves ([`crate::fold`]):
 //! raw GCN words, folded, lowered as any wave32 program, validated by `dxil.dll` when
 //! present and run on the host GPU when it takes waves of 32. Each result is checked
 //! against the console's semantics, lane by lane, bit for bit.

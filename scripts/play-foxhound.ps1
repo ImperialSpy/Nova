@@ -1,4 +1,4 @@
-﻿# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
+# Starts your own copy of the title on foxhound with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump'
@@ -118,7 +118,7 @@ $settings = @{
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
     NVRT_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `nova warm` can make them ahead
-    nvrt_PIPELINE_BOOK = '1'
+    NVRT_PIPELINE_BOOK = '1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     NVRT_SLOT_EVICT = '1'
     NVRT_ALLOCATOR_TRIM = '1'
@@ -196,7 +196,7 @@ if (-not (Test-Path $Nova)) {
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Clear leftover gameplay switches, keeping paths and explicit logging and compiler settings.
-$paths = 'NVRT_CONFIG', 'nvrt_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG', 'NVRT_PRELOAD_JOBS'
+$paths = 'NVRT_CONFIG', 'NVRT_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG', 'NVRT_PRELOAD_JOBS'
 Get-ChildItem Env:NVRT_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 

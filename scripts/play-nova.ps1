@@ -1,4 +1,4 @@
-﻿# Asks for your paths, builds the layer if it is not built (or is older than the code), and starts the game
+# Asks for your paths, builds the layer if it is not built (or is older than the code), and starts the game
 # with the settings that measured fastest on this branch: Series X profile, native 2560x1440, the title's own
 # anti-aliasing (no DLSS), ray tracing and frame generation off, read-only host copies in BAR memory. README,
 # "Build and run with the measured settings", says what each switch does and what it measured.

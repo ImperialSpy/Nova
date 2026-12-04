@@ -1,4 +1,4 @@
-﻿//! Physical-page aliasing for transient render targets, depth buffers, and UAV
+//! Physical-page aliasing for transient render targets, depth buffers, and UAV
 //! textures (`NVRT_ALIAS_TARGETS=1`).
 //!
 //! Xbox Series X fits all transient render-graph targets (G-buffers, shadow
@@ -7,7 +7,7 @@
 //! pass lifetimes onto the same 64 KiB physical pages across distinct VAs.
 //!
 //! Without aliasing, each transient VA allocates an independent host
-//! `CreateCommittedResource`, inflating 710 MiB to 1.5â€“3.1 GiB of local VRAM.
+//! `CreateCommittedResource`, inflating 710 MiB to 1.5–3.1 GiB of local VRAM.
 //! On D3D12 Heap Tier 2 + Tiled Resources Tier 2+ GPUs (all modern NVIDIA GPUs),
 //! this module backs aliased transient targets with `CreateReservedResource`
 //! mapped 1:1 onto lazy 16 MiB Tier-2 `ID3D12Heap` chunks indexed by the title's

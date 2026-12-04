@@ -1,4 +1,4 @@
-﻿//! Watches the title's acceleration-structure builder so the compacted
+//! Watches the title's acceleration-structure builder so the compacted
 //! size it asks for is present when the title reads it.
 //!
 //! The title writes a compacted-size query into a batched build element,

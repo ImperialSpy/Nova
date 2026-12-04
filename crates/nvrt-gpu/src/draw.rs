@@ -1,4 +1,4 @@
-﻿//! Draws on the host GPU (decision 0007, step 3). A list keeps the state
+//! Draws on the host GPU (decision 0007, step 3). A list keeps the state
 //! the title sets for its draws (pipeline, descriptor heaps, root
 //! arguments, vertex and index buffers, targets); each draw then brings the
 //! host list up to date: the host pipeline and our root signature, the
@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// äººè„¸é‡å®šä½è®¡ç®— CS_DefragHeap_ComputeRelocations çš„è°ƒåº¦ç»Ÿè®¡ã€‚
+/// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
 /// and indirect dispatches whose group count is not known here.
 static DEFRAG_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -688,14 +688,14 @@ pub(crate) struct State {
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
     host_rests: u64,
-    /// Tables made afresh in this list: (table, slot count, contents) â†’ first
+    /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
+    /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<
@@ -714,13 +714,13 @@ pub(crate) struct State {
     /// go when the dynamic slots are given back.
     shared: Vec<(usize, u64, u32)>,
     /// Root views the list bound at a 256-aligned address (root SRVs, CBVs
-    /// not copied to scratch): (address, SRV) â†’ list epoch, count of buffer
+    /// not copied to scratch): (address, SRV) → list epoch, count of buffer
     /// changes, GPU address, bytes. The same view again before either
     /// moves finds the same copy and asks the refresh the list already
     /// holds, so it is bound without looking (`NVRT_ROOT_SAME`).
     root_views: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The tails of host copies the list's root SRV tables asked to be
-    /// brought up to date: host copy â†’ list epoch, lowest address asked.
+    /// brought up to date: host copy → list epoch, lowest address asked.
     /// A tail runs to the copy's end, so a later ask from at or above that
     /// address is already covered and one below it needs only the bytes up
     /// to it. Forgotten when the epoch moves (it moves at every title
@@ -8628,7 +8628,7 @@ mod tests {
         let dsv = dsv_slot.as_mut_ptr() as u64;
 
         // Part 1: bind RTV + DSV, switch away, release both title resources
-        // with no probe held, close, and submit â€” D3D12 debug layer flags a
+        // with no probe held, close, and submit — D3D12 debug layer flags a
         // deleted resource on `Close` if the command list did not retain them.
         let rt1 = make_target(28, 1); // DXGI_FORMAT_R8G8B8A8_UNORM, ALLOW_RENDER_TARGET
         let ds1 = make_target(40, 2); // DXGI_FORMAT_D32_FLOAT, ALLOW_DEPTH_STENCIL

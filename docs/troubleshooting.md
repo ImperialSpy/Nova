@@ -1,4 +1,4 @@
-﻿# Troubleshooting
+# Troubleshooting
 
 The questions asked most often in the issues, with the answers given there.
 Before opening a new issue, update to the

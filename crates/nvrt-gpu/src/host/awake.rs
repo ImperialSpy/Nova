@@ -1,4 +1,4 @@
-﻿//! Keeps the card's clocks up between submissions (`NVRT_CARD_AWAKE=1`; off
+//! Keeps the card's clocks up between submissions (`NVRT_CARD_AWAKE=1`; off
 //! by default). The card stands idle half of every frame, some thirty times for
 //! a millisecond or two each, while the CPU prepares the next submission. The
 //! driver takes that for a light load and lowers the clocks, and what comes

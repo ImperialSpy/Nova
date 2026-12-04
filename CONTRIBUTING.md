@@ -1,4 +1,4 @@
-﻿# Contributing
+# Contributing
 
 Thank you for helping. One person reviews every pull request, so the most useful
 thing you can do is make yours quick to check. Often, that means testing someone

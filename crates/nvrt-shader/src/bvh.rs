@@ -1,4 +1,4 @@
-﻿//! The console GPU's ray-tracing node test, `image_bvh_intersect_ray` and
+//! The console GPU's ray-tracing node test, `image_bvh_intersect_ray` and
 //! `image_bvh64_intersect_ray`, on the CPU: the node formats, and what the
 //! instruction returns for one ray and one node. The emitter lowers the
 //! instruction to the same arithmetic in the same order

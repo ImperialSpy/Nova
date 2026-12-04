@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 rem One-click play on Nova (DLSS + frame generation). ASCII only.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..6     start that mode directly

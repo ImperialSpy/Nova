@@ -1,4 +1,4 @@
-﻿//! Sharing game saves through the F1 menu (EXPORT SAVE, IMPORT SAVE).
+//! Sharing game saves through the F1 menu (EXPORT SAVE, IMPORT SAVE).
 //!
 //! A save is the title's data folder's `saves` (the game's save containers)
 //! and `storage` (its persistent local storage), under `<data>\<title id>`.

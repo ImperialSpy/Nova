@@ -1,4 +1,4 @@
-﻿//! Turns a title's image into something the Windows loader maps but does
+//! Turns a title's image into something the Windows loader maps but does
 //! not run. Pure byte manipulation, so it is testable on any host.
 
 use nvrt_pe::layout::{self, dir, dll_flags, file_flags};

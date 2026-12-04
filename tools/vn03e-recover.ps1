@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory=$true)][string]$Exe,
     [ValidateRange(1,3)][int]$MaxAttempts=2,
     [ValidateRange(10,300)][int]$TimeoutSeconds=120,

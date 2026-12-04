@@ -1,4 +1,4 @@
-﻿# BCPack BC1-BC7 decoding
+# BCPack BC1-BC7 decoding
 
 `nvrt_formats::bcpack::decode` reconstructs BC1, BC2, BC3, BC4, BC5,
 BC6H and BC7 blocks. The DirectStorage path in `nvrt-hle` already routes

@@ -1,4 +1,4 @@
-﻿//! The two host waves of one console wave meeting where one may leave or run out
+//! The two host waves of one console wave meeting where one may leave or run out
 //! (the meetings count arrivals on one LDS dword per console wave, `Lower::meeting_index`).
 //!
 //! A console wave64 program of a group of several console waves on a host of

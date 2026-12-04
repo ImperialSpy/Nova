@@ -1,4 +1,4 @@
-﻿//! Hands the redrawn icon movie to the title.
+//! Hands the redrawn icon movie to the title.
 //!
 //! The UI runtime asks one title function, through a pointer, for the address
 //! of every movie it loads. [`install`] puts [`movie_address`] in that

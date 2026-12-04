@@ -1,4 +1,4 @@
-﻿//! Initialized temporal FG fixture, with strict SDK-count acceptance.
+//! Initialized temporal FG fixture, with strict SDK-count acceptance.
 //! SDK counts do not measure physical scanout or generated-image correctness.
 use super::*;
 use super::io::transition;

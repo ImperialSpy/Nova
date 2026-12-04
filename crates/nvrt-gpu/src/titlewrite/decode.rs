@@ -1,4 +1,4 @@
-﻿//! The stores of x86-64 code that [`super::store`] does in the title's place:
+//! The stores of x86-64 code that [`super::store`] does in the title's place:
 //! moves from a register or a constant, arithmetic of those with memory
 //! (locked or not), exchanges, and the 4, 8, 16 and 32 byte stores of the
 //! vector registers. Everything else is `None`.

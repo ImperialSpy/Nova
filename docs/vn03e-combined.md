@@ -1,4 +1,4 @@
-﻿# Combined SR and frame-generation validation
+# Combined SR and frame-generation validation
 
 Run `upscaler-check --validate-framegen --combined --output 1920x1080 --frames 120 --focus-wait 60`. Keep the test window in front. Select SR with `NVRT_DLSS_MODE` and supported FG multipliers with `NVRT_FRAMEGEN_X`; `--lifecycle` exercises the existing seven phases. Combined runs accept 30..18000 frames; FG-only keeps its 600-frame bound.
 

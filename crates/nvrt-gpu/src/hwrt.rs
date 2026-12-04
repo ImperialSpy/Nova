@@ -1,4 +1,4 @@
-﻿//! Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via
+//! Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via
 //! `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery`
 //! execution on the host GPU's RT cores).
 //!

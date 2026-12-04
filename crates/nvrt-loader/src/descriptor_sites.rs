@@ -1,4 +1,4 @@
-﻿//! The six descriptor record stores of the title's table fillers, as the heap
+//! The six descriptor record stores of the title's table fillers, as the heap
 //! hooks need them: their places in the image, so that
 //! `nvrt_loader::heap_sites::sites` can hook them like the others.
 //!

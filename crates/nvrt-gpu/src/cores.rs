@@ -1,4 +1,4 @@
-﻿//! Which processors our own threads run on, where a processor has two kinds
+//! Which processors our own threads run on, where a processor has two kinds
 //! of cores, and the whole process where it has two sizes of last-level cache
 //! (`NVRT_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/Nova-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
@@ -342,7 +342,7 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
     }
 }
 
-/// `nvrt_PIPELINE_FAST_CORES=n`: a pipeline worker making one that took
+/// `NVRT_PIPELINE_FAST_CORES=n`: a pipeline worker making one that took
 /// 10 s or more before (the slow list's time) is kept on the fast cores from
 /// logical processor `n` on while it makes it, and let go after; the `n`
 /// below it are left to other programs. Unset: off. A program that takes
@@ -354,7 +354,7 @@ pub(crate) fn hold_long_on_fast_cores() -> bool {
 fn long_from() -> Option<u8> {
     static FROM: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *FROM.get_or_init(|| {
-        let v = std::env::var("nvrt_PIPELINE_FAST_CORES").ok()?;
+        let v = std::env::var("NVRT_PIPELINE_FAST_CORES").ok()?;
         v.trim().parse().ok()
     })
 }

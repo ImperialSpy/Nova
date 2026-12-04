@@ -1,4 +1,4 @@
-﻿# Known stops, by address
+# Known stops, by address
 
 When the game stops, `%LOCALAPPDATA%\Nova\data\7952987A\crashes.log` gets an
 entry like this one:
@@ -7,7 +7,7 @@ entry like this one:
 Nova: unhandled exception 0x80000003 at Nova-image-b99f876b74d4a77f.dll+0x2219650
 ```
 
-The part after `+` is where in the game the stop happened. `b99f876bâ€¦` is the
+The part after `+` is where in the game the stop happened. `b99f876b…` is the
 game's retail executable; the addresses below are for that build. Look
 for yours here before opening an issue. If it is listed, add your logs to the
 issue named there rather than opening a new one.
@@ -112,7 +112,7 @@ that.
 
 - **What you see:** an `0x80000003` on a thread at start, in `Game Init`, after
   the game's audio set-up. The stack is `+0x5b97b29`, `+0x63e78`, `+0x4eaa05a`,
-  `+0x221c29c`, `+0x2215eca`. The registers read `rdx = 0xâ€¦00000001` and
+  `+0x221c29c`, `+0x2215eca`. The registers read `rdx = 0x…00000001` and
   `r8 = r9 = 0xffffffff00000000`.
 - **What it is:** a check of the game's own; the cause is not known. It has been
   seen on quite different PCs (AMD and Intel processors, 16 and 32 GB, Series X

@@ -1,4 +1,4 @@
-﻿//! The F1 settings menu, rendered with smooth anti-aliased Segoe UI / Consolas
+//! The F1 settings menu, rendered with smooth anti-aliased Segoe UI / Consolas
 //! text, 1px drop shadow, active-row highlight bar, and a refined neon palette.
 //! Includes 100% of v2026.11.29.01 features: F2 advisor toggle, per-item descriptions,
 //! CLEAR SHADER CACHE, GPU adapter picker, M&K key bindings, gamepad menu navigation,

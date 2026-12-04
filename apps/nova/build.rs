@@ -1,4 +1,4 @@
-﻿//! nova.exe exports `D3D12SDKVersion` and `D3D12SDKPath` (main.rs): Windows'
+//! nova.exe exports `D3D12SDKVersion` and `D3D12SDKPath` (main.rs): Windows'
 //! Direct3D 12 reads them from the process's executable to load Microsoft's
 //! newer runtime from `D3D12\` beside it. An executable exports nothing by
 //! itself, so the linker is told to.
@@ -12,7 +12,7 @@
 //! names from a module definition file, and exporting them there also keeps
 //! them from `--gc-sections`; without it the executable's export directory is
 //! empty, Windows never sees a version, and every start asks its own Direct3D
-//! 12 for shader model 6.6 â€” which Windows 10's stops at 6.5, so the game is
+//! 12 for shader model 6.6 — which Windows 10's stops at 6.5, so the game is
 //! refused before a frame is drawn. `d3d12.dll` is imported the usual way
 //! there: loaded before `main`, it reads the 614 the static starts with, which
 //! is the version the `D3D12` folder holds.

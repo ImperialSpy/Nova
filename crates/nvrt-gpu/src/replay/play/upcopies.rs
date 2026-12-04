@@ -1,4 +1,4 @@
-﻿//! The copies of the CPU's sides of card buffers up to them, looked at: do
+//! The copies of the CPU's sides of card buffers up to them, looked at: do
 //! they bring words older than what the card holds? And do the frame's
 //! shaders write card buffers outside what the host layer had declared as
 //! written (its compare passes cover that)?

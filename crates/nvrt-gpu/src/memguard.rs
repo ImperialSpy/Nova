@@ -1,4 +1,4 @@
-﻿//! The floors the driver's shader compiles are held to, and what a refused
+//! The floors the driver's shader compiles are held to, and what a refused
 //! compile is told to its maker.
 //!
 //! It sits beside the pressure switch of `crate::residency`, which it does not

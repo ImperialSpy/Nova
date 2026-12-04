@@ -1,4 +1,4 @@
-﻿//! Pass-through to the host's own implementation of shared APIs.
+//! Pass-through to the host's own implementation of shared APIs.
 
 use nvrt_pe::ImportSymbol;
 

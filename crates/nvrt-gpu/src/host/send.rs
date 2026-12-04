@@ -1,4 +1,4 @@
-﻿//! What goes up to copies in the card's memory goes up as it was when its
+//! What goes up to copies in the card's memory goes up as it was when its
 //! submission was prepared (`NVRT_SEND_OWN`, on by default; `0`: as
 //! before).
 //!
@@ -503,7 +503,7 @@ fn on_card() -> bool {
 
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
 /// write-combined upload memory (`NVRT_SEND_WB=1`; off by default). Large
-/// send buffers (16â€“64 MiB) can evict hotter CPU working sets from L3 when
+/// send buffers (16–64 MiB) can evict hotter CPU working sets from L3 when
 /// write-back cached, so write-combined upload memory remains the default.
 fn writeback() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

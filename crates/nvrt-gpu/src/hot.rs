@@ -1,4 +1,4 @@
-﻿//! Diagnostics: switches that change while the title runs, driven by a file
+//! Diagnostics: switches that change while the title runs, driven by a file
 //! (`NVRT_HOT_AB=<path>`; unset: nothing here costs more than one atomic
 //! load). The file holds lines `NVRT_NAME=value` (blank lines and `#`
 //! lines are skipped). Once a second, at a present, the file's modified time

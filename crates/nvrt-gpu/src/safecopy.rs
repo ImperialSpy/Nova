@@ -1,4 +1,4 @@
-﻿//! Copies between our memory and the title's that fail instead of faulting.
+//! Copies between our memory and the title's that fail instead of faulting.
 //!
 //! Title memory may be unmapped, remapped or made read-only by the title's
 //! other threads while we copy it, so copies went through the kernel

@@ -1,4 +1,4 @@
-﻿//! The area of the back buffer FSR 3 frame generation works on (FidelityFX's
+//! The area of the back buffer FSR 3 frame generation works on (FidelityFX's
 //! `generationRect`: "the area of the backbuffer that should be used for frame
 //! generation in case only a part of the screen is active (e.g. due to movie
 //! bars)", `ffx_framegeneration.h`). Off by default: the rectangle is the

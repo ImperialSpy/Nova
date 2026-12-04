@@ -1,10 +1,10 @@
-﻿# Copy to `Nova.toml` (git-ignored) and point it at YOUR files.
+# Copy to `Nova.toml` (git-ignored) and point it at YOUR files.
 # Every path must be OUTSIDE the repository; the tools refuse otherwise.
 # Environment variables (shown below) take precedence over this file.
 # NVRT_CONFIG selects a different config file.
 
 [paths]
-# Your own dump of the title.     env: nvrt_GAME_DIR
+# Your own dump of the title.     env: NVRT_GAME_DIR
 game_dir = 'D:\Nova-data\game'
 
 # Derived data. Default: %LOCALAPPDATA%\Nova\cache.   env: NVRT_CACHE_DIR

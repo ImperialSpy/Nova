@@ -1,4 +1,4 @@
-﻿//! Debugging aid: `NVRT_AUDIO_CAPTURE=<file.wav>` records what the title
+//! Debugging aid: `NVRT_AUDIO_CAPTURE=<file.wav>` records what the title
 //! plays, 48 kHz stereo 16-bit, through process loopback: our own process
 //! tree only, never the rest of the host's mix. Stretches where nothing was
 //! played are written as silence, so the file keeps real time.

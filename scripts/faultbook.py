@@ -1,4 +1,4 @@
-﻿"""Reads the books of write faults a diagnostics run writes
+"""Reads the books of write faults a diagnostics run writes
 (`NVRT_FAULT_BOOK=<file>`, `crates/nvrt-gpu/src/faultbook.rs`): what the
 title's faults on guarded view memory cost, per frame, and which blocks fault
 again and again.

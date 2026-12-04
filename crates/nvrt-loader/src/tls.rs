@@ -1,4 +1,4 @@
-﻿//! Static TLS of an executable mapped as a DLL.
+//! Static TLS of an executable mapped as a DLL.
 //!
 //! An exe always gets TLS index 0, so title code reaches its thread-local
 //! block as `mov r64, gs:[0x58]` (the thread's TLS array) followed by

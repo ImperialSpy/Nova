@@ -1,4 +1,4 @@
-﻿//! Frame pacing: the title sets a frame interval and waits for each frame
+//! Frame pacing: the title sets a frame interval and waits for each frame
 //! to begin. Ours is a clock started by the first interval set, ticking
 //! once per interval; the token is the frame number. Each event kind
 //! (origin, vblank, flip) happens once per tick, so two waits for the same
@@ -61,8 +61,8 @@ fn asked() -> Option<Duration> {
     })
 }
 
-/// `16.667` â†’ 16,667 us; 0 â†’ zero; negative, more than a second or not a
-/// number â†’ `None`.
+/// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
+/// number → `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {
     let ms = spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
     Some(Duration::from_nanos((ms * 1e6).round() as u64))

@@ -1,4 +1,4 @@
-﻿//! Whether Windows has an audio output for the title to play through.
+//! Whether Windows has an audio output for the title to play through.
 //!
 //! The title asks Windows for the default playback device
 //! (`IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole)`). With

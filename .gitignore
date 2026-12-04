@@ -1,4 +1,4 @@
-﻿# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # RULE #1: nothing from the game (or any other proprietary source) is ever
 # committed.
 # Everything is built from files the user supplies at runtime.
@@ -46,7 +46,7 @@
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 # The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/nova-formats/src/bcpack-tables.bin
+!/crates/nvrt-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

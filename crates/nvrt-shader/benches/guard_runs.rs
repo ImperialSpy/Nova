@@ -1,4 +1,4 @@
-﻿//! Time structurisation only; the synthetic programs need no title files or GPU.
+//! Time structurisation only; the synthetic programs need no title files or GPU.
 
 use std::hint::black_box;
 use std::time::Instant;

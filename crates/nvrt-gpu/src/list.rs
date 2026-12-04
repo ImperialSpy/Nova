@@ -1,4 +1,4 @@
-﻿//! Command allocators and command lists.
+//! Command allocators and command lists.
 //!
 //! The title's inlined code writes packets into a list only while its put
 //! pointer is below a limit, and calls the list's method otherwise. Our
@@ -2240,7 +2240,7 @@ enum ClearValues {
     Float([f32; 4]),
 }
 
-/// `ClearUnorderedAccessViewUint` (0x1a8) and `â€¦Float` (0x1b0), `(view in
+/// `ClearUnorderedAccessViewUint` (0x1a8) and `…Float` (0x1b0), `(view in
 /// the current heap, view's CPU handle, resource, values, rectangle count,
 /// rectangles)`: a texture's unordered access view set to
 /// `values`, on the host list at its place in the title's. The view is the

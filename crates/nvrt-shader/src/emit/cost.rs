@@ -1,4 +1,4 @@
-﻿//! Switches of the rewrites that make translated shaders cheaper on any
+//! Switches of the rewrites that make translated shaders cheaper on any
 //! host (the `NVRT_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
 //! that apply only on the console's own kind of hardware). Each rewrite is exact (the program stores the same bits
 //! with it as without) and on unless its switch is `0`; every switch is read
@@ -77,7 +77,7 @@ mod tests {
     fn every_rewrite_has_a_switch_in_the_fingerprint() {
         for (r, name) in SWITCHES {
             assert!(
-                env!("nvrt_SHADER_SWITCHES").split(',').any(|n| n == name),
+                env!("NVRT_SHADER_SWITCHES").split(',').any(|n| n == name),
                 "{r:?}: {name}"
             );
         }

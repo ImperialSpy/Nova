@@ -1,4 +1,4 @@
-﻿# Packs a prebuilt Nova for a release: nova.exe built from the current commit, Start-Nova.cmd, the
+# Packs a prebuilt Nova for a release: nova.exe built from the current commit, Start-Nova.cmd, the
 # licence and a short how-to, as target\package\Nova-<date>-<commit>.zip, and prints its SHA-256.
 # The tree must be clean, so the zip is exactly that commit (its source is linked in the how-to). ASCII only.
 #   .\scripts\package-nova.ps1            build (release, in target\package-build), then pack

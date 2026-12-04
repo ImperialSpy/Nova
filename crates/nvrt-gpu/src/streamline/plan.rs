@@ -1,4 +1,4 @@
-﻿//! What does not need the library: the switches, which DLSS mode a title's
+//! What does not need the library: the switches, which DLSS mode a title's
 //! render and output sizes call for, the FidelityFX states and flags as the
 //! host and Streamline read them, and the camera constants built from what an
 //! upscaling names.
@@ -145,7 +145,7 @@ pub fn preset(name: &str) -> Option<u32> {
 
 /// The model to hand to Streamline for `mode` (`sl::DLSSMode`): `asked`
 /// itself, or, for [`AUTO`], what NVIDIA's own recommendation names per
-/// mode â€” `M` for performance, `L` for ultra performance, `K` for the rest.
+/// mode — `M` for performance, `L` for ultra performance, `K` for the rest.
 /// `M` and `L` are the DLSS 4.5 models, whose extra tensor work is free on
 /// cards with native FP8 (RTX 40 and later) and is not on the ones before,
 /// which is why `default` (what the game ships) is left alone.

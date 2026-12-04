@@ -1,4 +1,4 @@
-﻿# Ray tracing in this fork: what the title does and what has been built
+# Ray tracing in this fork: what the title does and what has been built
 
 Status, 2026-11-25, midday: **with `NVRT_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the

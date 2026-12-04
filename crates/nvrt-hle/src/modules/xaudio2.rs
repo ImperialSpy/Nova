@@ -1,4 +1,4 @@
-﻿//! XAudio2 is the host's (`xaudio2_9.dll`, the same API as the console's),
+//! XAudio2 is the host's (`xaudio2_9.dll`, the same API as the console's),
 //! except for what only the console has. Its source voices take XMA2
 //! (`WAVE_FORMAT_XMA2`, decoded by SHAPE there), which the host's refuse;
 //! and its flags `XAUDIO2_DO_NOT_USE_SHAPE`, `_DO_NOT_SHARE_SHAPE_CONTEXTS`

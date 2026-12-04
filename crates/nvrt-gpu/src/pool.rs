@@ -1,4 +1,4 @@
-﻿//! Host memory for the textures the title fills, and for their staging
+//! Host memory for the textures the title fills, and for their staging
 //! buffers, cut from blocks made once.
 //!
 //! Each such texture had an allocation of its own and its staging buffer

@@ -1,4 +1,4 @@
-﻿//! Opt-in buffer uploads: COPY queue -> private VRAM -> DIRECT queue at
+//! Opt-in buffer uploads: COPY queue -> private VRAM -> DIRECT queue at
 //! the original position. Only DIRECT writes the title's card buffers.
 //! Buffers promote from COMMON and decay after ExecuteCommandLists; the
 //! copy fence orders the handoff. Slots return only after the drawing fence.

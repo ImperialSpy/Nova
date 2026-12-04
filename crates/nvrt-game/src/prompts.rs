@@ -1,4 +1,4 @@
-﻿//! Keyboard key caps in place of the title's gamepad button pictures.
+//! Keyboard key caps in place of the title's gamepad button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]

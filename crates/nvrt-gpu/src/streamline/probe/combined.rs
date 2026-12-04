@@ -1,4 +1,4 @@
-﻿//! VN03E: actual SR output feeds FG through the existing two-plane compositor.
+//! VN03E: actual SR output feeds FG through the existing two-plane compositor.
 //! Static camera/scene, zero motion; this is not a temporal-quality oracle.
 use super::*;
 use super::io::transition;

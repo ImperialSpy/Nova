@@ -1,4 +1,4 @@
-﻿//! Descriptor heaps: zeroed memory, with handles that are plain addresses
+//! Descriptor heaps: zeroed memory, with handles that are plain addresses
 //! (CPU and GPU alike, as on the console).
 //!
 //! Descriptor sizes: views 32 bytes and samplers 16, the size of RDNA 2's

@@ -1,4 +1,4 @@
-﻿name: Graphics problem
+name: Graphics problem
 description: Missing, black, flickering or corrupted graphics, or wrong lighting.
 title: "[rendering] "
 labels: [bug, rendering]

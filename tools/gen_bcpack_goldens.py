@@ -1,4 +1,4 @@
-﻿"""Import synthetic BCPack inputs and independent output (length, FNV-1a) pairs.
+"""Import synthetic BCPack inputs and independent output (length, FNV-1a) pairs.
 
 Input: tests/fixtures/bcpack-standalone.txt from mandy at
 cb947eac0d1b46ac8a5938d06a17fe7bd95cfe12. No decoder or SDK is invoked.

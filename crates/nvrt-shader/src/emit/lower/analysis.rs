@@ -1,4 +1,4 @@
-﻿//! Wave and LDS analysis helpers moved out of `emit/lower.rs` to stay under the file-size limit.
+//! Wave and LDS analysis helpers moved out of `emit/lower.rs` to stay under the file-size limit.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +10,7 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
-/// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(in crate::emit) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -32,7 +32,7 @@ pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<boo
 }
 
 /// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
-/// once â€“ every way from the entry to an end goes through it (it post-dominates the entry) and
+/// once – every way from the entry to an end goes through it (it post-dominates the entry) and
 /// no way leads from it back to it (it is on no cycle). None with an indirect exit.
 pub(in crate::emit) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();

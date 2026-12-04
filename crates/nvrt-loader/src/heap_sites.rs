@@ -1,4 +1,4 @@
-﻿//! The title's stores into its shader-visible view heap, hooked
+//! The title's stores into its shader-visible view heap, hooked
 //! (`NVRT_HEAP_HOOKS=1`; `nvrt-gpu`'s `heap_hooks` holds the switch, the
 //! journal and the guard).
 //!
@@ -25,7 +25,7 @@
 //! store).
 //!
 //! Every site's window is compared before any is written. A table row keeps the
-//! place, the length and the BLAKE3-64 of what was there when it was made â€” not
+//! place, the length and the BLAKE3-64 of what was there when it was made — not
 //! the title's code: [`Site::window`] reads the bytes from the mapped image and
 //! gives them back only when they hash to the recorded ones. If one window
 //! differs (another build of the title), none is written, and the log says which.
@@ -140,7 +140,7 @@ impl Site {
 
     /// The bytes the row stands for, taken from `there` (the image's bytes at
     /// the site's window, as many as the row's `len`). None when the image
-    /// shows anything else â€” a build of the title this table was not made for,
+    /// shows anything else — a build of the title this table was not made for,
     /// of which nothing is patched.
     ///
     /// A load of the title's TLS array is the one place where the image may
@@ -155,7 +155,7 @@ impl Site {
 
 /// The bytes a table row records, read from `there`: the image's bytes at the row's window,
 /// as many as its `len`. None when the image shows anything else. [`Site::window`]'s rules,
-/// given the row's parts one by one, for the pool hooks' places â€” which are windows of their
+/// given the row's parts one by one, for the pool hooks' places — which are windows of their
 /// own and not sites.
 fn recorded(len: u16, digest: u64, tls: &[Tls], there: &[u8]) -> Option<Vec<u8>> {
     if there.len() != usize::from(len) {
@@ -1677,7 +1677,7 @@ mod tests {
 
     /// What a row holds now that it holds no bytes: a window big enough for its span and the
     /// jump into the stub, no two spans meeting, one window to a site, and its TLS loads inside
-    /// the window. The tables are pinned by their size as well â€” the same sites, over the same
+    /// the window. The tables are pinned by their size as well — the same sites, over the same
     /// bytes, as the port they come from.
     ///
     /// (That each `Store` really is a store of the length its recipe says, and that a whole span
@@ -1724,7 +1724,7 @@ mod tests {
     }
 
     /// A site of the tests' and the window its tag stands for, made of code written here. The
-    /// tables say the same thing about the title's places, from the title's bytes â€” of which this
+    /// tables say the same thing about the title's places, from the title's bytes — of which this
     /// repository keeps offsets, lengths and hashes only.
     fn made(
         name: &'static str,
@@ -1756,7 +1756,7 @@ mod tests {
             all.push((made(name, window, tls, span, insns, flags), window.to_vec()));
         };
         // and ecx, 7FE0h ; vmovups ymm0, [rdx] ; vmovups [rcx+rsi], ymm0 ; movzx eax, byte
-        // [rbx+10h] ; cmp eax, [rbp]  â€” a record store, flags set again by the cmp.
+        // [rbx+10h] ; cmp eax, [rbp]  — a record store, flags set again by the cmp.
         put(
             &[
                 0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x02, 0xc5, 0xfc, 0x11,
@@ -1769,7 +1769,7 @@ mod tests {
             "record store",
         );
         // lea rdx, [rcx+rax] ; mov [rdi+10h], rdx ; mov rdx, [rcx+rax+48h] ; mov [rbx], rdx ;
-        // mov [rcx+rax+48h], rbx â€” the allocator's own lists, not records.
+        // mov [rcx+rax+48h], rbx — the allocator's own lists, not records.
         put(
             &[
                 0x48, 0x8d, 0x14, 0x01, 0x48, 0x89, 0x57, 0x10, 0x48, 0x8b, 0x54, 0x01, 0x48,
@@ -1786,7 +1786,7 @@ mod tests {
             false,
             "lists of the allocator",
         );
-        // mov r11, rdx ; mov [rcx], edx ; mov rax, rdx ; and r11, r13 â€” a slot back to the pool
+        // mov r11, rdx ; mov [rcx], edx ; mov rax, rdx ; and r11, r13 — a slot back to the pool
         // of persistent ones: its first word is the pool's link.
         put(
             &[0x49, 0x89, 0xd3, 0x89, 0x11, 0x48, 0x89, 0xd0, 0x4d, 0x21, 0xcb],
@@ -1796,7 +1796,7 @@ mod tests {
             false,
             "slot given back",
         );
-        // mov [r14], ebp ; lea rdx, [r12+r*8+200h] â€” a free list's link, and the flags the title
+        // mov [r14], ebp ; lea rdx, [r12+r*8+200h] — a free list's link, and the flags the title
         // reads after it.
         put(
             &[0x41, 0x89, 0x2e, 0x49, 0x8d, 0x94, 0x14, 0x00, 0x00, 0x02, 0x00],
@@ -1806,7 +1806,7 @@ mod tests {
             true,
             "free list's link",
         );
-        // mov [rbx], rdx ; jmp rel32 â€” a store and a branch that moves with the stub.
+        // mov [rbx], rdx ; jmp rel32 — a store and a branch that moves with the stub.
         put(
             &[0x48, 0x89, 0x13, 0xe9, 0x00, 0x01, 0x00, 0x00],
             &[],
@@ -1815,7 +1815,7 @@ mod tests {
             false,
             "store and branch",
         );
-        // mov rax, gs:[58h] ; mov [rbx], rdx ; mov [rbx+8], rcx â€” the title's thread's TLS array
+        // mov rax, gs:[58h] ; mov [rbx], rdx ; mov [rbx+8], rcx — the title's thread's TLS array
         // read, which `crate::tls` may have made a call of its thunk, and two stores after it.
         put(
             &[
@@ -1832,7 +1832,7 @@ mod tests {
             false,
             "tls window",
         );
-        // mov word ptr [rsi+2], ax â€” a case too short for a jump of its own (the special pool's
+        // mov word ptr [rsi+2], ax — a case too short for a jump of its own (the special pool's
         // switch reaches it through its table).
         put(
             &[0x66, 0x89, 0x46, 0x02],
@@ -1842,7 +1842,7 @@ mod tests {
             false,
             "case of the switch",
         );
-        // mov qword ptr [r14], 0 ; mov [r14+8], rbx â€” a node's first two words, filled.
+        // mov qword ptr [r14], 0 ; mov [r14+8], rbx — a node's first two words, filled.
         put(
             &[0x49, 0xc7, 0x06, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0x5e, 0x08],
             &[],
@@ -1877,8 +1877,8 @@ mod tests {
     }
 
     /// What `crate::tls` takes is a whole `mov r64, gs:[58h]`, wherever it lies: a window that
-    /// reached into one â€” to its first bytes, where the image no longer shows them, or past
-    /// them, where the row could not name it â€” would hash bytes the running title does not
+    /// reached into one — to its first bytes, where the image no longer shows them, or past
+    /// them, where the row could not name it — would hash bytes the running title does not
     /// have. Only the title's own windows show a load to look for (`NVRT_HEAP_WINDOWS`).
     #[test]
     fn no_row_holds_bytes_the_tls_redirect_changes() {
@@ -1914,7 +1914,7 @@ mod tests {
     /// loader's call reaches: `tls::redirect` writes `call rel32` and four nops over the load's
     /// nine bytes, and that displacement is the distance to a page `near()` allocated, which no
     /// build gives twice. A window that hashed even the call's first byte would hash the
-    /// allocation instead of the title â€” this is the shape of the row at +0x325bbf3, whose window
+    /// allocation instead of the title — this is the shape of the row at +0x325bbf3, whose window
     /// stops with the jump before its load, and it is what the row looked like before it stopped.
     #[test]
     fn a_window_that_stops_before_a_load_hashes_the_title_not_the_thunk() {

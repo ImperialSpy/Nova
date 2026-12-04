@@ -1,4 +1,4 @@
-﻿//! A console without a network cable: the title reaches loopback only.
+//! A console without a network cable: the title reaches loopback only.
 //!
 //! Every way out of Winsock and WinHTTP a title can import or look up by
 //! name is vetted here; the rest of both DLLs is the host's own.

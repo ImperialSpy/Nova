@@ -1,4 +1,4 @@
-﻿//! Observe the focused slot-zero pad for F1 and route button edges to its open menu.
+//! Observe the focused slot-zero pad for F1 and route button edges to its open menu.
 use std::time::{Duration, Instant};
 use nvrt_gpu::SettingsPadMode;
 

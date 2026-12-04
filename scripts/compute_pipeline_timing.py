@@ -1,4 +1,4 @@
-﻿"""Compare one compute program's host creation and first bind in a play log.
+"""Compare one compute program's host creation and first bind in a play log.
 
     python scripts/compute_pipeline_timing.py HASH control.log candidate.log
 

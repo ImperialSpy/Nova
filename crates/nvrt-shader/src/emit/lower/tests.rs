@@ -1,4 +1,4 @@
-﻿use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
+use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
 use super::super::bitcode::pred;
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,

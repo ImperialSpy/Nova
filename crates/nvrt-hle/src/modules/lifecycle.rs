@@ -1,4 +1,4 @@
-﻿//! The title's life cycle. A console title is never told it is closing:
+//! The title's life cycle. A console title is never told it is closing:
 //! quitting it or launching a new game first constrains it (its
 //! constrained-change routines run), then suspends it (its suspend routines
 //! run, and it has a second to save) and then ends the process. Closing the

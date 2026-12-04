@@ -1,4 +1,4 @@
-﻿//! What command lists cost in the PC's memory: N allocators with a direct list
+//! What command lists cost in the PC's memory: N allocators with a direct list
 //! each are made, then each records C small copies and runs, then each is reset,
 //! then all go. After each step: the process's private bytes and its
 //! write-combined private memory (committed, and in physical memory), by a walk

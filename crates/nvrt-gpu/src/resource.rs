@@ -1,4 +1,4 @@
-﻿//! Heaps, committed and placed resources, and resource sizes.
+//! Heaps, committed and placed resources, and resource sizes.
 //!
 //! Heaps and resources are host memory and a resource's GPU address is its
 //! CPU address, as on the console; textures also get a host copy, and
@@ -2652,7 +2652,7 @@ pub(crate) fn host_made<'a>(
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
 /// the adapter does not report one): up to 2 GiB, capped at a quarter of the
-/// reported budget so 4â€“6 GiB cards do not bypass the budget check early.
+/// reported budget so 4–6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
@@ -6083,7 +6083,7 @@ pub(crate) fn placed_copied() -> bool {
 /// The subresource of a host copy that holds title subresource `sub` of a
 /// texture of `levels` levels a slice, when the copy begins at title level
 /// `base` ([`HostTexture::base`]: held levels) and holds
-/// `host_levels` levels a slice: level âˆ’ base of the same array and plane
+/// `host_levels` levels a slice: level − base of the same array and plane
 /// slice. `None`
 /// where the copy does not hold that level (below its base, or past its
 /// last level).
@@ -6109,7 +6109,7 @@ pub(crate) fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_
 /// title's ([`same_extent`]). `None`: no copy, or the copy does not hold
 /// that level (a copy made into it would be one D3D12 refuses: the list
 /// does not close, 0x80070057). Title level L of a copy that begins at
-/// level B is its level L âˆ’ B, not L.
+/// level B is its level L − B, not L.
 #[cfg(windows)]
 pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
     use windows::core::Interface;

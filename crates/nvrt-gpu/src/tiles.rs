@@ -1,4 +1,4 @@
-﻿//! Levels on demand: host copies of title textures that take the card's
+//! Levels on demand: host copies of title textures that take the card's
 //! memory level by level, as the title holds the levels.
 //!
 //! The title places a texture's whole chain of levels in its address space

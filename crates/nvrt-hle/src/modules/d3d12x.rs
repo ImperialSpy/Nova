@@ -1,4 +1,4 @@
-﻿//! `d3d12_xs.dll`: virtual memory setup, device creation, root signature
+//! `d3d12_xs.dll`: virtual memory setup, device creation, root signature
 //! serialization, the interface ids titles import as data, and the debug
 //! and cache entry points. The device and everything it creates live in
 //! `nvrt-gpu`.

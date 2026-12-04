@@ -1,4 +1,4 @@
-﻿//! Buffers shaders write through views they pick from the heap by an index
+//! Buffers shaders write through views they pick from the heap by an index
 //! they compute (`NVRT_PICKED_WRITES`; off by default, [`stage`]).
 //!
 //! Which views a draw or dispatch writes through is known from its tables

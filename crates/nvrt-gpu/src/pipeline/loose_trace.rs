@@ -1,4 +1,4 @@
-﻿//! Opt-in local correlation of loose pipeline requests and native programs.
+//! Opt-in local correlation of loose pipeline requests and native programs.
 
 use std::collections::HashMap;
 use std::sync::{

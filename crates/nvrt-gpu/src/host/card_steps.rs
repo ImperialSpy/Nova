@@ -1,4 +1,4 @@
-﻿//! Steps of a submission that read title memory flights in the air may
+//! Steps of a submission that read title memory flights in the air may
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`NVRT_CARD_STEPS`, see [`stage`]).
 

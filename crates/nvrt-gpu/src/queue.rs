@@ -1,4 +1,4 @@
-﻿//! Command queues. Submitted lists run on the host GPU and are waited for,
+//! Command queues. Submitted lists run on the host GPU and are waited for,
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -1225,7 +1225,7 @@ impl Written {
 }
 
 /// What the title's GPU time is made to look like, in ticks
-/// (`nvrt_GPU_LOAD_MS`; unset: as it is).
+/// (`NVRT_GPU_LOAD_MS`; unset: as it is).
 ///
 /// The title asks for four GPU timestamps a frame, in pairs of 16 bytes, the
 /// start in the second eight and the end in the first. All of them are written
@@ -1234,7 +1234,7 @@ impl Written {
 fn gpu_load() -> u64 {
     static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LOAD.get_or_init(|| {
-        let ms = std::env::var("nvrt_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ms = std::env::var("NVRT_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
         ms * (TIMESTAMP_FREQUENCY / 1000)
     })
 }
@@ -1585,7 +1585,7 @@ fn show_planes(
 /// the next frame's lists can be translated before this one is shown, so
 /// their drops may hold a whole frame, but a frame with drops is never
 /// taken for a whole one. A dispatch the title runs once stays dropped
-/// (`nvrt_PIPELINE_COMPUTE_WAIT`). `NVRT_HOLD_DROPPED=1`: on.
+/// (`NVRT_PIPELINE_COMPUTE_WAIT`). `NVRT_HOLD_DROPPED=1`: on.
 #[cfg(windows)]
 fn held(frame: u64) -> bool {
     use std::time::{Duration, Instant};
@@ -2104,8 +2104,8 @@ mod tests {
     fn newer_queues_have_their_methods_two_slots_later() {
         let (old, new) = (queue_table(false), queue_table(true));
         assert_eq!(old[10], new[10]); // submission stays at 0x50
-        assert_eq!(old[14], new[16]); // signal 0x70 â†’ 0x80
-        assert_eq!(old[30], new[32]); // present 0xf0 â†’ 0x100
+        assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
+        assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
         // As the console's queue has them.
         assert_eq!(new[0x98 / 8], clock_calibration as *const ()); // GetClockCalibration

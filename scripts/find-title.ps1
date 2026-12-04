@@ -1,4 +1,4 @@
-﻿# Dot-sourced by the launchers: finds the title's executable in a dump folder by what it is, not by its name.
+# Dot-sourced by the launchers: finds the title's executable in a dump folder by what it is, not by its name.
 # It is the .exe that is an Xbox build (a PE image with an `.xbld` section), not nova.exe; the largest when
 # there are several. Windows PowerShell 5.1 and PowerShell 7. ASCII only.
 

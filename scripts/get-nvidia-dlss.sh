@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # Linux stand-in for Get-NVIDIA-DLSS.cmd (scripts/get-nvidia-sdks.ps1), which needs Windows PowerShell.
 # Downloads NVIDIA's Streamline SDK release from NVIDIA's own GitHub and puts the
 # files the layer loads (and NVIDIA's licence files) into a Wine/Proton prefix,

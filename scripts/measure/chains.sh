@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 # chains.sh <run dir>: per-chain numbers of a run (frame median, submitting thread, translators, refreshes),
 # from its in-world log lines, the first 10 s in the world left out (streaming).
 d=$1; log=$d/runtime.log

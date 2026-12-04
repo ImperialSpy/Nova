@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-formats"
 description = "Platform-level data formats: texture layouts, compressed textures, audio codecs."
 version.workspace = true

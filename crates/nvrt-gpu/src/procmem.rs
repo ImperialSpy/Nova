@@ -1,4 +1,4 @@
-﻿//! What holds the process's memory, said in the log every five seconds, in
+//! What holds the process's memory, said in the log every five seconds, in
 //! every build.
 //!
 //! `copystat`'s memory lines (diagnostics builds) sort the process's memory

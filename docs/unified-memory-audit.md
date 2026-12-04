@@ -1,4 +1,4 @@
-﻿# Audit: the road to a console-level experience (2026-11-28)
+# Audit: the road to a console-level experience (2026-11-28)
 
 An audit of this tree at `32ecacf`. Most of what it proposes is not built;
 section 8 says what the branch that carries this file has done of it, and
@@ -656,7 +656,7 @@ layer.
 
 ### 5.2 Detiling on the card does not save memory yet
 
-`nvrt_GPU_DETILE=1` moves the address arithmetic to a compute pass and
+`NVRT_GPU_DETILE=1` moves the address arithmetic to a compute pass and
 is exact against the CPU on the software adapter
 (`the_card_detiles_as_the_cpu_does`, `gpudetile.rs:598`). As written:
 
@@ -897,7 +897,7 @@ Left of these two phases, and why:
   on a sampled page (3.5, point 2). It wants its own change, read slowly,
   and a run of the title to accept it.
 - **The pipeline wait.** It is one number, and it changes what a player
-  sees. It should not move without a run: `nvrt_PIPELINE_WAIT_MS` is
+  sees. It should not move without a run: `NVRT_PIPELINE_WAIT_MS` is
   there to try.
 - **The freeing hook is half a fix.** The tables now forget what is in
   place when the title frees the memory. The heap itself goes when the
@@ -942,7 +942,7 @@ Line numbers are of `32ecacf`. "Fixed" means on the branch of section 8.
   (`NVRT_ASK_ONCE`): "off by default", on in code. Fixed.
 - `shadow.rs:118-121`, `191`: the card's "before" described as bytes and
   as "up to 2x"; it is 16 bytes of hash per 64 KiB. Fixed.
-- `findings.md:73`: `nvrt_SHADER_OPT=127` given for the wide loads; 127
+- `findings.md:73`: `NVRT_SHADER_OPT=127` given for the wide loads; 127
   now also drops two later passes. Unset is 447.
 - `findings.md:96`: `NVRT_MEMORY_MAP=1` "lists it"; it is on by default
   in diagnostics builds and `=0` leaves it out (`copystat.rs:553`).

@@ -1,4 +1,4 @@
-﻿//! The frame recorder and replayer on the PC's own adapter (skipped without
+//! The frame recorder and replayer on the PC's own adapter (skipped without
 //! one): a small program with clears, indirect draws of textures picked from
 //! a heap, compute, buffers the CPU changes between submissions, descriptors
 //! replaced between them, and textures that share memory. It runs without

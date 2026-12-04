@@ -1,4 +1,4 @@
-﻿//! Diagnostics: the buffers the face programs write (the face network's
+//! Diagnostics: the buffers the face programs write (the face network's
 //! expression weights, the normals rebuilt from its blend shapes), and
 //! whether the other host copies that read those bytes hold what was
 //! written (`NVRT_FACE_WATCH=1`, off by default). For the cutscene mouths

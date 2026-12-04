@@ -1,4 +1,4 @@
-﻿# Windows and the device-local budget, and the separation exceptions
+# Windows and the device-local budget, and the separation exceptions
 
 Windows are copies of title memory outside any buffer object: vertex and index streams, constants
 and everything else a draw reads from the title's own allocator. This note is about their

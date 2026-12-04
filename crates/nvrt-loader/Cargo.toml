@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-loader"
 description = "Runs an Xbox title's original x86-64 image natively inside our process."
 version.workspace = true

@@ -1,4 +1,4 @@
-﻿//! `NVRT_MEM_PROBE=<s>`: every so many seconds, how fast the CPU reads and
+//! `NVRT_MEM_PROBE=<s>`: every so many seconds, how fast the CPU reads and
 //! writes a 64 MB buffer of the PC's memory that the card also sees (made as
 //! the title's host copies are), beside the same size of plain memory, with the
 //! process's page faults over that time.

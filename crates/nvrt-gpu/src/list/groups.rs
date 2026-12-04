@@ -1,4 +1,4 @@
-﻿//! From ReNova (github.com/ReTerryDavis/ReNova 925ac0a, crates/nvrt-gpu/src/list/groups.rs,
+//! From ReNova (github.com/ReTerryDavis/ReNova 925ac0a, crates/nvrt-gpu/src/list/groups.rs,
 //! GPL-3.0-or-later as this crate), without its carrying of the groups through written-down lists
 //! (`blobs`, `rebuild`): here a written-down list carries the plan (`crate::list::thin`).
 //!

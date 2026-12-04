@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-gpu"
 description = "D3D12.X command streams and GPU memory, translated onto host D3D12."
 version.workspace = true

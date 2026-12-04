@@ -1,4 +1,4 @@
-﻿//! `xmem.dll`: console memory, served from host memory. The GPU side works
+//! `xmem.dll`: console memory, served from host memory. The GPU side works
 //! from CPU addresses (unified memory), so memory types and bandwidth
 //! classes change nothing here; what constrains addresses (alignment,
 //! 2 MiB pages, address-bit limits) is honoured.
@@ -828,7 +828,7 @@ type FreeRoutine = extern "system" fn(*mut c_void, u64);
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
-/// the `â€¦Default` exports do not.
+/// the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {

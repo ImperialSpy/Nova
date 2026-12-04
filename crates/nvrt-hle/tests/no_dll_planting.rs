@@ -1,4 +1,4 @@
-﻿//! Host pass-through and `LoadLibrary*` must only load allow-listed DLLs
+//! Host pass-through and `LoadLibrary*` must only load allow-listed DLLs
 //! from System32, never from the current folder, arbitrary paths, or via
 //! path traversal in a wildcard-matched name.
 #![cfg(windows)]

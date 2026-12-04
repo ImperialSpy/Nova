@@ -1,4 +1,4 @@
-﻿"""Exercise the command with synthetic, release-format play logs."""
+"""Exercise the command with synthetic, release-format play logs."""
 import csv
 from pathlib import Path
 import subprocess

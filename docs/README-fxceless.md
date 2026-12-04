@@ -1,4 +1,4 @@
-﻿> This is the README of fxceless/Nova-fork as this fork had it, kept for its
+> This is the README of fxceless/Nova-fork as this fork had it, kept for its
 > description of upstream, the commands and the debugging switches. What it says of
 > speed and state is of that fork and another PC; this fork: [README](../README.md).
 
@@ -133,12 +133,12 @@ Speed and memory:
 - Waits for memory values, write-watch queries and page queries no longer walk page tables per call.
 - Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
 - Submissions can be sent ahead of the wait for the card (`NVRT_LATE_WAIT`), with a relay thread that lands results as the card finishes (`NVRT_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
-- Independent host-copy refreshes run in parallel by default on systems with at least four logical CPUs (`NVRT_WIDE_REFRESH=0` disables this; `=1` forces it). This targets the serial memory reads that previously cost about 45â€“50 ms per frame on the test run.
+- Independent host-copy refreshes run in parallel by default on systems with at least four logical CPUs (`NVRT_WIDE_REFRESH=0` disables this; `=1` forces it). This targets the serial memory reads that previously cost about 45–50 ms per frame on the test run.
 - Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`NVRT_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
 - An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
 
-- Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`nvrt_SHADER_OPT=0` turns them off).
+- Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`NVRT_SHADER_OPT=0` turns them off).
 
 Most of the newer speed changes sit behind environment switches that are off
 by default (`NVRT_LATE_WAIT`, `NVRT_RELAY`, `NVRT_WIDE_BACK`,
@@ -196,9 +196,9 @@ What each part does today and what it still needs:
 
 | Subsystem | Today | Needs |
 |-----------|-------|-------|
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | â€“ |
+| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
 | Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | â€“ |
+| Network | Offline by design: the title cannot reach the network | – |
 | Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
 | Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
 | Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
@@ -221,7 +221,7 @@ build tools: Visual Studio or its Build Tools with the "Desktop development
 with C++" workload.
 
 The title also needs several GiB of available Windows commit at startup.
-Check **Committed** under **Task Manager â†’ Performance â†’ Memory**. If
+Check **Committed** under **Task Manager → Performance → Memory**. If
 `crashes.log` reports Windows error 1455, close other applications or increase
 the Windows paging file size, then retry.
 
@@ -321,11 +321,11 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `NVRT_D3D12_DEBUG=1` | host debug layer |
 | `NVRT_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `NVRT_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `nvrt_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
+| `NVRT_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
 | `NVRT_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `nvrt_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+| `NVRT_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
 | `NVRT_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `nvrt_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
+| `NVRT_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `NVRT_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `NVRT_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 

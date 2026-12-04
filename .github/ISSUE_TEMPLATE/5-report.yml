@@ -1,4 +1,4 @@
-﻿name: Test report
+name: Test report
 description: "Results from a play session: what worked, frame rates, nothing broken to fix."
 title: "[report] "
 labels: [report]

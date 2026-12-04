@@ -1,4 +1,4 @@
-﻿//! The DXGI side of the device: one adapter with one output, reached from
+//! The DXGI side of the device: one adapter with one output, reached from
 //! the device by interface query. Tables follow the PC interfaces' order
 //! (IUnknown, the object methods, then each interface's methods).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -340,7 +340,7 @@ mod tests {
     type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
     type Describe = extern "system" fn(This, *mut AdapterDescription) -> HRESULT;
 
-    /// Minecraft's startup: device â†’ DXGI device (newest first) â†’ adapter â†’
+    /// Minecraft's startup: device → DXGI device (newest first) → adapter →
     /// description, factory, first output.
     #[test]
     fn startup_walks_from_device_to_output() {

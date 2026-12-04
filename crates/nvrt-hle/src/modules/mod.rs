@@ -1,4 +1,4 @@
-﻿//! Implementations, one module per area of the console API.
+//! Implementations, one module per area of the console API.
 //!
 //! Adding an API: write an `extern "system"` function named exactly like
 //! the import, then list it with `hle_export!` in the module's `module()`.

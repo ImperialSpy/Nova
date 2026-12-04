@@ -1,4 +1,4 @@
-﻿//! The heaps' records asked for at the title's submit
+//! The heaps' records asked for at the title's submit
 //! (`NVRT_HEAP_SYNC_AT_SUBMIT=1`, off by default).
 //!
 //! Ported from Belobug/Nova-Belobug-AMD 673be0e and a609a2f (renderer

@@ -1,4 +1,4 @@
-﻿use std::{ffi::{c_char,c_void},fs::File,sync::{Arc,Barrier}};
+use std::{ffi::{c_char,c_void},fs::File,sync::{Arc,Barrier}};
 #[path = "../../crates/nvrt-hle/src/modules/dstorage/native_dstorage.rs"]
 mod native_dstorage;
 #[link(name="kernel32")]

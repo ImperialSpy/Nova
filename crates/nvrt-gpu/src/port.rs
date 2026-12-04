@@ -1,4 +1,4 @@
-﻿//! Renderer port #1: the title's 32-bit graphics heap as the card's own
+//! Renderer port #1: the title's 32-bit graphics heap as the card's own
 //! memory (`NVRT_PORT_CONSTANTS`, off by default).
 //!
 //! What the title does (the title's executable, the routine at image

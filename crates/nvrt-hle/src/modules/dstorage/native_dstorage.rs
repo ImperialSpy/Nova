@@ -1,4 +1,4 @@
-﻿//! Optional native PC DirectStorage file-to-memory bridge. Fails closed to Win32.
+//! Optional native PC DirectStorage file-to-memory bridge. Fails closed to Win32.
 //! The DLLs are never loaded unless NVRT_DSTORAGE_IO=windows is selected.
 use std::{ffi::{c_char, c_void}, fs::File, os::windows::{ffi::OsStrExt, io::AsRawHandle}, sync::OnceLock};
 

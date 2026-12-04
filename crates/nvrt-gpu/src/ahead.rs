@@ -1,4 +1,4 @@
-﻿//! Buffers of 64 KiB made ahead of the title's need for them.
+//! Buffers of 64 KiB made ahead of the title's need for them.
 //!
 //! Every title buffer gets a copy of the host's, rounded up to 64 KiB, and with
 //! `NVRT_CARD_BUFFERS` a second one in the card's memory. Making one pair takes about

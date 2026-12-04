@@ -1,4 +1,4 @@
-﻿//! The console's ray-tracing node test, `image_bvh_intersect_ray` and
+//! The console's ray-tracing node test, `image_bvh_intersect_ray` and
 //! `image_bvh64_intersect_ray`, as inline DXIL: the host has no instruction
 //! that tests one ray against one node of the title's own structures.
 //!

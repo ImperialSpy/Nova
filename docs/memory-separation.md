@@ -1,4 +1,4 @@
-﻿# System RAM and GPU VRAM: the separation the layer works with
+# System RAM and GPU VRAM: the separation the layer works with
 
 This is the audit the placement ledger and the direct-access work were written from, updated to
 the tree they are in. It says which memory belongs to whom, which heap class the API reports for

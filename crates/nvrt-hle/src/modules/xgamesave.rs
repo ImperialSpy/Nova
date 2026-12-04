@@ -1,4 +1,4 @@
-﻿//! XGameSave: the user's game saves, kept on the host under the title's
+//! XGameSave: the user's game saves, kept on the host under the title's
 //! data directory, next to persistent local storage (`runtime::Title::
 //! saves`), never in the cache. A provider is a folder per user and
 //! service configuration, a container a folder in it.
@@ -484,7 +484,7 @@ impl Update {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
         }
-        // The blobs after the update: name â†’ new data or the kept file.
+        // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
             .flat_map(|v| {

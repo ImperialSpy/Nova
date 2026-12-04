@@ -1,4 +1,4 @@
-﻿# One-click play on upstream/Nova: DLSS Super Resolution and frame
+# One-click play on upstream/Nova: DLSS Super Resolution and frame
 # generation (DLSS's on RTX 40 and later, AMD's FSR 3 on the cards before it).
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
@@ -17,14 +17,14 @@ param(
     [string]$GameDir = '',
     [switch]$Check,
     [switch]$NoBackup,
-    # å¯ç”¨äººè„¸ç½‘æ ¼é‡å®šä½è®¡ç®—ï¼Œä¿®å¤äººç‰©åªå‰©çœ¼ç›ã€ç‰™é½¿è€Œè„¸éƒ¨ç½‘æ ¼ç¼ºå¤±çš„é—®é¢˜ã€‚
+    # 启用人脸网格重定位计算，修复人物只剩眼睛、牙齿而脸部网格缺失的问题。
     [switch]$FaceMeshFix
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# æ ‡é¢˜ç®¡çº¿å“ˆå¸Œï¼šå‰è€…è´Ÿè´£äººè„¸ç½‘æ ¼é‡å®šä½ï¼ŒåŽè€…è´Ÿè´£çƒ­æµª/æŠ˜å°„ã€‚
-# é»˜è®¤å¯åŠ¨ä¸ºäº†æ€§èƒ½ä¼šåŒæ—¶è·³è¿‡ä¸¤è€…ï¼›FaceMeshFix åªä¿ç•™çƒ­æµªè·³è¿‡ã€‚
+# 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
+# 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -187,7 +187,7 @@ if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame ge
 if (-not (Test-Path $Nova)) { Write-Host 'First start: building the layer, a few minutes ...' }
 Write-Host "Starting the game: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
-$env:nvrt_GAME_DIR = $GameDir
+$env:NVRT_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-nvidia.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and TaynanGT's placed order. PLAY_NO_TUNE=1: leave them out.
@@ -196,7 +196,7 @@ $more = @{ NVRT_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.NVRT_THIN_THREADS = '12'; $more.NVRT_UNDER_THREADS = '8'; $more.NVRT_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.NVRT_THIN_THREADS = '12'; $more.NVRT_UNDER_THREADS = '8'; $more.NVRT_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.NVRT_LAND_THREADS = '12'; $more.nvrt_PIPELINE_WORKERS = '4' }
+if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.NVRT_LAND_THREADS = '12'; $more.NVRT_PIPELINE_WORKERS = '4' }
 if ($env:PLAY_NO_TUNE -eq '1') { $more = @{}; Write-Host 'PLAY_NO_TUNE=1: default settings (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {

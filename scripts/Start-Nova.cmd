@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 rem Nova, prebuilt: put this file and nova.exe (from the release zip) beside the title's executable in your
 rem own dump, then double click this file. It starts the game with the measured settings (README "Build and run
 rem with the measured settings"): 2560x1440, the title's own anti-aliasing, no DLSS, and the read-only BAR and

@@ -1,4 +1,4 @@
-﻿//! Process-wide state the implementations need.
+//! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

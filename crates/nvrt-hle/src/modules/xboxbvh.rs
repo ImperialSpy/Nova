@@ -1,4 +1,4 @@
-﻿//! HLE replacement for `XboxBvhBuilder.dll` when hardware RT-core raytracing
+//! HLE replacement for `XboxBvhBuilder.dll` when hardware RT-core raytracing
 //! is enabled (`NVRT_HW_RT=1`).
 //!
 //! Instead of loading the Xbox software BVH compute builder DLL and dispatching

@@ -1,4 +1,4 @@
-﻿//! Static samplers given to the card's driver in one order in every process.
+//! Static samplers given to the card's driver in one order in every process.
 //!
 //! The driver (NVIDIA, 4070 SUPER) keeps static samplers in a table of its
 //! own, in the order in which a process first makes each, and a compiled

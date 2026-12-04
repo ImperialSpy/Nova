@@ -1,4 +1,4 @@
-﻿//! BCPack: lossless packing of BC1-BC7 block streams, as the console's
+//! BCPack: lossless packing of BC1-BC7 block streams, as the console's
 //! DirectStorage hardware unpacks them. Decode only, BC1 through BC7.
 //!
 //! A packed stream has no header. It is 12, 15 or 16 interleaved rANS *lanes*;

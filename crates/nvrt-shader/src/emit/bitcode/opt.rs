@@ -1,4 +1,4 @@
-﻿//! Clean-up of a finished module before it is written: the lowering emits
+//! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
 //! nothing stands between it and the driver's compiler. Every pass here is
 //! exact: the module computes the same values and has the same effects for
@@ -34,13 +34,13 @@
 //!   of natural loops to their dominating preheader (splitting a conditional
 //!   entry edge lazily when needed).
 //! - [`BARRIERS`]: redundant `dx.op.barrier(mode)` calls within a block are
-//!   dropped when an earlier barrier covers all of their mode bits â€” either
+//!   dropped when an earlier barrier covers all of their mode bits — either
 //!   immediately across pure ALU, or between consecutive non-escaping LDS
 //!   (`space 3`) read phases bounded by a covering group+TGSM barrier before
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
 //!
-//! Which passes run is `emit::shader_opt()` (`nvrt_SHADER_OPT`), part of
+//! Which passes run is `emit::shader_opt()` (`NVRT_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
@@ -83,7 +83,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`nvrt_SHADER_OPT=511` asks
+/// which no card has shown a gain for yet (`NVRT_SHADER_OPT=511` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
@@ -2786,8 +2786,8 @@ impl Module {
     /// instruction feeding it may unwrap matching or logically implied
     /// `select(c, t, f)` operands directly to `t` (or `f`) and fold implied `i1`
     /// operands to constants. This breaks long `bitcast -> op -> bitcast ->
-    /// select(g, _, old)` chainsâ€”including across narrowed nested guards
-    /// `and(g, inner)`â€”so `simplify` cancels paired bitcasts and `DEAD` drops
+    /// select(g, _, old)` chains—including across narrowed nested guards
+    /// `and(g, inner)`—so `simplify` cancels paired bitcasts and `DEAD` drops
     /// intermediate guarded selects.
     fn simplify_guarded_uses(&mut self) -> bool {
         const MAX_CONJ: usize = 8;

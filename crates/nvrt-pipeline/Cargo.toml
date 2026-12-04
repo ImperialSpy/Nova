@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-pipeline"
 description = "Offline conversion of user-supplied game data into host formats, with a content-addressed cache."
 version.workspace = true

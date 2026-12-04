@@ -1,4 +1,4 @@
-﻿use super::Shadow;
+use super::Shadow;
 use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::*;

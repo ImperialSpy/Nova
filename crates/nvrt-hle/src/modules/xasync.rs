@@ -1,4 +1,4 @@
-﻿//! XTaskQueue and XAsync: the runtime's callback queues and async-call
+//! XTaskQueue and XAsync: the runtime's callback queues and async-call
 //! blocks, served as the task-queue provider's object from `QueryApiImpl`.
 //!
 //! As documented for the public API: a queue has a work port and a

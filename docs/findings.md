@@ -1,4 +1,4 @@
-﻿# What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
+# What was learned on the RX 7900 XTX (2026-11-23 to 2026-11-25)
 
 One PC: i9-12900K (8 fast cores, 8 slow ones, 24 threads), 64 GB, Radeon RX 7900 XTX
 24 GB, Windows 11, 1440p, Series X profile. Figures are of diagnostics builds with a
@@ -70,7 +70,7 @@ in that order of size:
 - Unordered early pipelines for everything (AMD's compiler crashed).
 - Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
 - Mapping pages on sixteen threads: no more pages mapped, frames longer.
-- Scalar buffer loads four dwords a call (`nvrt_SHADER_OPT=127`): no gain on this card.
+- Scalar buffer loads four dwords a call (`NVRT_SHADER_OPT=127`): no gain on this card.
 - Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out
   barriers: nothing to 0.1 ms each. Exact RDNA float rules (`NVRT_RDNA_FLOAT`): 0.8 ms.
 - Running the console's shader code natively on the card: the Windows driver takes no raw
@@ -115,25 +115,25 @@ each commit naming its source. In short:
 One PC: i9-14900HX, 32 GB, RTX 5070 Ti Laptop 12 GB, Windows 11 26100, Series X profile
 (and Series S for the DLSS runs), release and diagnostics builds. Windows are aligned by
 index and kept only where `draws/frame` agrees within 5 %, and medians are used, never
-means â€” the same run's own fps average has read 7.76 where its median read 2.44.
+means — the same run's own fps average has read 7.76 where its median read 2.44.
 
 ## Where a frame goes here
 
 Series X, in the world: **383-410 ms median**. Of it, `preparing` on the submitting thread
 161-375 ms, the card 177-290 ms, copying back 57-85 ms, and the three overlap.
 
-Inside `preparing`, the largest single item is a settle waiting for the card â€” **226-326 ms**
-â€” and a microsecond breakdown by what was read (added while measuring this) shows it is
+Inside `preparing`, the largest single item is a settle waiting for the card — **226-326 ms**
+— and a microsecond breakdown by what was read (added while measuring this) shows it is
 **all one thing: a fill of upload memory**. The blame line then names the blocker: a fill of
-`0x20` bytes waits for shader writes declared over `0x11600000+0xae00000` â€” 174 MB. That
+`0x20` bytes waits for shader writes declared over `0x11600000+0xae00000` — 174 MB. That
 range is the view's own extent (`descriptor/host.rs` `buffer_copy`), not an over-wide guess,
 so tightening it is not available; `NVRT_ROOT_UAV_MB` only bounds the root path and
 changes nothing here (310.5 / 334.5 / 341.8 ms at default / 4 MB / 1 MB).
 
 `card_steps.rs` describes the same phenomenon from the AMD side (a 480-byte constant buffer
 waiting on eleven skinning dispatches that write through one 174 MB heap view).
-`NVRT_FILL_TITLE=1` moves the wait â€” read-wait 310 -> 226 ms and preparing 236 -> 117 ms
-â€” but the frame median stays at 404 ms: the buckets trade places.
+`NVRT_FILL_TITLE=1` moves the wait — read-wait 310 -> 226 ms and preparing 236 -> 117 ms
+— but the frame median stays at 404 ms: the buckets trade places.
 
 ## Five things that did not move this frame, and the numbers
 
@@ -151,7 +151,7 @@ person does not spend the days again:
 
 The last two make the point best: **lowering what the card renders changes nothing**, so
 this frame is not limited by pixel work, and the `on the GPU` figure is not pure execution
-time either â€” it moves with the queue.
+time either — it moves with the queue.
 
 ## Faults found
 
@@ -172,8 +172,8 @@ time either â€” it moves with the queue.
 Since neither GPU work nor internal resolution moves the frame, what is left is the
 submission pipeline itself: every submission is prepared, sent, waited for and copied back
 before the next is looked at (`NVRT_LATE_WAIT` off by default, and its two stages moved
-preparing 105 -> 69 ms while the frame stayed put). Two frames in flight end to end â€”
-`settle`, the relay that lands flights, `copied_read`, the queue behind â€” is the next thing
+preparing 105 -> 69 ms while the frame stayed put). Two frames in flight end to end —
+`settle`, the relay that lands flights, `copied_read`, the queue behind — is the next thing
 worth measuring, and the only one of these that can plausibly reach 15 fps at Series X.
 
 # What was learned on an RTX 5080 (2026-11-27)
@@ -182,7 +182,7 @@ One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 62
 Windows 11 26300, NVMe SSD. Series X profile, 2560x1440 output, DLSS Performance, frame
 generation off, diagnostics build at `df2daaf`, pipelines made ahead with `nova warm`.
 Two runs over the same stretch of the title, from the same save: the cutscenes of the
-arrest, the cafÃ© and the prison interview, then the second introduction on the boat and a
+arrest, the café and the prison interview, then the second introduction on the boat and a
 minute standing still on it. Run A with the launcher's settings, run B the same plus
 `NVRT_BVH_BUILDER=1` (and `NVRT_BVH_TRACE=1`). Figures are the log's ten-second lines;
 "steady" is the last 70 s of each run, on the boat, where `draws/frame` agrees within 5 %.
@@ -319,7 +319,7 @@ The two changes hit different bottlenecks. In B, splitting `VIEW_SHAPES` and swi
 warm tail, -51 % over the full run) and gives the largest drop in the heaviest `9,000+`
 bucket (-2.8 ms). In C, removing the unconditional `Counting` global allocator from release
 builds (#548, paired with `NVRT_CARD_AWAKE=0`) cuts submitting-thread work by 4.8 ms a
-frame (-10.1 %) while leaving `the views' lock` at 29.9 ms / 5 s â€” confirming the lock
+frame (-10.1 %) while leaving `the views' lock` at 29.9 ms / 5 s — confirming the lock
 reduction in B is independent of library warmth and that B and C are complementary.
 
 ## The biggest lock left: the texture queue
@@ -369,7 +369,7 @@ Tracking `PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE`, and
 `PAGE_GRAPHICS_EXECUTE_READ` (without `PAGE_GRAPHICS_READWRITE` /
 `PAGE_GRAPHICS_EXECUTE_READWRITE`, and excluding `PAGE_GRAPHICS_NOACCESS`, which is passed
 on empty placeholder reservations) in `xmem.rs` and subtracting those intervals in
-`Shadow::shader_writes` (`nvrt_GPU_RO_SKIP`, on by default; `nvrt_GPU_RO_SKIP=0`
+`Shadow::shader_writes` (`NVRT_GPU_RO_SKIP`, on by default; `NVRT_GPU_RO_SKIP=0`
 disables) clips only the 27 MiB read-only prefix while leaving the 147 MiB writable suffix
 and explicit `CopyBufferRegion` destinations (`Shadow::gpu_writes`) untouched.
 
@@ -380,14 +380,14 @@ One PC: Windows 11, NVIDIA GeForce RTX 3080 10 GB (driver 621.14), Series X prof
 frame generation off, identical scripted startup/cutscene/world sequence (115-120 s per
 run).
 
-- **Verification (`nvrt_GPU_RO_CHECK=1`, diagnostics build):** leaves full UAV ranges
+- **Verification (`NVRT_GPU_RO_CHECK=1`, diagnostics build):** leaves full UAV ranges
   declared and checks every flagged 64 KiB piece in `CardPlan::check_gpu_ro` against
   recorded GPU-read-only ranges. **0 warnings** across boot, menu, cutscene, and gameplay
   (~320 compare passes/frame).
 
-### DLSS Performance (2560x1440 output, 1280x720 internal â€” CPU/submission-bound)
+### DLSS Performance (2560x1440 output, 1280x720 internal — CPU/submission-bound)
 
-| Metric (3D world & cutscene) | `nvrt_GPU_RO_SKIP=0` | `nvrt_GPU_RO_SKIP=1` | Change |
+| Metric (3D world & cutscene) | `NVRT_GPU_RO_SKIP=0` | `NVRT_GPU_RO_SKIP=1` | Change |
 |---|---:|---:|---:|
 | Median FPS | 20.80 | 24.15 | +16.1 % |
 | Median frame time | 48.00 ms | 41.45 ms | -6.55 ms |
@@ -400,11 +400,11 @@ run).
 | `merge_under_writes` (median) | 2.30 ms | 1.50 ms | -34.8 % |
 | Card upload ranges/frame (median) | 16,383 | 4,855 | -70.4 % |
 | Card pieces compared/frame (median) | 6,421 | 5,555 | -13.5 % |
-| GPU-read-only UAV bytes clipped (median) | 0.0 MB/frame | 206.4 MB/frame | â€” |
+| GPU-read-only UAV bytes clipped (median) | 0.0 MB/frame | 206.4 MB/frame | — |
 
-### Native 2560x1440 (`--dlss off` â€” heavily GPU-bound in 5,000-draw scenes)
+### Native 2560x1440 (`--dlss off` — heavily GPU-bound in 5,000-draw scenes)
 
-| Metric (3D world & cutscene) | `nvrt_GPU_RO_SKIP=0` | `nvrt_GPU_RO_SKIP=1` | Change |
+| Metric (3D world & cutscene) | `NVRT_GPU_RO_SKIP=0` | `NVRT_GPU_RO_SKIP=1` | Change |
 |---|---:|---:|---:|
 | Median FPS | 13.70 | 14.50 | +5.8 % |
 | Submit-thread `preparing` (median) | 75.60 ms | 65.00 ms | -10.60 ms (-14.0 %) |

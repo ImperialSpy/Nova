@@ -1,4 +1,4 @@
-﻿//! Port of DexNom/Nova PR 62 (MrToucann, 2152e55b), size-query part only: AMD's shader
+//! Port of DexNom/Nova PR 62 (MrToucann, 2152e55b), size-query part only: AMD's shader
 //! compiler (amdxc64, RX 9060 XT / 9070 XT, driver 32.0.32029.2010) reads a null pointer
 //! building a pipeline where a buffer's size is asked through the same uniform heap handle
 //! the buffer's loads use (fxceless/Nova-fork#1213, IxMxAMAR). Here the size gets a heap

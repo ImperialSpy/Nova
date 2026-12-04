@@ -1,4 +1,4 @@
-﻿//! Our own compute shaders, compiled at run time from HLSL with their root
+//! Our own compute shaders, compiled at run time from HLSL with their root
 //! signature inside: by the system's compiler (`D3DCompile`, `cs_5_1`) and,
 //! when it refuses one, by DXC (`cs_6_0`). Wine's builtin `d3dcompiler_47`
 //! (vkd3d-shader) refuses `Load`, `Load4` and `InterlockedOr` on

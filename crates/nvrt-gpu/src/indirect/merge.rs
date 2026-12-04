@@ -1,4 +1,4 @@
-﻿//! Indirect executions joined (`NVRT_INDIRECT_MERGE=1`, off by default):
+//! Indirect executions joined (`NVRT_INDIRECT_MERGE=1`, off by default):
 //! an execution of one record that comes right after another on the same
 //! host list is recorded with it, as one `ExecuteIndirect` of more records,
 //! when nothing could tell the two apart:

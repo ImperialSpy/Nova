@@ -1,4 +1,4 @@
-﻿//! Textures shaders write that the title's own code then reads on the CPU,
+//! Textures shaders write that the title's own code then reads on the CPU,
 //! and the persistently mapped pool of `D3D12_HEAP_TYPE_READBACK` buffers
 //! shared with `NVRT_READ_BACK`.
 //!

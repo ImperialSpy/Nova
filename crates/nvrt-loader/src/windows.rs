@@ -1,4 +1,4 @@
-﻿//! Loading a prepared image as a real Windows module and binding it.
+//! Loading a prepared image as a real Windows module and binding it.
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};

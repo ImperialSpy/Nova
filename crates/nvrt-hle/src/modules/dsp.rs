@@ -1,4 +1,4 @@
-﻿//! The console's audio DSP (`chad.dll`): streams that convolve blocks of
+//! The console's audio DSP (`chad.dll`): streams that convolve blocks of
 //! float samples with an impulse response (reverb), or run other block
 //! transforms, on a coprocessor.
 //!

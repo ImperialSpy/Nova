@@ -1,4 +1,4 @@
-﻿//! Whether the CPU reads what a landing put into title memory before shaders
+//! Whether the CPU reads what a landing put into title memory before shaders
 //! write it again (`NVRT_LAND_READS=1`, off by default): the most that
 //! leaving it on the card until something reads it could save.
 //!

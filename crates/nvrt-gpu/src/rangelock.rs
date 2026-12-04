@@ -1,4 +1,4 @@
-﻿//! (A module of `watch.rs`.) A lock over ranges of addresses: readers of a range share it, and the one
+//! (A module of `watch.rs`.) A lock over ranges of addresses: readers of a range share it, and the one
 //! writer at a time (`NVRT_RANGE_LOCK`, [`crate::watch`]) holds the
 //! ranges it changes alone. A reader waits only for a writer whose ranges
 //! meet its own, and a writer only for readers whose range meets one of its

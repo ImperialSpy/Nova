@@ -1,4 +1,4 @@
-﻿//! Differential tests: HLSL compiled by the console's shader compiler and
+//! Differential tests: HLSL compiled by the console's shader compiler and
 //! translated, against the same HLSL compiled for PC, both drawn (or
 //! dispatched) on the host GPU with the same inputs.
 //!
@@ -200,8 +200,8 @@ TextureCube cubet : register(t8, space2);
             uint3 d : SV_DispatchThreadID, uint i : SV_GroupIndex)
 "#;
 
-/// Compute shaders, each `cs`, dispatched as 2Ã—2 groups of 8Ã—8 threads
-/// over a 16Ã—16 texture and a 256-dword buffer.
+/// Compute shaders, each `cs`, dispatched as 2×2 groups of 8×8 threads
+/// over a 16×16 texture and a 256-dword buffer.
 const CS_CASES: &[(&str, &str)] = &[
     (
         "ids and stores",
@@ -444,7 +444,7 @@ const CS_CASES: &[(&str, &str)] = &[
     ),
     // Cube sampling: the console computes face coordinates (`v_cube*`)
     // and samples the face; the host samples the direction rebuilt from
-    // them. Every face and texel: a major axis of Â±2 and the others at
+    // them. Every face and texel: a major axis of ±2 and the others at
     // texel centres, so both sides compute them exactly.
     (
         "cube sampling",
@@ -544,7 +544,7 @@ struct V { float4 pos : SV_Position; float4 col : COLOR0; float2 uv : TEXCOORD0;
 
 /// Mesh shaders, each `ms` (the console runs one thread per output lane, so
 /// groups of 32 run as 64 lanes there), with their group counts. Drawn
-/// with `mps` into 16Ã—16 targets. The 2020 compiler's containers do not
+/// with `mps` into 16×16 targets. The 2020 compiler's containers do not
 /// record the thread count, so cases reading the group id keep
 /// max(threads, vertices, primitives) at the lane count (see `emit`).
 const MS_CASES: &[(&str, u32, &str)] = &[
@@ -1042,7 +1042,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
 /// Where PC code and the console differ by design, the translation must
 /// give the console's results: float-to-int conversions saturate and give
 /// 0 for NaN (`v_cvt_i32/u32_f32`), the legacy multiply the compiler
-/// uses for `*` gives 0 for 0 Ã— NaN, `frac` never reaches 1.0 (it gives
+/// uses for `*` gives 0 for 0 × NaN, `frac` never reaches 1.0 (it gives
 /// the largest value below; some hosts' own `frac` gives 1.0), and sine
 /// and cosine take turns: the sine of a half turn and the cosine of a
 /// quarter turn are exactly +0 (the host's functions of the rounded angle

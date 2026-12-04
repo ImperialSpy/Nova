@@ -1,4 +1,4 @@
-﻿//! Experiments on a list's commands: the same list with something left out
+//! Experiments on a list's commands: the same list with something left out
 //! or put otherwise.
 
 use std::collections::{HashMap, HashSet};

@@ -1,4 +1,4 @@
-﻿//! The pool hooks' places in the title's executable (made by a script from the
+//! The pool hooks' places in the title's executable (made by a script from the
 //! executable; the analysis is in the module docs of `nvrt-gpu`'s `pool_hooks`).
 //!
 //! What is kept here is where each place is, how long the window compared there is, and what its
@@ -6,7 +6,7 @@
 //! the instruction recipes of the spans. The title's code is not in this file: `apply_pools`
 //! reads the bytes from the mapped image and patches a place only where they hash to what is
 //! recorded here, so another build of the title is refused. (The pool hooks themselves, which
-//! would use these places, are not part of this fork yet â€” see `heap_hooks::hooked_heap`.)
+//! would use these places, are not part of this fork yet — see `heap_hooks::hooked_heap`.)
 
 use super::{Insn, Note, Site, Tls};
 

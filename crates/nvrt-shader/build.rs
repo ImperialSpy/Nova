@@ -1,4 +1,4 @@
-﻿//! Fingerprint of the translator's own source, for the shader cache key
+//! Fingerprint of the translator's own source, for the shader cache key
 //! (`nvrt-gpu`'s `shader_cache`): a rebuilt executable whose translator did
 //! not change keeps its cached translations. Also lists every `NVRT_*`
 //! switch the translator reads, whose values join the key at run time.
@@ -59,7 +59,7 @@ fn main() {
             rest = &tail[end..];
         }
     }
-    println!("cargo:rustc-env=nvrt_SHADER_SOURCE_HASH={:016x}{:016x}", state[0], state[1]);
+    println!("cargo:rustc-env=NVRT_SHADER_SOURCE_HASH={:016x}{:016x}", state[0], state[1]);
     let joined: Vec<_> = switches.into_iter().collect();
-    println!("cargo:rustc-env=nvrt_SHADER_SWITCHES={}", joined.join(","));
+    println!("cargo:rustc-env=NVRT_SHADER_SWITCHES={}", joined.join(","));
 }

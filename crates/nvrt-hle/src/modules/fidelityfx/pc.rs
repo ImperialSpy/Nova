@@ -1,4 +1,4 @@
-﻿//! Host FidelityFX upscaling, adapted from upstream/Nova PR #2751
+//! Host FidelityFX upscaling, adapted from upstream/Nova PR #2751
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
 
 use super::*;

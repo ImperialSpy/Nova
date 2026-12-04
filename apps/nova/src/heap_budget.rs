@@ -1,4 +1,4 @@
-﻿//! Room for a full-size scene in the supported Series X retail image (the
+//! Room for a full-size scene in the supported Series X retail image (the
 //! game). With the scene drawn at the output's 3840x2160
 //! (`NVRT_DLSS_MODE=dlaa`, or `NVRT_NATIVE_4K=1`) the title stops a
 //! few seconds in at its out-of-memory break (+0x2219650): two of its memory

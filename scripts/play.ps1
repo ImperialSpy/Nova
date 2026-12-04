@@ -1,4 +1,4 @@
-﻿# Starts the title with the settings this fork is played with (README.md, "How to run it").
+# Starts the title with the settings this fork is played with (README.md, "How to run it").
 # It runs as the Series S, at 1280x720.
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
@@ -39,7 +39,7 @@ if (-not (Test-Path $Nova)) { Write-Host "No $Nova. Build it first (README.md)."
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are, and which card, stay: the launcher's KEPT,
 # apps\Nova\src\play.rs. Without NVRT_HOME here the files went to %LOCALAPPDATA%, #751.)
-$paths = 'NVRT_MENU_PAD', 'NVRT_HOME', 'NVRT_ADAPTER', 'NVRT_CONFIG', 'nvrt_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG'
+$paths = 'NVRT_MENU_PAD', 'NVRT_HOME', 'NVRT_ADAPTER', 'NVRT_CONFIG', 'NVRT_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG'
 Get-ChildItem Env:NVRT_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path

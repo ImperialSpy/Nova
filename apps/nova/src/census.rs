@@ -1,4 +1,4 @@
-﻿//! Which imports do titles need, and which do we cover?
+//! Which imports do titles need, and which do we cover?
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};

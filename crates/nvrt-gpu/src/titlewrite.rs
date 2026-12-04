@@ -1,4 +1,4 @@
-﻿//! The title's writes into guarded view memory that do not go through a
+//! The title's writes into guarded view memory that do not go through a
 //! fault that opens the block (`crate::watch`): its bytes are put in through
 //! our own view of the same pages (`crate::inplace`), which no guard covers,
 //! and the block is told as written (`crate::watch::put_beside`). The block

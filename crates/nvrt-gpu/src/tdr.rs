@@ -1,4 +1,4 @@
-﻿//! Windows' timeout detection and recovery (TDR) for the host GPU, read once
+//! Windows' timeout detection and recovery (TDR) for the host GPU, read once
 //! when the host device is made (#1054).
 //!
 //! With `TdrLevel` 0 a GPU that stops answering is never reset: a slow or

@@ -1,4 +1,4 @@
-﻿use super::{
+use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
 };
 
-/// Whether `vk` names a mouse button (`Mouse1`â€¦`Mouse5` are the Windows
+/// Whether `vk` names a mouse button (`Mouse1`…`Mouse5` are the Windows
 /// virtual-key codes 1, 2, 4, 5 and 6).
 fn is_mouse_button(vk: u8) -> bool {
     matches!(vk, 1..=6)

@@ -1,4 +1,4 @@
-﻿# Fetches MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT-licensed mod, about 5 MB) into
+# Fetches MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT-licensed mod, about 5 MB) into
 # %LOCALAPPDATA%\Nova\mfg-unlocker (NVRT_HOME\mfg-unlocker when NVRT_HOME is set, where nova.exe
 # looks), or the folder -To names. It lets DLSS Frame Generation run on GeForce
 # RTX 20 and 30 cards, which NVIDIA does not support. nova.exe loads it only with the F1 menu's MFG UNLOCKER

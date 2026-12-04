@@ -1,4 +1,4 @@
-﻿//! Overrides of shared Windows APIs whose console meaning differs.
+//! Overrides of shared Windows APIs whose console meaning differs.
 //!
 //! Only the differences live here; everything else passes through to the
 //! host (see `HostPolicy`).
@@ -1851,7 +1851,7 @@ mod tests {
         use windows_sys::Win32::Globalization::{
             CP_ACP, GetACP, MultiByteToWideChar, WideCharToMultiByte,
         };
-        let line = command_line(r"C:\nova.exe", &["-name=ZoÃ«".into(), "æ—¥æœ¬".into()]);
+        let line = command_line(r"C:\nova.exe", &["-name=Zoë".into(), "日本".into()]);
         let wide = w(&line);
         let narrow = host::ansi(&wide);
         let (mut expected, mut defaulted) = (vec![0u8; 256], 0);

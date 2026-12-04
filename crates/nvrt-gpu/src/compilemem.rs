@@ -1,4 +1,4 @@
-﻿//! What the driver's shader compiler takes while the title loads, and the
+//! What the driver's shader compiler takes while the title loads, and the
 //! number of compiles allowed at once, which follows from it.
 //!
 //! It sits on the make path (`pipeline::make`, `pipeline::library`) and reads

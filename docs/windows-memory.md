@@ -1,4 +1,4 @@
-﻿# Windows memory troubleshooting
+# Windows memory troubleshooting
 
 If the menu works and the game closes during the first scene load, check
 Windows' **Committed** counter in Task Manager under **Performance > Memory**.

@@ -1,4 +1,4 @@
-﻿//! Console wave64 programs on a card of 32-lane waves: the meetings of a
+//! Console wave64 programs on a card of 32-lane waves: the meetings of a
 //! console wave's two halves that ran out (`nvrt_shader`'s
 //! `emit/lower/pair.rs`).
 //!

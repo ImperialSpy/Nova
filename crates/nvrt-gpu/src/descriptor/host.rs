@@ -1,4 +1,4 @@
-﻿//! Host descriptor heaps behind the title's shader-visible heaps (decision
+//! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). Translated shaders index the heaps directly at the
 //! title's descriptor positions, so each host heap keeps the title heap's
 //! order: slot `i` is made from what the title wrote at slot `i`, when it
@@ -8122,7 +8122,7 @@ mod tests {
     }
 
     /// The table of the first review, plus the counterexample it found: 100
-    /// bytes of buffer, an offset of 112 â€” the clamp this replaced viewed bytes
+    /// bytes of buffer, an offset of 112 — the clamp this replaced viewed bytes
     /// 96 to 99, which the request had asked nothing about.
     #[test]
     fn the_range_stays_inside_the_buffer() {

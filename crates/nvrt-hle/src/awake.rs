@@ -1,4 +1,4 @@
-﻿//! Keeps the host's screen on while the title runs.
+//! Keeps the host's screen on while the title runs.
 //!
 //! A pad is not a keyboard or a mouse: the title's input arrives through
 //! GameInput's synthetic pad, and the system's own activity timer never sees

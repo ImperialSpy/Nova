@@ -1,10 +1,10 @@
-﻿# Repository Guidelines
+# Repository Guidelines
 
 ## Project Overview
 
 Nova runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream Nova (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
 
-Rule #1, before anything else: **nothing from the game is ever committed** â€” no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `nvrt_core::ensure_outside_repo`.
+Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `nvrt_core::ensure_outside_repo`.
 
 ## Issues and pull requests
 
@@ -76,24 +76,24 @@ Every issue and pull request must carry accurate labels: one type label and ever
 ## Architecture & Data Flow
 
 ```
-game executable â”€â–º nvrt-loader â”€â”€â–º title code runs natively (x86-64)
-                   prepare/map/bind        â”‚ imports
-                                           â–¼
-                                      nvrt-hle â”€â”€â–º host Windows DLLs (HostPolicy)
-                                           â”‚ D3D12.X
-                                           â–¼
-                                      nvrt-gpu â”€â”€â–º host D3D12 (+ Streamline/DLSS, FSR 3)
-                                           â”‚ shader bytes at pipeline creation
-                                           â–¼
-                                      nvrt-shader â—„â”€â–º cache_dir (content-addressed)
+game executable ─► nvrt-loader ──► title code runs natively (x86-64)
+                   prepare/map/bind        │ imports
+                                           ▼
+                                      nvrt-hle ──► host Windows DLLs (HostPolicy)
+                                           │ D3D12.X
+                                           ▼
+                                      nvrt-gpu ──► host D3D12 (+ Streamline/DLSS, FSR 3)
+                                           │ shader bytes at pipeline creation
+                                           ▼
+                                      nvrt-shader ◄─► cache_dir (content-addressed)
 ```
 
-- `nova run --execute` (`apps/Nova/src/run.rs:106`): CPU check â†’ `Config::load` â†’ `streamline::Asked::from_env` â†’ `nvrt_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) â†’ `load` (map via `LoadLibraryExW`) â†’ `bind_imports` â†’ `write_sites::apply_asked` â†’ crash reporter â†’ `spawn_main`.
-- **Import resolution order** (`docs/architecture.md`, "Import resolution"): our `nvrt-hle` registry wins â†’ host DLL if `HostPolicy` allows it â†’ a DLL the title ships â†’ generated stub (`--unimplemented trap` breaks and aborts, `zero` logs once and returns 0).
+- `nova run --execute` (`apps/Nova/src/run.rs:106`): CPU check → `Config::load` → `streamline::Asked::from_env` → `nvrt_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) → `load` (map via `LoadLibraryExW`) → `bind_imports` → `write_sites::apply_asked` → crash reporter → `spawn_main`.
+- **Import resolution order** (`docs/architecture.md`, "Import resolution"): our `nvrt-hle` registry wins → host DLL if `HostPolicy` allows it → a DLL the title ships → generated stub (`--unimplemented trap` breaks and aborts, `zero` logs once and returns 0).
 - **Console objects are not COM objects.** A "pointer" the title holds is a Rust struct whose first field is a `Table<N>` of raw `extern "system"` fn pointers; `QueryInterface` goes through `object::answer` (`crates/nvrt-gpu/src/object.rs`). Layouts are `repr(C)` with `const _: () = assert!(size_of::<T>() == N)` checks, and fields the title's inlined code reads stay zero on purpose (`List::put`, `List::reserved`: "all zero, so every inline check fails").
-- **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md:24-26`). `pipeline.rs` hashes the container (blake3) â†’ `shader_cache` â†’ `nvrt_shader::emit::translate`. Offline `nova translate`/`warm` only pre-fill the same cache.
-- Shader stages: `Container::parse` â†’ `native_programs` (XDAT/XBCH/FSSM, zlib) â†’ `gfx10::decode` â†’ `ir::build` (SSA) â†’ `structure` (removes EXEC: lane masks become per-lane booleans) â†’ `resource::track` (descriptor â†’ root parameter) â†’ `io::raise` â†’ `emit::lower` â†’ DXIL container + optional `dxil.dll` validation.
-- Present path (`crates/nvrt-gpu/src/host.rs:10219`): `present_planes` â†’ swap chain (FSR-3 / Streamline proxy / plain) â†’ Series-S two-plane compose â†’ `streamline::present_*` â†’ F3 panel and F1 menu drawn onto the back buffer.
+- **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md:24-26`). `pipeline.rs` hashes the container (blake3) → `shader_cache` → `nvrt_shader::emit::translate`. Offline `nova translate`/`warm` only pre-fill the same cache.
+- Shader stages: `Container::parse` → `native_programs` (XDAT/XBCH/FSSM, zlib) → `gfx10::decode` → `ir::build` (SSA) → `structure` (removes EXEC: lane masks become per-lane booleans) → `resource::track` (descriptor → root parameter) → `io::raise` → `emit::lower` → DXIL container + optional `dxil.dll` validation.
+- Present path (`crates/nvrt-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
 
 ## Key Directories
 
@@ -105,8 +105,8 @@ game executable â”€â–º nvrt-loader â”€â”€â–º title code r
 | `crates/nvrt-loader` | prepare/map/bind/start the title; TLS redirect, threads, crash reporter, Zen 2-only instruction emulation |
 | `crates/nvrt-hle` | console API surface, one module per DLL under `src/modules/` |
 | `crates/nvrt-gpu` | 117K lines, the bulk: object model + command path, and `host*`/`streamline*`/`replay*` runtime |
-| `crates/nvrt-shader` | 51K lines: GFX10 â†’ PC DXIL translator |
-| `crates/nvrt-formats` | texture layouts, BCPack, XMA â€” **zero dependencies**, platform-level |
+| `crates/nvrt-shader` | 51K lines: GFX10 → PC DXIL translator |
+| `crates/nvrt-formats` | texture layouts, BCPack, XMA — **zero dependencies**, platform-level |
 | `crates/nvrt-pipeline` | `Converter` trait + content-addressed `Cache` |
 | `crates/nvrt-game` | the only title-specific crate (build identities, SGD5) |
 | `xtask`, `.githooks` | asset policy, git hooks |
@@ -134,13 +134,13 @@ Running a title: `nova run <exe> --console series-s|series-x --execute`, or the 
 ## Code Conventions & Common Patterns
 
 - **Module docs explain *why*, with evidence.** 231 of 238 tracked `.rs` files open with a `//!` essay citing measured runs, dates, hardware, issue numbers and upstream commits (`(Nova upstream 0b35b7f)`, `(From fxceless/Nova-fork c36971b2.)`). Keep that voice; `shortcut:` tags (170 in-tree) mark deliberate simplifications. Spelling leans British in prose (`colour` 186 vs `color` 132 occurrences, the latter mostly in API identifiers like `Target::Color`).
-- **Errors by layer.** Binaries and the pipeline use `anyhow::Result` with `.with_context(|| format!("reading {}", path.display()))`; leaf crates define `thiserror` enums (`PeError`, `PolicyError`, `ShaderError::{NotDxbc, Malformed, Isa, Unsupported}`); HLE and GPU code facing the title return **`HRESULT` `i32`** (`S_OK`, `E_NOTIMPL`) and otherwise `tracing::warn!` and degrade. A fatal GPU loss goes through `host::fail` â†’ `tracing::error!` â†’ `abort()` or the hook given to `on_failure`. Do not `unwrap()` on a title thread; poisoned mutexes are recovered with `.unwrap_or_else(|e| e.into_inner())` (620 uses in `nvrt-gpu`).
+- **Errors by layer.** Binaries and the pipeline use `anyhow::Result` with `.with_context(|| format!("reading {}", path.display()))`; leaf crates define `thiserror` enums (`PeError`, `PolicyError`, `ShaderError::{NotDxbc, Malformed, Isa, Unsupported}`); HLE and GPU code facing the title return **`HRESULT` `i32`** (`S_OK`, `E_NOTIMPL`) and otherwise `tracing::warn!` and degrade. A fatal GPU loss goes through `host::fail` → `tracing::error!` → `abort()` or the hook given to `on_failure`. Do not `unwrap()` on a title thread; poisoned mutexes are recovered with `.unwrap_or_else(|e| e.into_inner())` (620 uses in `nvrt-gpu`).
 - **Logging** is `tracing` only (`info!`/`warn!`/`debug!` with structured fields such as `hr = format_args!("{:#010x}", hr)`); title output goes to `target: "title"`. `nvrt_core::logging::init` reads `NVRT_LOG`, falling back to `RUST_LOG`; the level is capped at INFO unless the `diagnostics` feature is on (`crates/nvrt-core/src/logging.rs:16-28`).
 - **Env switches are the configuration system.** 482 distinct `NVRT_*` names exist (`grep -rhoE 'NVRT_[A-Z0-9_]+' crates apps --include='*.rs' | sort -u | wc -l`), 389 in `nvrt-gpu` alone; there is no central registry, only the F1 menu's curated `ITEMS` (`crates/nvrt-gpu/src/host/menu.rs`) and the table in `docs/dlss.md`. Read them through the established helpers, never ad hoc: `toggled!("NVRT_X")` = on unless the value is exactly `"0"`; `asked_for!("NVRT_X")` = on only when `"1"` (`crates/nvrt-gpu/src/switch.rs:5-69`). Values are cached in a `OnceLock` and read **once**, so a knob cannot change mid-run except via `NVRT_AB` or the two `live: true` menu items.
 - **No async runtime anywhere.** `std::thread::Builder` with named threads (`Nova-relay`, `Nova-window`, `Nova-heap-sync`, `nvrt-pipelines-{i}`, `Nova-list-{i}`), `Mutex`/`Condvar`/`mpsc`/`OnceLock`/atomics. Async-shaped console APIs are implemented on top of threads: `xasync::pending_with` spawns a thread and completes the `XOVERLAPPED` call it began.
 - **No dependency injection**: crates call each other directly (`crates/nvrt-hle/src/modules/d3d12x.rs` does `use nvrt_gpu::device;` and calls `device::create`), and process-wide state lives in `static` `OnceLock`/`Mutex`/`RwLock` (`DEVICE`, `RETIRED`, `SHADER_HEAPS`).
-- **Unsafe is pervasive and documented**: 2444 `// SAFETY:` comments for ~2461 `unsafe` blocks. `unsafe_op_in_unsafe_fn` and `unused_must_use` are **denied** workspace-wide; `undocumented_unsafe_blocks` is allowed because, as `Cargo.toml` records, eleven blocks in the fork's newer GPU code still lack a comment â€” do not add a twelfth.
-- **Naming**: crates `Nova-*`, files single-word snake_case (`descriptor.rs`, `copystat.rs`); a module with children is either `foo.rs` + `foo/` (`host`, `pipeline`, `streamline`) or `foo/mod.rs` (`replay`, `emit`, `gfx10`, `hle`'s `modules`) â€” follow the directory you are in; `extern "system"` for Win32-shaped functions and `extern "C"` for CRT ones (`__p___argc`); `SCREAMING_CASE` consts; test functions as snake_case sentences without a `test_` prefix (`loads_binds_and_calls_probe`, `rejects_paths_inside_this_repo`).
+- **Unsafe is pervasive and documented**: 2444 `// SAFETY:` comments for ~2461 `unsafe` blocks. `unsafe_op_in_unsafe_fn` and `unused_must_use` are **denied** workspace-wide; `undocumented_unsafe_blocks` is allowed because, as `Cargo.toml` records, eleven blocks in the fork's newer GPU code still lack a comment — do not add a twelfth.
+- **Naming**: crates `Nova-*`, files single-word snake_case (`descriptor.rs`, `copystat.rs`); a module with children is either `foo.rs` + `foo/` (`host`, `pipeline`, `streamline`) or `foo/mod.rs` (`replay`, `emit`, `gfx10`, `hle`'s `modules`) — follow the directory you are in; `extern "system"` for Win32-shaped functions and `extern "C"` for CRT ones (`__p___argc`); `SCREAMING_CASE` consts; test functions as snake_case sentences without a `test_` prefix (`loads_binds_and_calls_probe`, `rejects_paths_inside_this_repo`).
 - **Adding a console import** (`crates/nvrt-hle/src/modules/mod.rs:3-5`): write a `pub extern "system" fn` named exactly like the import, then list it with `hle_export!(Name)` in that module's `exports` in its `module()` function; `HleModule::serves` matches DLL names, with a trailing `*` as a prefix (API sets), and ordinals resolve as `"#42"`. A new module also needs its `pub mod` line and a place in `all()`. `nova census` lists what is still missing; registering nothing is what makes an import fall through to the host, a title DLL, or a stub.
 
 ## Important Files
@@ -148,7 +148,7 @@ Running a title: `nova run <exe> --console series-s|series-x --execute`, or the 
 | File | Why it matters |
 |---|---|
 | `docs/architecture.md` | the authoritative 99-line overview; read it before any cross-crate change |
-| `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo â€” the policy source is the authority |
+| `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
 | `apps/Nova/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
 | `crates/nvrt-core/src/config.rs` | `Config::load`: env > `Nova.toml` (`NVRT_CONFIG`) > defaults |
 | `crates/nvrt-gpu/src/switch.rs` | `toggled!`/`asked_for!`, the only correct way to read a switch |
@@ -159,11 +159,11 @@ Running a title: `nova run <exe> --console series-s|series-x --execute`, or the 
 
 ## Runtime/Tooling Preferences
 
-- **Rust, pinned.** `rust-toolchain.toml` pins `1.98.1` with target `x86_64-pc-windows-msvc` and components rustfmt + clippy; `rust-version = 1.88` is the declared MSRV. Workspace `resolver = "3"`, `edition = "2024"` â€” 2024 syntax is in use (`#[unsafe(no_mangle)]`, `unsafe extern`, let-chains).
+- **Rust, pinned.** `rust-toolchain.toml` pins `1.98.1` with target `x86_64-pc-windows-msvc` and components rustfmt + clippy; `rust-version = 1.88` is the declared MSRV. Workspace `resolver = "3"`, `edition = "2024"` — 2024 syntax is in use (`#[unsafe(no_mangle)]`, `unsafe extern`, let-chains).
 - **Windows-only in practice.** Nothing fails to compile elsewhere (there is no `compile_error!`), but `cfg(not(windows))` paths are stubs and CI only runs `windows-latest`. Never claim Linux support from green CI; `docs/linux-proton.md` covers cross-building with `cargo xwin` plus Proton.
 - **Cargo only; `--locked` everywhere.** Commit `Cargo.lock` with any dependency change. Note that the lockfile is hashed into `NVRT_TRANSLATOR` (`crates/nvrt-gpu/build.rs:24-28`), so churning it invalidates every user's shader cache.
 - **`cargo xtask` is the repo tool** (`.cargo/config.toml` aliases it to `run --quiet --package xtask --`).
-- **Vendor SDKs are never in the tree.** `Get-NVIDIA-DLSS.cmd` (Streamline, `nvngx_dlss.dll`, `sl.interposer.dll` â†’ `nvidia-sdk\`), `Get-AMD-FSR.cmd` (FidelityFX â†’ `amd-sdk\`) and `nova get-d3d12` (Agility SDK â†’ `D3D12\` beside the exe) fetch them at run time. They are not needed to build.
+- **Vendor SDKs are never in the tree.** `Get-NVIDIA-DLSS.cmd` (Streamline, `nvngx_dlss.dll`, `sl.interposer.dll` → `nvidia-sdk\`), `Get-AMD-FSR.cmd` (FidelityFX → `amd-sdk\`) and `nova get-d3d12` (Agility SDK → `D3D12\` beside the exe) fetch them at run time. They are not needed to build.
 - **Line endings**: `*.ps1` and `*.cmd` are CRLF, everything else LF (`.gitattributes`).
 
 ## Testing & QA
@@ -172,5 +172,5 @@ Running a title: `nova run <exe> --console series-s|series-x --execute`, or the 
 - Integration tests: `crates/nvrt-loader/tests/{load_probe,title_dlls}.rs`, `crates/nvrt-hle/tests/no_dll_planting.rs`, `crates/nvrt-gpu/tests/replay{,_big}.rs`, `apps/Nova/tests/census.rs`. `load_probe` builds `tests/fixtures/hle-probe` (a `cdylib` standalone crate, excluded from the workspace) by shelling out to `$CARGO` with its own `--target-dir`, because the outer cargo holds the lock on the main one.
 - **The suite must pass on a bare runner**: no game data, no GPU, no fixtures. Tests that need real files take paths from env vars and return early when unset; tests needing the adapter return early when `host()` is `None`, WARP ones when `WarpHarness::new()` is `None`. Never add a test that needs a title, and never commit reference data: a golden-style test pins its `(len, hash)` pairs in source (`crates/nvrt-shader/src/emit/bitcode.rs:1248-1257`).
 - `#[ignore]` means "needs a rig", and the reason is the runbook: `#[ignore = "benchmark"]`, `#[ignore = "a measurement, not a check"]`, `#[ignore = "wants NVRT_RELAY=2 NVRT_RELAY_COPY=1 and a process of its own"]`. Run them as `cargo test --release -p <crate> <name> -- --ignored --nocapture`. The only `[[bench]]` target is `cargo bench -p nvrt-shader` (`guard_runs`, `harness = false`, not run by CI).
-- **Coverage trap**: `cargo test --workspace` never compiles `crates/nvrt-gpu/tests/replay*.rs` â€” they are `#![cfg(all(windows, feature = "diagnostics"))]`, and CI only type-checks them in the `--all-features` clippy step. Use `cargo test -p nvrt-gpu --features diagnostics` when touching replay.
+- **Coverage trap**: `cargo test --workspace` never compiles `crates/nvrt-gpu/tests/replay*.rs` — they are `#![cfg(all(windows, feature = "diagnostics"))]`, and CI only type-checks them in the `--all-features` clippy step. Use `cargo test -p nvrt-gpu --features diagnostics` when touching replay.
 - Before committing, assume `cargo xtask policy --staged` will run: a new `.bin`, `.png`, `.log` or any file over 640 KiB is refused, as is any long hex/base64 run. Allowed extensions are listed in `xtask/src/policy.rs:17-19`; the single exception in the tree is `crates/nvrt-formats/src/bcpack-tables.bin`, and `docs/asset-policy.md` says nothing else of that kind is accepted. A violation that lands needs a history rewrite, not a follow-up commit.

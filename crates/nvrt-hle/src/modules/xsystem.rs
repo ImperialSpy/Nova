@@ -1,4 +1,4 @@
-﻿//! XSystem: the console's identity and sandbox, and how analytics describe
+//! XSystem: the console's identity and sandbox, and how analytics describe
 //! the device. Fixed values: one offline retail console, the model the user
 //! chose ([`nvrt_gpu::console`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]

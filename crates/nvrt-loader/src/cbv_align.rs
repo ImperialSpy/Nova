@@ -1,4 +1,4 @@
-﻿//! The title's constant buffers in its transient pool at 256 bytes
+//! The title's constant buffers in its transient pool at 256 bytes
 //! (`NVRT_CBV_ALIGN=1`, off by default; build b99f876b only).
 //!
 //! The console places constant buffers at 16 bytes

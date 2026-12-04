@@ -1,4 +1,4 @@
-﻿# Asset policy (rule #1)
+# Asset policy (rule #1)
 
 **Nothing from the game is ever stored in this repository.** Everything is
 built on the user's machine from files the user supplies. The same applies

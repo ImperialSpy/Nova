@@ -1,4 +1,4 @@
-﻿//! A memory bench for the GPU side, without the game: synthetic frames go
+//! A memory bench for the GPU side, without the game: synthetic frames go
 //! through the title's own calls, and what each class of the layer holds is
 //! read after a warm-up and at the end, with the process's private bytes and
 //! the card's memory as the system counts it. It is to memory changes what

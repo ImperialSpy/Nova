@@ -1,4 +1,4 @@
-﻿//! Two-level 64-bit bitmap allocator for a host descriptor heap's dynamic slots.
+//! Two-level 64-bit bitmap allocator for a host descriptor heap's dynamic slots.
 //!
 //! Replaces linear `Vec<bool>` scanning with:
 //! - Level 0 (`bits`): 1 bit per slot (`1` = taken, `0` = free). Padding bits

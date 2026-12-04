@@ -1,4 +1,4 @@
-﻿//! Diagnostics (`NVRT_UPCOPY_CHECK=1`; off by default): whether what goes
+//! Diagnostics (`NVRT_UPCOPY_CHECK=1`; off by default): whether what goes
 //! up to a copy in the card's memory is older than what the card holds.
 //!
 //! What every send up rests on: outside ranges shaders may be writing, and

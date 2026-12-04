@@ -1,4 +1,4 @@
-﻿//! Diagnostics (`NVRT_IMAGE_WATCH`; off by default): words of the title's
+//! Diagnostics (`NVRT_IMAGE_WATCH`; off by default): words of the title's
 //! image, logged once a second, for what a launch's own counters say (how
 //! much of its streaming memory it uses, whether an allocation failed) where
 //! two launches end up with different pictures.

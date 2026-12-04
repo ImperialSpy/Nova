@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "nvrt-core"
 description = "Shared plumbing: configuration, paths, the asset-policy guard, logging."
 version.workspace = true

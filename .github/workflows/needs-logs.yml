@@ -1,4 +1,4 @@
-﻿# Asks for the logs when a new issue has none: no attached file and no pasted log lines.
+# Asks for the logs when a new issue has none: no attached file and no pasted log lines.
 # Takes the label off once the issue's author adds them, in the issue or in a comment. Run it by
 # hand to check every open issue that has the label.
 name: needs-logs

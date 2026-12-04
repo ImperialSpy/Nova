@@ -1,4 +1,4 @@
-﻿# Linux and Proton (experimental)
+# Linux and Proton (experimental)
 
 Notes from first runs on one Linux PC on 2026-11-27. Windows remains what the
 project is written for. These runs were short and do **not** show that the

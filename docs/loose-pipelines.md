@@ -1,4 +1,4 @@
-﻿# Pipelines the title hands over in loose parts (device methods 0x1c8 and 0x218)
+# Pipelines the title hands over in loose parts (device methods 0x1c8 and 0x218)
 
 The title calls two console device methods as `(this, description, iid, out)` and
 asks for an `ID3D12PipelineState`. Nova answers `E_NOTIMPL` to both. For 0x218

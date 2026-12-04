@@ -1,4 +1,4 @@
-﻿//! The offline batch: every shader found goes through the translator, and
+//! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
 use std::any::Any;
@@ -71,7 +71,7 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
-    /// Reason â†’ programs stopped by it, and the first one.
+    /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
@@ -185,7 +185,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     // Resolve and validate the optional dump directory once. Doing this inside
     // every worker iteration performs an environment lookup and repository
     // policy check for every shader.
-    let shader_save = std::env::var_os("nvrt_SHADER_SAVE").and_then(|dir| {
+    let shader_save = std::env::var_os("NVRT_SHADER_SAVE").and_then(|dir| {
         let path = PathBuf::from(dir);
         nvrt_core::ensure_outside_repo(&path).ok().map(|_| path)
     });
@@ -221,7 +221,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
                                 continue;
                             }
-                            // `nvrt_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+                            // `NVRT_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
                             // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
                             if let Some(dir) = shader_save.as_deref() {
                                 let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
@@ -824,7 +824,7 @@ fn translate_programs(
     }
 }
 
-/// `nvrt_SHADER_CENSUS=<file>`: one line per emitted program, appended:
+/// `NVRT_SHADER_CENSUS=<file>`: one line per emitted program, appended:
 /// its label, the console program's instructions by encoding class (a
 /// static count of the whole program, not of one thread's path), and the
 /// host module's instructions by kind (`emit::census::KINDS`).
@@ -833,7 +833,7 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     use nvrt_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("nvrt_SHADER_CENSUS")?;
+        let path = std::env::var_os("NVRT_SHADER_CENSUS")?;
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
         Some(Mutex::new(file))
     }) else {

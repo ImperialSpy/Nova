@@ -1,4 +1,4 @@
-﻿//! A mesh pipeline is never left bound behind its own draws on an Intel
+//! A mesh pipeline is never left bound behind its own draws on an Intel
 //! card. The Arc B580 hung (`DXGI_ERROR_DEVICE_HUNG`, now and then a page
 //! fault at a small address) on the first big frame of the world whenever a
 //! mesh pipeline stayed bound on a list while copies, clears, dispatches or

@@ -1,4 +1,4 @@
-﻿//! Screenshots the title asks for (`XAppCaptureTakeScreenshot`, in
+//! Screenshots the title asks for (`XAppCaptureTakeScreenshot`, in
 //! `nvrt_hle`): the next frame the host presents is copied into a
 //! read-back buffer on its present list, which then runs at once, and its
 //! rows are saved as a PNG at the path asked for, on a thread of their own.

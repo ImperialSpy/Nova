@@ -1,4 +1,4 @@
-﻿//! A book of the title's write faults on guarded view memory
+//! A book of the title's write faults on guarded view memory
 //! (`NVRT_FAULT_BOOK=<file>`; builds with diagnostics): which block, when
 //! in the frame, what it waited for, and what else happened to the block
 //! (taken by a refresh, asked about), for 40 frames from each of the times

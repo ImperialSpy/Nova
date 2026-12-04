@@ -1,4 +1,4 @@
-﻿# Tests for scripts\play-rig.ps1 and scripts\watch-rig.ps1, run as a user would run them (separate processes),
+# Tests for scripts\play-rig.ps1 and scripts\watch-rig.ps1, run as a user would run them (separate processes),
 # in a folder of their own: NVRT_HOME points there, so nothing of a real setup is read or changed. A stand-in
 # nova.exe (compiled here) plays the game's part; no game files are used.
 #

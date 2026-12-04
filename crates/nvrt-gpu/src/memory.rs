@@ -1,4 +1,4 @@
-﻿//! Title memory by address, for translated shaders that read and write
+//! Title memory by address, for translated shaders that read and write
 //! through raw 40-bit addresses (`nvrt_shader::emit::SLOT_MEMORY`: the
 //! console's ray-tracing structure builder and the programs that walk its
 //! structures; the structures themselves lie in plain title memory, in no

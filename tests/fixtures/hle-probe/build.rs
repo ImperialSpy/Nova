@@ -1,4 +1,4 @@
-﻿fn main() {
-    println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:Nova-probe-delayed.dll");
+fn main() {
+    println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:nova-probe-delayed.dll");
     println!("cargo:rustc-link-lib=delayimp");
 }

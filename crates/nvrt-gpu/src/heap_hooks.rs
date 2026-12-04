@@ -1,4 +1,4 @@
-﻿//! Descriptor heap hooks (`NVRT_HEAP_HOOKS=1`; off unless asked for): the
+//! Descriptor heap hooks (`NVRT_HEAP_HOOKS=1`; off unless asked for): the
 //! title's view heap is not looked at page by page for what changed; what
 //! writes it says which slots it wrote.
 //!

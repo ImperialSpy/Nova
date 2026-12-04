@@ -1,4 +1,4 @@
-﻿//! The title's buffer copies, done on the card at their place in the list
+//! The title's buffer copies, done on the card at their place in the list
 //! (`NVRT_COPIES_IN_PLACE`, on by default; `0`: all at submission, on the
 //! CPU, as before).
 //!

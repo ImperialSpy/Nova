@@ -1,24 +1,24 @@
-﻿# Architecture
+# Architecture
 
 ```
  user's files (outside repo)             Nova
- â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€             â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
- game assets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–º nvrt-pipeline + nvrt-game
+ ───────────────────────────             ─────────────────────────────────────────
+ game assets ──────────────────────────► nvrt-pipeline + nvrt-game
                                          (nvrt-formats, nvrt-shader)
-                                                    â”‚
-                                                    â–¼
+                                                    │
+                                                    ▼
                                          cache_dir: converted data
-                                                    â”‚
- game executable â”€â–º nvrt-loader â”€â”€â”€â”€â–º title code (native x86-64)
-                    prepare, map, bind      â”‚ imports
-                                            â–¼
-                                         nvrt-hle â”€â”€ host Windows (shared APIs)
-                                            â”‚ D3D12.X
-                                            â–¼
-                                         nvrt-gpu â”€â–º host D3D12
-                                            â”‚ shaders at pipeline creation
-                                            â–¼
-                                         nvrt-shader â—„â”€â–º cache_dir
+                                                    │
+ game executable ─► nvrt-loader ────► title code (native x86-64)
+                    prepare, map, bind      │ imports
+                                            ▼
+                                         nvrt-hle ── host Windows (shared APIs)
+                                            │ D3D12.X
+                                            ▼
+                                         nvrt-gpu ─► host D3D12
+                                            │ shaders at pipeline creation
+                                            ▼
+                                         nvrt-shader ◄─► cache_dir
 ```
 
 Shaders are translated when the title creates a pipeline, from the bytes it
@@ -33,8 +33,8 @@ Converting them ahead of time from files is only a warm-up.
 | `nvrt-pe` | read-only PE32+ and import-library analysis |
 | `nvrt-loader` | prepare, map, bind, inline call/entry hooks (`callhook`), and start the title image |
 | `nvrt-hle` | console API implementations, host pass-through policy, and native mouse/map/menu input hooks (`mousehook`, `gameinput`) |
-| `nvrt-gpu` | D3D12.X objects, command lists and GPU memory â†’ host D3D12 |
-| `nvrt-shader` | Xbox shader containers â†’ host shaders |
+| `nvrt-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
+| `nvrt-shader` | Xbox shader containers → host shaders |
 | `nvrt-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `nvrt-pipeline` | converter trait, content-addressed cache |
 | `nvrt-game` | the title-specific formats, build identities, hooks |

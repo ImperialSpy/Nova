@@ -1,4 +1,4 @@
-﻿# Deterministic DLSS SR check
+# Deterministic DLSS SR check
 
 `nova upscaler-check --validate --output 1920x1080` runs an original
 synthetic fixture without title files. Set `NVRT_STREAMLINE_DIR` to an
@@ -73,7 +73,7 @@ RTX 5090 (driver 621.24), Ryzen 9 9950X3D, Streamline 2.14.16 / NGX 310.9.16
   Their synchronized host p50/p95 milliseconds were 0.585/0.832, 0.537/0.617
   and 0.545/0.608. These nine-sample measurements are not comparative FPS claims.
 - The 15-case matrix's p50 values ranged from 0.484 to 1.108 ms. Initialization
-  was about 9.9â€“10.0 seconds; first evaluation/model startup is reported separately
+  was about 9.9–10.0 seconds; first evaluation/model startup is reported separately
   and excluded from those p50s. This change amortizes setup within the probe; it
   does not claim to accelerate NVIDIA's initialization or application rendering.
 - `cargo test -p nvrt-gpu --lib --locked streamline:: -- --test-threads=1`:
