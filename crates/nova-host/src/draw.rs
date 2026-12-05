@@ -95,14 +95,17 @@ pub struct Root {
     table_reloc: [(u64, u32, Option<u32>); SLOTS],
     /// Per-list cache of `(handle, max_span, prepped_textures)` so unchanged root tables skip `prepare_table`.
     table_prepped: [(u64, u32, bool); SLOTS],
-    /// 64-entry per-list ring cache of recently relocated `(handle, max_span, relocated_slot)` so alternating
-    /// between material/light tables on the same slot reuses the `dyn_ring` copy in ~5 ns!
-    recent_reloc: [(u64, u32, u32); 64],
+    /// 128-entry 2-way set-associative per-list cache of recently relocated `(handle, max_span, relocated_slot)` so
+    /// alternating between material/light tables on the same slot reuses the `dyn_ring` copy in ~2 ns (1 cache line).
+    recent_reloc: [(u64, u32, u32); 128],
     recent_next: usize,
-    /// 64-entry per-list ring cache of recently prepared `(handle, max_span, prepped_textures)` so alternating
-    /// between material/object tables on the same root slot skips redundant `prepare_table` calls in ~5 ns!
-    recent_prepped: [(u64, u32, bool); 64],
+    /// 128-entry 2-way set-associative per-list cache of recently prepared `(handle, max_span, prepped_textures)` so
+    /// alternating between material/object tables on the same root slot skips redundant `prepare_table` calls in ~2 ns.
+    recent_prepped: [(u64, u32, bool); 128],
     recent_prepped_next: usize,
+    /// True if any entry in `table_prepped` or `recent_prepped` has `want_tex == true`, so `clear_prepped()` skips
+    /// scanning all 192 entries when no texture-bearing table was cached since the last invalidation.
+    has_prepped_tex: bool,
 }
 
 impl Default for Root {
@@ -114,25 +117,35 @@ impl Default for Root {
             constants: Box::new([[0; 64]; SLOTS]),
             table_reloc: [(0, 0, None); SLOTS],
             table_prepped: [(0, 0, false); SLOTS],
-            recent_reloc: [(0, 0, 0); 64],
+            recent_reloc: [(0, 0, 0); 128],
             recent_next: 0,
-            recent_prepped: [(0, 0, false); 64],
+            recent_prepped: [(0, 0, false); 128],
             recent_prepped_next: 0,
+            has_prepped_tex: false,
         }
     }
 }
 
 impl Root {
+    #[inline]
+    fn recent_set(handle: u64) -> usize {
+        ((((handle >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize) << 1
+    }
+
     fn clear_table_cache(&mut self) {
         self.table_reloc = [(0, 0, None); SLOTS];
         self.table_prepped = [(0, 0, false); SLOTS];
-        self.recent_reloc = [(0, 0, 0); 64];
+        self.recent_reloc = [(0, 0, 0); 128];
         self.recent_next = 0;
-        self.recent_prepped = [(0, 0, false); 64];
+        self.recent_prepped = [(0, 0, false); 128];
         self.recent_prepped_next = 0;
+        self.has_prepped_tex = false;
     }
 
     fn clear_prepped(&mut self) {
+        if !self.has_prepped_tex {
+            return;
+        }
         // Only invalidate entries that contained textures (had_tex == true); pure CBV/buffer
         // tables do not need re-transitioning across Targets/Barrier/Copy commands.
         for e in &mut self.table_prepped {
@@ -145,50 +158,91 @@ impl Root {
                 *e = (0, 0, false);
             }
         }
+        self.has_prepped_tex = false;
+    }
+
+    #[inline]
+    fn set_table_prepped(&mut self, s: usize, handle: u64, span: u32, want_tex: bool) {
+        self.table_prepped[s] = (handle, span, want_tex);
+        if want_tex {
+            self.has_prepped_tex = true;
+        }
     }
 
     #[inline]
     fn has_recent_prepped(&self, handle: u64, span: u32, want_tex: bool) -> bool {
-        for &(h, sp, pt) in &self.recent_prepped {
-            if h == handle && span <= sp && (!want_tex || pt) {
-                return true;
-            }
+        let base = Self::recent_set(handle);
+        let a = self.recent_prepped[base];
+        if a.0 == handle && span <= a.1 && (!want_tex || a.2) {
+            return true;
         }
-        false
+        let b = self.recent_prepped[base + 1];
+        b.0 == handle && span <= b.1 && (!want_tex || b.2)
     }
 
     #[inline]
     fn push_recent_prepped(&mut self, handle: u64, span: u32, want_tex: bool) {
-        for e in &mut self.recent_prepped {
-            if e.0 == handle {
-                *e = (handle, span.max(e.1), e.2 || want_tex);
-                return;
-            }
+        if want_tex {
+            self.has_prepped_tex = true;
         }
-        self.recent_prepped[self.recent_prepped_next] = (handle, span, want_tex);
-        self.recent_prepped_next = (self.recent_prepped_next + 1) & 63;
+        let base = Self::recent_set(handle);
+        if self.recent_prepped[base].0 == handle {
+            let e = &mut self.recent_prepped[base];
+            *e = (handle, span.max(e.1), e.2 || want_tex);
+            return;
+        }
+        if self.recent_prepped[base + 1].0 == handle {
+            let e = &mut self.recent_prepped[base + 1];
+            *e = (handle, span.max(e.1), e.2 || want_tex);
+            return;
+        }
+        if self.recent_prepped[base].0 == 0 {
+            self.recent_prepped[base] = (handle, span, want_tex);
+        } else if self.recent_prepped[base + 1].0 == 0 {
+            self.recent_prepped[base + 1] = (handle, span, want_tex);
+        } else {
+            let way = self.recent_prepped_next & 1;
+            self.recent_prepped[base + way] = (handle, span, want_tex);
+            self.recent_prepped_next ^= 1;
+        }
     }
 
     #[inline]
     fn find_recent_reloc(&self, handle: u64, span: u32) -> Option<u32> {
-        for &(h, sp, slot) in &self.recent_reloc {
-            if h == handle && span <= sp {
-                return Some(slot);
-            }
+        let base = Self::recent_set(handle);
+        let a = self.recent_reloc[base];
+        if a.0 == handle && span <= a.1 {
+            return Some(a.2);
+        }
+        let b = self.recent_reloc[base + 1];
+        if b.0 == handle && span <= b.1 {
+            return Some(b.2);
         }
         None
     }
 
     #[inline]
     fn push_recent_reloc(&mut self, handle: u64, span: u32, slot: u32) {
-        for e in &mut self.recent_reloc {
-            if e.0 == handle {
-                *e = (handle, span.max(e.1), slot);
-                return;
-            }
+        let base = Self::recent_set(handle);
+        if self.recent_reloc[base].0 == handle {
+            let e = &mut self.recent_reloc[base];
+            *e = (handle, span.max(e.1), slot);
+            return;
         }
-        self.recent_reloc[self.recent_next] = (handle, span, slot);
-        self.recent_next = (self.recent_next + 1) & 63;
+        if self.recent_reloc[base + 1].0 == handle {
+            let e = &mut self.recent_reloc[base + 1];
+            *e = (handle, span.max(e.1), slot);
+            return;
+        }
+        if self.recent_reloc[base].0 == 0 {
+            self.recent_reloc[base] = (handle, span, slot);
+        } else if self.recent_reloc[base + 1].0 == 0 {
+            self.recent_reloc[base + 1] = (handle, span, slot);
+        } else {
+            let way = self.recent_next & 1;
+            self.recent_reloc[base + way] = (handle, span, slot);
+            self.recent_next ^= 1;
+        }
     }
 }
 
@@ -216,7 +270,15 @@ pub struct State {
     rec_ns: [u64; 6],
     /// What was last set on the host list (to set it again only when it changed).
     set_pipeline: usize,
+    set_root_sig: [usize; 2],
+    set_root_views: [[u64; 16]; 2],
     set_heaps: [usize; 2],
+    set_topology: u32,
+    set_blend: Option<[u32; 4]>,
+    set_stencil: Option<u32>,
+    /// Per-list 4-entry cache of `(kind, stride) -> &'static ID3D12CommandSignature` (avoids `MADE.read()` per indirect).
+    sig_cache: [(u32, u32, Option<&'static ID3D12CommandSignature>); 4],
+    sig_next: usize,
     topology: u32,
     index: Option<IndexView>,
     /// The bound depth texture (in DEPTH_WRITE until unbound) and colour targets (RENDER_TARGET until unbound).
@@ -299,7 +361,12 @@ fn note_replay(l: &mut NovaList, c: &Command<'_>) {
 /// root parameters are set again by the next draw's `set_common` (its caches say nothing was set on this list).
 pub fn after_cut(l: &mut NovaList) {
     l.draw.set_pipeline = 0;
+    l.draw.set_root_sig = [0, 0];
+    l.draw.set_root_views = [[0; 16]; 2];
     l.draw.set_heaps = [0, 0];
+    l.draw.set_topology = 0;
+    l.draw.set_blend = None;
+    l.draw.set_stencil = None;
     l.draw.uav_clean = false;
     l.draw.roots[0].clear_table_cache();
     l.draw.roots[1].clear_table_cache();
@@ -307,8 +374,10 @@ pub fn after_cut(l: &mut NovaList) {
         return;
     }
     let r = std::mem::take(&mut l.draw.replay);
+    let ht = host_topology(l.draw.topology);
+    l.draw.set_topology = ht;
     // SAFETY (all): an open list.
-    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(l.draw.topology) as i32)) };
+    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(ht as i32)) };
     if let Some(v) = &r.viewports {
         viewports(l, v);
     }
@@ -316,9 +385,11 @@ pub fn after_cut(l: &mut NovaList) {
         scissors(l, v);
     }
     if let Some(f) = r.blend {
+        l.draw.set_blend = Some(f.map(f32::to_bits));
         unsafe { l.list.OMSetBlendFactor(Some(&f)) };
     }
     if let Some(v) = r.stencil {
+        l.draw.set_stencil = Some(v);
         unsafe { l.list.OMSetStencilRef(v) };
     }
     if let Some((a, b)) = r.bounds
@@ -347,7 +418,12 @@ pub fn after_cut(l: &mut NovaList) {
 /// tables are set again by the next draw's `set_common`; the topology, viewports, scissors and targets here.
 fn after_pass(l: &mut NovaList) {
     l.draw.set_pipeline = 0;
+    l.draw.set_root_sig = [0, 0];
+    l.draw.set_root_views = [[0; 16]; 2];
     l.draw.set_heaps = [0, 0];
+    l.draw.set_topology = 0;
+    l.draw.set_blend = None;
+    l.draw.set_stencil = None;
     l.draw.uav_clean = false;
     l.draw.roots[0].clear_table_cache();
     l.draw.roots[1].clear_table_cache();
@@ -355,8 +431,10 @@ fn after_pass(l: &mut NovaList) {
         return;
     }
     let r = std::mem::take(&mut l.draw.replay);
+    let ht = host_topology(l.draw.topology);
+    l.draw.set_topology = ht;
     // SAFETY (all): an open list.
-    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(l.draw.topology) as i32)) };
+    unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(ht as i32)) };
     if let Some(v) = &r.viewports {
         viewports(l, v);
     }
@@ -610,7 +688,9 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
 }
 
 fn command_inner(l: &mut NovaList, c: &Command<'_>) {
-    if let Command::Pipeline(p) = c {
+    if let Command::Pipeline(p) = c
+        && l.draw.pipeline != *p as usize
+    {
         crate::pso::wanted(*p);
     }
     if !on() || !l.open {
@@ -685,9 +765,10 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                     *t = handle;
                     r.table_loc[s] = if handle != 0 {
                         let mut found = None;
-                        for (kind, &(start, end, step, heap_u, cap)) in l.draw.heap_ranges.iter().enumerate() {
+                        for (kind, &(start, end, _step, heap_u, cap)) in l.draw.heap_ranges.iter().enumerate() {
                             if heap_u != 0 && handle >= start && handle < end {
-                                found = Some((heap_u as This, ((handle - start) / step) as u32, kind as u32, cap));
+                                let shift = if kind == 1 { 4 } else { 5 };
+                                found = Some((heap_u as This, ((handle - start) >> shift) as u32, kind as u32, cap));
                                 break;
                             }
                         }
@@ -709,10 +790,10 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
         }
         Command::Constants { compute, slot, offset, values } => {
             if let Some(c) = l.draw.roots[root_of(compute)].constants.get_mut(slot as usize) {
-                for (k, &v) in values.iter().enumerate() {
-                    if let Some(d) = c.get_mut(offset as usize + k) {
-                        *d = v;
-                    }
+                let start = offset as usize;
+                if start < c.len() {
+                    let n = values.len().min(c.len() - start);
+                    c[start..start + n].copy_from_slice(&values[..n]);
                 }
             }
         }
@@ -730,8 +811,12 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
         Command::Barrier if skips('b') => {}
         Command::Topology(t) => {
             l.draw.topology = t;
-            // SAFETY: an open list; a topology the PC has.
-            unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(t) as i32)) };
+            let ht = host_topology(t);
+            if l.draw.set_topology != ht || ht == 0 {
+                l.draw.set_topology = ht;
+                // SAFETY: an open list; a topology the PC has.
+                unsafe { l.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(ht as i32)) };
+            }
         }
         Command::Viewports(v) => {
             l.draw.last_viewport = v.first().copied();
@@ -741,8 +826,21 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             l.draw.last_scissor = r.first().copied();
             scissors(l, r)
         }
-        Command::BlendFactor(f) => unsafe { l.list.OMSetBlendFactor(Some(&f)) },
-        Command::StencilRef(r) => unsafe { l.list.OMSetStencilRef(r) },
+        Command::BlendFactor(f) => {
+            let bits = f.map(f32::to_bits);
+            if l.draw.set_blend != Some(bits) {
+                l.draw.set_blend = Some(bits);
+                // SAFETY: an open list.
+                unsafe { l.list.OMSetBlendFactor(Some(&f)) };
+            }
+        }
+        Command::StencilRef(r) => {
+            if l.draw.set_stencil != Some(r) {
+                l.draw.set_stencil = Some(r);
+                // SAFETY: an open list.
+                unsafe { l.list.OMSetStencilRef(r) };
+            }
+        }
         Command::DepthBounds(min, max) => {
             if let Ok(l1) = l.list.cast::<ID3D12GraphicsCommandList1>() {
                 // SAFETY: an open list.
@@ -862,6 +960,8 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             }
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
+                l.draw.set_root_sig = [0, 0];
+                l.draw.set_root_views = [[0; 16]; 2];
             }
             let ready = clamped.is_some()
                 && match kind {
@@ -1963,6 +2063,8 @@ fn maybe_run_ambient(l: &mut NovaList, role: crate::ambient::Role) {
     };
     if ran {
         l.draw.set_pipeline = 0;
+        l.draw.set_root_sig = [0, 0];
+        l.draw.set_root_views = [[0; 16]; 2];
         l.draw.set_heaps = [0, 0];
         l.draw.uav_clean = true;
     }
@@ -2296,9 +2398,12 @@ fn set_targets(l: &mut NovaList, targets: &[Option<TargetRecord>], depth: Option
         l.states.want_batched(&l.list, t, *state);
     }
     l.states.flush(&l.list);
-    l.draw.depth = new_depth.as_ref().map(|(_, t, _)| t.clone());
-    l.draw.depth_state = new_depth.as_ref().map_or(D3D12_RESOURCE_STATE_COMMON, |(_, _, s)| *s);
-    let dsv = new_depth.as_ref().map(|(h, _, _)| *h);
+    let (dsv, depth_tex, depth_state) = match new_depth {
+        Some((h, t, s)) => (Some(h), Some(t), s),
+        None => (None, None, D3D12_RESOURCE_STATE_COMMON),
+    };
+    l.draw.depth = depth_tex;
+    l.draw.depth_state = depth_state;
     // SAFETY: an open list; our slots.
     unsafe {
         l.list.OMSetRenderTargets(
@@ -2520,12 +2625,26 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
     Some(leaked)
 }
 
+#[inline]
+fn host_signature_cached(l: &mut NovaList, kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    for &(k, s, sig) in &l.draw.sig_cache {
+        if k == kind && s == stride && let Some(sig) = sig {
+            return Some(sig);
+        }
+    }
+    let sig = host_signature(kind, stride)?;
+    let idx = l.draw.sig_next;
+    l.draw.sig_cache[idx] = (kind, stride, Some(sig));
+    l.draw.sig_next = (idx + 1) & 3;
+    Some(sig)
+}
+
 /// Runs an indirect execution with its state already bound: the records and the count read by the GPU straight from
 /// the title's memory (where earlier dispatches of the frame wrote them), after a barrier on every unordered access.
 /// shortcut: the buffers are not moved to INDIRECT_ARGUMENT (promoted from COMMON; one a dispatch of the same
 /// submission wrote stays UNORDERED_ACCESS: the debug layer would say so).
 fn indirect(l: &mut NovaList, kind: u32, stride: u32, c: &crate::clamp::Clamped) -> bool {
-    let Some(signature) = host_signature(kind, stride) else {
+    let Some(signature) = host_signature_cached(l, kind, stride) else {
         return false;
     };
     mark(l);
@@ -2539,7 +2658,7 @@ fn indirect_raw(l: &mut NovaList, kind: u32, stride: u32, max: u32, arguments: u
     if stride == 0 || max == 0 {
         return false;
     }
-    let Some(signature) = host_signature(kind, stride) else {
+    let Some(signature) = host_signature_cached(l, kind, stride) else {
         return false;
     };
     let Some((res, off, room)) = crate::mem::buffer_at(arguments) else {
@@ -2599,19 +2718,26 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             l.draw.set_heaps = l.draw.heaps;
             // Changing descriptor heaps invalidates root signature bindings; re-set the root and pipeline below.
             l.draw.set_pipeline = 0;
+            l.draw.set_root_sig = [0, 0];
+            l.draw.set_root_views = [[0; 16]; 2];
         }
+        let r_idx = root_of(compute);
         if l.draw.set_pipeline != l.draw.pipeline {
-            if compute {
-                l.list.SetComputeRootSignature(&hp.root);
-            } else {
-                l.list.SetGraphicsRootSignature(&hp.root);
+            let root_raw = hp.root.as_raw() as usize;
+            if l.draw.set_root_sig[r_idx] != root_raw {
+                if compute {
+                    l.list.SetComputeRootSignature(&hp.root);
+                } else {
+                    l.list.SetGraphicsRootSignature(&hp.root);
+                }
+                l.draw.set_root_sig[r_idx] = root_raw;
+                l.draw.set_root_views[r_idx] = [0; 16];
             }
             l.list.SetPipelineState(&hp.pso);
             name_pipeline(l.draw.pipeline, &hp.pso);
             l.draw.set_pipeline = l.draw.pipeline;
         }
         let prof = profiling();
-        let r_idx = root_of(compute);
         for stage in &hp.stages {
             let Some(t) = crate::pso::translated(&stage.shader) else {
                 continue;
@@ -2681,7 +2807,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         // twins or ping-pong lighting/post-process targets) must re-run `transition_tex` on every
                         // bind so `twin::use_colour` and UAV barriers are never skipped.
                         if !saw_uav {
-                            l.draw.roots[r_idx].table_prepped[s] = (handle, span, want_tex);
+                            l.draw.roots[r_idx].set_table_prepped(s, handle, span, want_tex);
                             l.draw.roots[r_idx].push_recent_prepped(handle, span, want_tex);
                         }
                     }
@@ -2707,7 +2833,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     || l.draw.roots[r_idx].has_recent_prepped(handle, span, want_textures)
                 {
                     let merged_tex = want_textures || (ph == handle && ptex);
-                    l.draw.roots[r_idx].table_prepped[s] = (handle, span.max(if ph == handle { pspan } else { 0 }), merged_tex);
+                    l.draw.roots[r_idx].set_table_prepped(s, handle, span.max(if ph == handle { pspan } else { 0 }), merged_tex);
                     continue;
                 }
                 let do_ensure = relocated[s].is_none();
@@ -2725,40 +2851,49 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 }
                 if !saw_uav {
                     let merged_tex = want_textures || (ph == handle && ptex);
-                    l.draw.roots[r_idx].table_prepped[s] = (handle, span, merged_tex);
+                    l.draw.roots[r_idx].set_table_prepped(s, handle, span, merged_tex);
                     l.draw.roots[r_idx].push_recent_prepped(handle, span, merged_tex);
                 } else {
                     l.draw.roots[r_idx].table_prepped[s] = (0, 0, false);
                 }
             }
-            l.states.flush(&l.list);
             l.draw.reloc_texs = reloc_texs;
             if let Some(t) = t_prep {
                 l.draw.rec_ns[1] += t.elapsed().as_nanos() as u64;
             }
-            let root = &l.draw.roots[r_idx];
             // Views the program picks from a table by a root constant (nvrt-shader RootIndexedView: byte offset +
             // constant << shift from the table's start; nvrt-gpu draw.rs brings them into its fresh tables the same
             // way). Without this a material or bindless index read whatever the slot held: null for slots the title
             // filled by memcpy.
             let t_bl = prof.then(std::time::Instant::now);
+            let mut indexed_n = 0u64;
             for v in &t.host.root_indexed_views {
-                let Some(&handle) = root.tables.get(usize::from(v.table_slot)) else {
-                    continue;
-                };
-                let constant = root
-                    .constants
-                    .get(usize::from(v.constant_slot))
-                    .and_then(|c| c.get(v.constant_dword as usize))
+                let ts = usize::from(v.table_slot);
+                let loc = l.draw.roots[r_idx]
+                    .table_loc
+                    .get(ts)
                     .copied()
-                    .unwrap_or(0);
-                let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
-                if let Some((heap, index)) = nova_d3d12x::heap::locate(handle) {
+                    .flatten()
+                    .map(|(heap, index, _, _)| (heap, index))
+                    .or_else(|| {
+                        let &handle = l.draw.roots[r_idx].tables.get(ts)?;
+                        (handle != 0).then(|| nova_d3d12x::heap::locate(handle)).flatten()
+                    });
+                if let Some((heap, index)) = loc {
+                    let constant = l.draw.roots[r_idx]
+                        .constants
+                        .get(usize::from(v.constant_slot))
+                        .and_then(|c| c.get(v.constant_dword as usize))
+                        .copied()
+                        .unwrap_or(0);
+                    let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
                     let slot = index.wrapping_add(byte / 32);
-                    crate::descriptor::ensure(heap, slot, 1);
-                    crate::descriptor::collect_placed_slot(heap, slot, &mut l.placed_uses);
-                    INDEXED_VIEWS.fetch_add(1, Relaxed);
+                    crate::descriptor::ensure_slot_and_collect_placed(heap, slot, &mut l.placed_uses);
+                    indexed_n += 1;
                 }
+            }
+            if indexed_n > 0 {
+                INDEXED_VIEWS.fetch_add(indexed_n, Relaxed);
             }
             if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
                 crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
@@ -2770,10 +2905,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
                 MEMORY_USERS.fetch_add(1, Relaxed);
             }
-            if t.host.user_data.iter().any(|u| matches!(u.root, RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1)) {
-                VIEW_ADDRESS_USERS.fetch_add(1, Relaxed);
-            }
             if let Some((param, n)) = stage.user_data {
+                let root = &l.draw.roots[r_idx];
                 let mut stack_words = [0u32; 64];
                 let mut heap_words: Vec<u32>;
                 let words: &mut [u32] = if (n as usize) <= 64 {
@@ -2782,6 +2915,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     heap_words = vec![0u32; n as usize];
                     &mut heap_words[..]
                 };
+                let mut last_view_addr: Option<((u8, u32), u64)> = None;
+                let mut saw_view_addr = false;
                 for u in &t.host.user_data {
                     let s = usize::from(u.slot);
                     let value = match u.root {
@@ -2790,12 +2925,25 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                             Some(new_idx) => new_idx.wrapping_mul(32),
                             None => match root.table_loc.get(s).copied().flatten() {
                                 Some((_, index, kind, _)) => index.wrapping_mul(if kind == 1 { 16 } else { 32 }),
-                                None => root.tables.get(s).map_or(0, |&h| table_offset(h)),
+                                None => root.tables.get(s).map_or(0, |&h| if h == 0 { 0 } else { table_offset(h) }),
                             },
                         },
                         RootType::Descriptor => {
                             let a = root.views.get(s).copied().unwrap_or(0);
                             if u.dword == 0 { a as u32 } else { (a >> 32) as u32 }
+                        }
+                        RootType::Other(kind) if kind == USER_VIEW_ADDRESS || kind == USER_VIEW_ADDRESS + 1 => {
+                            saw_view_addr = true;
+                            let addr = match last_view_addr {
+                                Some((k, a)) if k == (u.slot, u.dword) => a,
+                                _ => {
+                                    let table = root.tables.get(s).copied().unwrap_or(0);
+                                    let a = crate::descriptor::view_address(table, u.dword);
+                                    last_view_addr = Some(((u.slot, u.dword), a));
+                                    a
+                                }
+                            };
+                            if kind == USER_VIEW_ADDRESS { addr as u32 } else { (addr >> 32) as u32 }
                         }
                         RootType::Other(kind) => host_word(root, kind, u.slot, u.dword),
                         _ => 0,
@@ -2803,6 +2951,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     if let Some(w) = words.get_mut(u.index as usize) {
                         *w = value;
                     }
+                }
+                if saw_view_addr {
+                    VIEW_ADDRESS_USERS.fetch_add(1, Relaxed);
                 }
                 if compute {
                     l.list.SetComputeRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
@@ -2830,7 +2981,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                             _ => zero,
                         }
                     } else {
-                        let a = root.views.get(usize::from(slot)).copied().unwrap_or(0);
+                        let a = l.draw.roots[r_idx].views.get(usize::from(slot)).copied().unwrap_or(0);
                         match crate::mem::gpu_address(a) {
                             // D3D12 reads a root constant buffer from its address rounded down to 256: a copy of ours
                             // instead (the console takes 16-byte aligned ones; nvrt-gpu draw.rs `root_view`).
@@ -2855,6 +3006,13 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                             }
                         }
                     };
+                    let p = param as usize;
+                    if p < 16 && va != 0 && l.draw.set_root_views[r_idx][p] == va {
+                        continue;
+                    }
+                    if p < 16 {
+                        l.draw.set_root_views[r_idx][p] = va;
+                    }
                     match (kind, compute) {
                         (RootView::Constants, false) => l.list.SetGraphicsRootConstantBufferView(param, va),
                         (RootView::Constants, true) => l.list.SetComputeRootConstantBufferView(param, va),
@@ -2868,6 +3026,12 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             if let Some(t) = t_views {
                 l.draw.rec_ns[3] += t.elapsed().as_nanos() as u64;
             }
+        }
+        // Flush all stage texture transitions in a single batched `ResourceBarrier` call per draw/dispatch.
+        let t_flush = prof.then(std::time::Instant::now);
+        l.states.flush(&l.list);
+        if let Some(t) = t_flush {
+            l.draw.rec_ns[1] += t.elapsed().as_nanos() as u64;
         }
     }
     dump::bound(l, hp, compute);

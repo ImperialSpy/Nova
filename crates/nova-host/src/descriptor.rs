@@ -115,9 +115,11 @@ pub struct HostHeap {
     textures: FastMap<u32, (ID3D12Resource, bool)>,
     /// Dense 1-bit-per-slot presence mask for `textures`.
     tex_bits: Vec<u64>,
-    /// The title heap's memory (slot 0's handle) and its slot size.
+    /// The title heap's memory (slot 0's handle), its slot size, end address, and power-of-two shift.
     title_start: u64,
     title_step: u64,
+    title_end: u64,
+    title_shift: u32,
     /// Dynamic ring of slots at the top of a visible view heap (just below memdir::base()) for tables whose title
     /// index exceeds the 1M shader-visible heap cap.
     dyn_base: u32,
@@ -252,13 +254,14 @@ impl HostHeap {
         }
     }
 
-    fn set_visible_stride(&self, slot: u32, w: u32) {
-        let i = slot as usize;
-        if let Some((_, _, at, len)) = &self.strides_gpu
-            && i < *len
-        {
-            // SAFETY: inside the mapped buffer (as long as the GPU strides table).
-            unsafe { (*at as *mut u32).add(i).write(w) };
+    fn set_visible_strides(&self, slot: u32, words: &[u32]) {
+        let base = slot as usize;
+        if let Some((_, _, at, len)) = &self.strides_gpu {
+            let count = words.len().min(len.saturating_sub(base));
+            if count > 0 {
+                // SAFETY: `base..base + count` is inside the mapped strides buffer and exclusively reserved by `dyn_ring`.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (*at as *mut u32).add(base), count) };
+            }
         }
     }
 
@@ -430,12 +433,9 @@ pub fn view_address(table_handle: u64, dword: u32) -> u64 {
     }
     let at = table_handle.wrapping_add(u64::from(dword) * 4);
     let target = nova_d3d12x::view::tag_at(at).map_or(at, |(src, _)| src);
-    let Some((heap, index)) = locate(target) else {
-        return 0;
-    };
     with_read(|all| {
-        all.get(&(heap as usize))
-            .and_then(|h| h.addrs.get(index as usize).copied())
+        locate_in_all(all, target, None)
+            .and_then(|(h, index)| h.addrs.get(index as usize).copied())
             .unwrap_or(0)
     })
 }
@@ -467,6 +467,20 @@ fn kind_of(v: &View, made: bool) -> u8 {
     }
 }
 
+struct ResolvedSlot {
+    i: u32,
+    src: u64,
+    write: u32,
+    from: D3D12_CPU_DESCRIPTOR_HANDLE,
+    to_shadow: D3D12_CPU_DESCRIPTOR_HANDLE,
+    to_visible: D3D12_CPU_DESCRIPTOR_HANDLE,
+    stride: u32,
+    kind: u8,
+    addr: u64,
+    cb: Option<RingRefresh>,
+    tex: Option<(ID3D12Resource, bool)>,
+}
+
 /// Slots the title filled by copying descriptors itself (its own memory copies of the 32-byte slots, not
 /// CopyDescriptors): the tag in each slot (nova_d3d12x::view::tag_at) names the slot the view was made in; that view is
 /// brought into the visible heap here, before a draw reads it. Called for the slots a draw's shaders read (draw.rs).
@@ -474,49 +488,160 @@ pub fn ensure(heap: This, index: u32, n: u32) {
     let Some(g) = gpu() else {
         return;
     };
-    with(|all| {
+    let mut resolved: Vec<ResolvedSlot> = Vec::new();
+    let mut copy_step = 0usize;
+    let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    with_read(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
             return;
         };
         if h.visible.is_none() {
             return;
         }
-        let (title_start, title_step, count) = (h.title_start, h.title_step, h.count);
-        for i in index..index.saturating_add(n).min(count.saturating_sub(1)) {
-            let at = title_start + u64::from(i) * title_step;
+        let end = index.saturating_add(n).min(h.count.saturating_sub(1));
+        let mut last_sh: Option<&HostHeap> = Some(h);
+        for i in index..end {
+            let at = h.title_start + u64::from(i) * h.title_step;
             let Some((src, write)) = nova_d3d12x::view::tag_at(at) else {
                 continue;
             };
-            let h = all.get(&(heap as usize)).expect("there");
             if src == at || h.sources.get(i as usize) == Some(&(src, write)) {
                 continue;
             }
-            let Some((sheap, si)) = locate(src) else {
-                continue;
-            };
-            let Some(sh) = all.get(&(sheap as usize)) else {
+            let Some((sh, si)) = locate_in_all(all, src, last_sh) else {
                 continue;
             };
             if sh.kind != h.kind || si >= sh.shadow_count {
                 continue;
             }
-            let (from, stride, kind, addr) = (
-                handle(sh.shadow_start, sh.step, si),
-                sh.strides.get(si as usize).copied().unwrap_or(0),
-                sh.kinds.get(si as usize).copied().unwrap_or(0),
-                sh.addrs.get(si as usize).copied().unwrap_or(0),
-            );
-            let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
-            let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
-            let (to_shadow, to_visible, step, k) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i), h.step, h.kind);
-            let _ = step;
-            // SAFETY: slots of our heaps, a CPU-only one as the source.
-            unsafe {
-                g.device.CopyDescriptorsSimple(1, to_shadow, from, k);
-                g.device.CopyDescriptorsSimple(1, to_visible, to_shadow, k);
+            last_sh = Some(sh);
+            resolved.push(ResolvedSlot {
+                i,
+                src,
+                write,
+                from: handle(sh.shadow_start, sh.step, si),
+                to_shadow: handle(h.shadow_start, h.step, i),
+                to_visible: handle(h.visible_start, h.step, i),
+                stride: sh.strides.get(si as usize).copied().unwrap_or(0),
+                kind: sh.kinds.get(si as usize).copied().unwrap_or(0),
+                addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
+                cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
+                tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+            });
+        }
+        if !resolved.is_empty() {
+            copy_step = h.step as usize;
+            copy_kind = h.kind;
+        }
+    });
+    if resolved.is_empty() {
+        return;
+    }
+    let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(resolved.len());
+    let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(resolved.len());
+    let mut ensured_count = 0u64;
+    with(|all| {
+        let Some(hm) = all.get_mut(&(heap as usize)) else {
+            return;
+        };
+        for r in resolved {
+            if hm.sources.get(r.i as usize) == Some(&(r.src, r.write)) {
+                continue;
             }
-            ENSURED.fetch_add(1, Relaxed);
-            if let Some(hm) = all.get_mut(&(heap as usize)) {
+            shadow_pairs.push((r.to_shadow, r.from));
+            visible_pairs.push((r.to_visible, r.from));
+            ensured_count += 1;
+            if let Some(e) = hm.sources.get_mut(r.i as usize) {
+                *e = (r.src, r.write);
+            }
+            hm.set_stride(r.i, r.stride);
+            if let Some(e) = hm.kinds.get_mut(r.i as usize) {
+                *e = r.kind;
+            }
+            if let Some(e) = hm.addrs.get_mut(r.i as usize) {
+                *e = r.addr;
+            }
+            hm.set_cb(r.i, r.cb);
+            hm.set_tex(r.i, r.tex);
+        }
+    });
+    if ensured_count > 0 {
+        ENSURED.fetch_add(ensured_count, Relaxed);
+        // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
+        unsafe {
+            copy_pairs(&g.device, &shadow_pairs, copy_step, copy_kind);
+            copy_pairs(&g.device, &visible_pairs, copy_step, copy_kind);
+        }
+    }
+}
+
+/// Fast combined path for `root_indexed_views`: brings in a single `memcpy`-copied slot if changed and records any
+/// dynamic placed-texture dependency under a single `HEAPS.read()` lock on the common unchanged path.
+pub fn ensure_slot_and_collect_placed(heap: This, slot: u32, placed: &mut Vec<u64>) {
+    enum Action {
+        Done(Option<u64>),
+        Update(Box<ResolvedSlot>, D3D12_DESCRIPTOR_HEAP_TYPE),
+    }
+    let action = with_read(|all| {
+        let Some(h) = all.get(&(heap as usize)) else {
+            return Action::Done(None);
+        };
+        if h.visible.is_some() && slot < h.count.saturating_sub(1) {
+            let at = h.title_start + u64::from(slot) * h.title_step;
+            if let Some((src, write)) = nova_d3d12x::view::tag_at(at)
+                && src != at
+                && h.sources.get(slot as usize) != Some(&(src, write))
+                && let Some((sh, si)) = locate_in_all(all, src, Some(h))
+                && sh.kind == h.kind
+                && si < sh.shadow_count
+            {
+                return Action::Update(
+                    Box::new(ResolvedSlot {
+                        i: slot,
+                        src,
+                        write,
+                        from: handle(sh.shadow_start, sh.step, si),
+                        to_shadow: handle(h.shadow_start, h.step, slot),
+                        to_visible: handle(h.visible_start, h.step, slot),
+                        stride: sh.strides.get(si as usize).copied().unwrap_or(0),
+                        kind: sh.kinds.get(si as usize).copied().unwrap_or(0),
+                        addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
+                        cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
+                        tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                    }),
+                    h.kind,
+                );
+            }
+        }
+        let placed_addr = if h.has_cb(slot)
+            && let Some(&RingRefresh::PlacedTex(addr)) = h.cbs.get(&slot)
+        {
+            Some(addr)
+        } else {
+            None
+        };
+        Action::Done(placed_addr)
+    });
+    match action {
+        Action::Done(Some(addr)) => {
+            if !placed.contains(&addr) {
+                placed.push(addr);
+            }
+        }
+        Action::Done(None) => {}
+        Action::Update(r, copy_kind) => {
+            let ResolvedSlot { i, src, write, from, to_shadow, to_visible, stride, kind, addr, cb, tex } = *r;
+            let placed_addr = match cb {
+                Some(RingRefresh::PlacedTex(addr)) => Some(addr),
+                _ => None,
+            };
+            let did_update = with(|all| {
+                let Some(hm) = all.get_mut(&(heap as usize)) else {
+                    return false;
+                };
+                if hm.sources.get(i as usize) == Some(&(src, write)) {
+                    return false;
+                }
                 if let Some(e) = hm.sources.get_mut(i as usize) {
                     *e = (src, write);
                 }
@@ -529,9 +654,25 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 }
                 hm.set_cb(i, cb);
                 hm.set_tex(i, tex);
+                true
+            });
+            if did_update
+                && let Some(g) = gpu()
+            {
+                ENSURED.fetch_add(1, Relaxed);
+                // SAFETY: slots of our live heaps, CPU-only shadow handle as source.
+                unsafe {
+                    g.device.CopyDescriptorsSimple(1, to_shadow, from, copy_kind);
+                    g.device.CopyDescriptorsSimple(1, to_visible, from, copy_kind);
+                }
+            }
+            if let Some(addr) = placed_addr
+                && !placed.contains(&addr)
+            {
+                placed.push(addr);
             }
         }
-    });
+    }
 }
 
 /// Returns the host-rendered texture bound at `(heap, index)` (following `tag_at` for `memcpy`-copied slots), if any.
@@ -811,37 +952,50 @@ pub fn prepare_table(
     let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
     let mut cbs_len = 0usize;
     let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
-    const STACK_PAIRS: usize = 128;
-    let mut changed_stack = [(0u32, 0u64, 0u32); STACK_PAIRS];
-    let mut changed_len = 0usize;
-    let mut changed_overflow: Vec<(u32, u64, u32)> = Vec::new();
-    // Fast path: shared read lock â€” scan `tag_at` here and collect only the changed slots so `HEAPS.write()`
-    // never calls `tag_at()` under the global exclusive lock!
+    let mut resolved: Vec<ResolvedSlot> = Vec::new();
+    let mut copy_step = 0usize;
+    let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // Fast path: shared read lock -- scan `tag_at` AND resolve source metadata here using `last_sh` caching so
+    // `HEAPS.write()` never calls `tag_at()` or `locate_in_all()` under the global exclusive lock!
     let need_write = with_read(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
             return false;
         };
         if do_ensure && h.visible.is_some() {
             let end = index.saturating_add(n).min(h.count.saturating_sub(1));
+            let mut last_sh: Option<&HostHeap> = Some(h);
             for i in index..end {
                 let at = h.title_start + u64::from(i) * h.title_step;
                 if let Some((src, write)) = nova_d3d12x::view::tag_at(at)
                     && src != at
                     && h.sources.get(i as usize) != Some(&(src, write))
+                    && let Some((sh, si)) = locate_in_all(all, src, last_sh)
+                    && sh.kind == h.kind
+                    && si < sh.shadow_count
                 {
-                    if changed_len < STACK_PAIRS {
-                        changed_stack[changed_len] = (i, src, write);
-                        changed_len += 1;
-                    } else {
-                        changed_overflow.push((i, src, write));
-                    }
+                    last_sh = Some(sh);
+                    resolved.push(ResolvedSlot {
+                        i,
+                        src,
+                        write,
+                        from: handle(sh.shadow_start, sh.step, si),
+                        to_shadow: handle(h.shadow_start, h.step, i),
+                        to_visible: handle(h.visible_start, h.step, i),
+                        stride: sh.strides.get(si as usize).copied().unwrap_or(0),
+                        kind: sh.kinds.get(si as usize).copied().unwrap_or(0),
+                        addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
+                        cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
+                        tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                    });
                 }
             }
-            if changed_len > 0 {
+            if !resolved.is_empty() {
+                copy_step = h.step as usize;
+                copy_kind = h.kind;
                 return true;
             }
         }
-        // No slots need `ensure` â€” collect `cbs` and notify `on_tex` directly under the shared read lock
+        // No slots need `ensure` -- collect `cbs` and notify `on_tex` directly under the shared read lock
         // with zero COM AddRef/Release clones!
         let range_end = index.saturating_add(n);
         if do_ensure && !h.cbs.is_empty() {
@@ -889,76 +1043,51 @@ pub fn prepare_table(
         false
     });
     if need_write {
-        let zero_pair = (D3D12_CPU_DESCRIPTOR_HANDLE::default(), D3D12_CPU_DESCRIPTOR_HANDLE::default());
-        let mut shadow_stack = [zero_pair; STACK_PAIRS];
-        let mut visible_stack = [zero_pair; STACK_PAIRS];
+        const STACK_PAIRS: usize = 128;
+        let mut shadow_stack =
+            [const { std::mem::MaybeUninit::<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>::uninit() }; STACK_PAIRS];
+        let mut visible_stack =
+            [const { std::mem::MaybeUninit::<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>::uninit() }; STACK_PAIRS];
         let mut pair_len = 0usize;
         let mut shadow_overflow: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
         let mut visible_overflow: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
-        let mut copy_step = 0usize;
-        let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let mut ensured_count = 0u64;
         with(|all| {
-            let has_visible = {
-                let Some(h) = all.get(&(heap as usize)) else {
-                    return;
-                };
-                copy_step = h.step as usize;
-                copy_kind = h.kind;
-                h.visible.is_some()
-            };
-            if do_ensure && has_visible {
-                for &(i, src, write) in changed_stack[..changed_len].iter().chain(changed_overflow.iter()) {
-                    let h = all.get(&(heap as usize)).expect("there");
-                    if h.sources.get(i as usize) == Some(&(src, write)) {
-                        continue;
-                    }
-                    let Some((sh, si)) = locate_in_all(all, src, Some(h)) else {
-                        continue;
-                    };
-                    if sh.kind != h.kind || si >= sh.shadow_count {
-                        continue;
-                    }
-                    let (from, stride, kind, addr) = (
-                        handle(sh.shadow_start, sh.step, si),
-                        sh.strides.get(si as usize).copied().unwrap_or(0),
-                        sh.kinds.get(si as usize).copied().unwrap_or(0),
-                        sh.addrs.get(si as usize).copied().unwrap_or(0),
-                    );
-                    let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
-                    let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
-                    let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
-                    if pair_len < STACK_PAIRS {
-                        shadow_stack[pair_len] = (to_shadow, from);
-                        visible_stack[pair_len] = (to_visible, from);
-                        pair_len += 1;
-                    } else {
-                        shadow_overflow.push((to_shadow, from));
-                        visible_overflow.push((to_visible, from));
-                    }
-                    ENSURED.fetch_add(1, Relaxed);
-                    if let Some(hm) = all.get_mut(&(heap as usize)) {
-                        if let Some(e) = hm.sources.get_mut(i as usize) {
-                            *e = (src, write);
-                        }
-                        hm.set_stride(i, stride);
-                        if let Some(e) = hm.kinds.get_mut(i as usize) {
-                            *e = kind;
-                        }
-                        if let Some(e) = hm.addrs.get_mut(i as usize) {
-                            *e = addr;
-                        }
-                        hm.set_cb(i, cb);
-                        hm.set_tex(i, tex);
-                    }
-                }
-            }
-            let Some(h) = all.get(&(heap as usize)) else {
+            let Some(hm) = all.get_mut(&(heap as usize)) else {
                 return;
             };
+            if do_ensure && hm.visible.is_some() {
+                for r in resolved {
+                    if hm.sources.get(r.i as usize) == Some(&(r.src, r.write)) {
+                        continue;
+                    }
+                    if pair_len < STACK_PAIRS {
+                        shadow_stack[pair_len].write((r.to_shadow, r.from));
+                        visible_stack[pair_len].write((r.to_visible, r.from));
+                        pair_len += 1;
+                    } else {
+                        shadow_overflow.push((r.to_shadow, r.from));
+                        visible_overflow.push((r.to_visible, r.from));
+                    }
+                    ensured_count += 1;
+                    if let Some(e) = hm.sources.get_mut(r.i as usize) {
+                        *e = (r.src, r.write);
+                    }
+                    hm.set_stride(r.i, r.stride);
+                    if let Some(e) = hm.kinds.get_mut(r.i as usize) {
+                        *e = r.kind;
+                    }
+                    if let Some(e) = hm.addrs.get_mut(r.i as usize) {
+                        *e = r.addr;
+                    }
+                    hm.set_cb(r.i, r.cb);
+                    hm.set_tex(r.i, r.tex);
+                }
+            }
             let range_end = index.saturating_add(n);
-            if do_ensure && !h.cbs.is_empty() {
-                HostHeap::for_each_bit(&h.cbs_bits, index, range_end, |i| {
-                    if let Some(&c) = h.cbs.get(&i) {
+            if do_ensure && !hm.cbs.is_empty() {
+                HostHeap::for_each_bit(&hm.cbs_bits, index, range_end, |i| {
+                    if let Some(&c) = hm.cbs.get(&i) {
                         if cbs_len < cbs_stack.len() {
                             cbs_stack[cbs_len] = c;
                             cbs_len += 1;
@@ -968,20 +1097,25 @@ pub fn prepare_table(
                     }
                 });
             }
-            if want_textures && !h.textures.is_empty() {
-                HostHeap::for_each_bit(&h.tex_bits, index, range_end, |i| {
-                    if let Some(t) = h.textures.get(&i) {
+            if want_textures && !hm.textures.is_empty() {
+                HostHeap::for_each_bit(&hm.tex_bits, index, range_end, |i| {
+                    if let Some(t) = hm.textures.get(&i) {
                         texs.push(t.clone());
                     }
                 });
             }
         });
+        if ensured_count > 0 {
+            ENSURED.fetch_add(ensured_count, Relaxed);
+        }
         // Run batched D3D12 descriptor copies OUTSIDE the `HEAPS` lock so all 8 worker threads copy in parallel!
         if pair_len > 0 {
-            // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
+            // SAFETY: 0..pair_len were initialized above; slots of our live heaps, CPU-only shadow handles as sources.
             unsafe {
-                copy_pairs(&g.device, &shadow_stack[..pair_len], copy_step, copy_kind);
-                copy_pairs(&g.device, &visible_stack[..pair_len], copy_step, copy_kind);
+                let shadow_slice = std::slice::from_raw_parts(shadow_stack.as_ptr().cast(), pair_len);
+                let visible_slice = std::slice::from_raw_parts(visible_stack.as_ptr().cast(), pair_len);
+                copy_pairs(&g.device, shadow_slice, copy_step, copy_kind);
+                copy_pairs(&g.device, visible_slice, copy_step, copy_kind);
                 if !shadow_overflow.is_empty() {
                     copy_pairs(&g.device, &shadow_overflow, copy_step, copy_kind);
                     copy_pairs(&g.device, &visible_overflow, copy_step, copy_kind);
@@ -1060,11 +1194,10 @@ pub fn ensure_bindless(heap: This) {
     let Some(g) = gpu() else {
         return;
     };
-    let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(dirty.len());
-    let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(dirty.len());
+    let mut resolved: Vec<ResolvedSlot> = Vec::new();
     let mut copy_step = 0usize;
     let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    with(|all| {
+    with_read(|all| {
         let Some(h) = all.get(&(heap as usize)) else {
             return;
         };
@@ -1073,53 +1206,70 @@ pub fn ensure_bindless(heap: This) {
         }
         copy_step = h.step as usize;
         copy_kind = h.kind;
+        let mut last_sh: Option<&HostHeap> = Some(h);
         for i in dirty {
             let at = title_start + u64::from(i) * title_step;
             let Some((src, write)) = nova_d3d12x::view::tag_at(at) else {
                 continue;
             };
-            let h = all.get(&(heap as usize)).expect("there");
             if src == at || h.sources.get(i as usize) == Some(&(src, write)) {
                 continue;
             }
-            let Some((sheap, si)) = locate(src) else {
-                continue;
-            };
-            let Some(sh) = all.get(&(sheap as usize)) else {
+            let Some((sh, si)) = locate_in_all(all, src, last_sh) else {
                 continue;
             };
             if sh.kind != h.kind || si >= sh.shadow_count {
                 continue;
             }
-            let (from, stride, kind, addr) = (
-                handle(sh.shadow_start, sh.step, si),
-                sh.strides.get(si as usize).copied().unwrap_or(0),
-                sh.kinds.get(si as usize).copied().unwrap_or(0),
-                sh.addrs.get(si as usize).copied().unwrap_or(0),
-            );
-            let cb = if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None };
-            let tex = if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None };
-            let (to_shadow, to_visible) = (handle(h.shadow_start, h.step, i), handle(h.visible_start, h.step, i));
-            shadow_pairs.push((to_shadow, from));
-            visible_pairs.push((to_visible, from));
-            ENSURED.fetch_add(1, Relaxed);
-            if let Some(hm) = all.get_mut(&(heap as usize)) {
-                if let Some(e) = hm.sources.get_mut(i as usize) {
-                    *e = (src, write);
-                }
-                hm.set_stride(i, stride);
-                if let Some(e) = hm.kinds.get_mut(i as usize) {
-                    *e = kind;
-                }
-                if let Some(e) = hm.addrs.get_mut(i as usize) {
-                    *e = addr;
-                }
-                hm.set_cb(i, cb);
-                hm.set_tex(i, tex);
-            }
+            last_sh = Some(sh);
+            resolved.push(ResolvedSlot {
+                i,
+                src,
+                write,
+                from: handle(sh.shadow_start, sh.step, si),
+                to_shadow: handle(h.shadow_start, h.step, i),
+                to_visible: handle(h.visible_start, h.step, i),
+                stride: sh.strides.get(si as usize).copied().unwrap_or(0),
+                kind: sh.kinds.get(si as usize).copied().unwrap_or(0),
+                addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
+                cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
+                tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+            });
         }
     });
-    if !shadow_pairs.is_empty() {
+    if resolved.is_empty() {
+        return;
+    }
+    let mut shadow_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(resolved.len());
+    let mut visible_pairs: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(resolved.len());
+    let mut ensured_count = 0u64;
+    with(|all| {
+        let Some(hm) = all.get_mut(&(heap as usize)) else {
+            return;
+        };
+        for r in resolved {
+            if hm.sources.get(r.i as usize) == Some(&(r.src, r.write)) {
+                continue;
+            }
+            shadow_pairs.push((r.to_shadow, r.from));
+            visible_pairs.push((r.to_visible, r.from));
+            ensured_count += 1;
+            if let Some(e) = hm.sources.get_mut(r.i as usize) {
+                *e = (r.src, r.write);
+            }
+            hm.set_stride(r.i, r.stride);
+            if let Some(e) = hm.kinds.get_mut(r.i as usize) {
+                *e = r.kind;
+            }
+            if let Some(e) = hm.addrs.get_mut(r.i as usize) {
+                *e = r.addr;
+            }
+            hm.set_cb(r.i, r.cb);
+            hm.set_tex(r.i, r.tex);
+        }
+    });
+    if ensured_count > 0 {
+        ENSURED.fetch_add(ensured_count, Relaxed);
         // SAFETY: slots of our live heaps, CPU-only shadow handles as sources.
         unsafe {
             copy_pairs(&g.device, &shadow_pairs, copy_step, copy_kind);
@@ -1137,16 +1287,12 @@ fn locate_in_all<'a>(
     hint: Option<&'a HostHeap>,
 ) -> Option<(&'a HostHeap, u32)> {
     let check = |h: &'a HostHeap| -> Option<(&'a HostHeap, u32)> {
-        if h.title_step == 0 || src < h.title_start {
+        if src < h.title_start || src >= h.title_end {
             return None;
         }
         let off = src - h.title_start;
-        let idx = off / h.title_step;
-        if idx < u64::from(h.shadow_count) {
-            Some((h, idx as u32))
-        } else {
-            None
-        }
+        let idx = if h.title_shift != 0 { off >> h.title_shift } else { off / h.title_step };
+        Some((h, idx as u32))
     };
     if let Some(h) = hint
         && let Some(found) = check(h)
@@ -1180,14 +1326,14 @@ pub fn relocate_table(
     let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
     let mut cbs_len = 0usize;
     let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
-    let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 128];
-    let mut strides_buf = [0u32; 128];
+    let mut srcs = [const { std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit() }; 128];
+    let mut strides_buf = [const { std::mem::MaybeUninit::<u32>::uninit() }; 128];
     let mut dst_start = D3D12_CPU_DESCRIPTOR_HANDLE::default();
     let mut copy_step = 0usize;
     let mut need_fence = 0u64;
     let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     let mut any_null = false;
-    // Runs 100% under `HEAPS.read()` â€” never blocks `prepare_table`, `strides_of`, or other threads!
+    // Runs 100% under `HEAPS.read()` -- never blocks `prepare_table`, `strides_of`, or other threads!
     let (slot, cache_hit) = with_read(|all| {
         let h = all.get(&(heap as usize))?;
         if h.visible.is_none() || h.dyn_len == 0 || title_index.saturating_add(n) <= h.count || n > h.dyn_len {
@@ -1255,12 +1401,13 @@ pub fn relocate_table(
                 }
             }
             if let Some(from) = from_opt {
-                srcs[k as usize] = from;
+                srcs[k as usize].write(from);
                 tag_mix ^= (from.ptr as u64).rotate_left(17) ^ u64::from(stride);
             } else {
+                srcs[k as usize].write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 });
                 any_null = true;
             }
-            strides_buf[k as usize] = stride;
+            strides_buf[k as usize].write(stride);
             tags_hash = (tags_hash ^ tag_mix).wrapping_mul(0x100000001b3);
         }
         let (slot, hit) = {
@@ -1287,18 +1434,19 @@ pub fn relocate_table(
         };
         if !hit {
             dst_start = handle(visible_start, step, slot);
-            for k in 0..n {
-                // `slot + k` is exclusively reserved for this call by `dyn_ring`, so writing its stride is race-free.
-                h.set_visible_stride(slot + k, strides_buf[k as usize]);
-            }
+            // SAFETY: `strides_buf[..n]` was initialized in the loop above.
+            let strides_slice = unsafe { std::slice::from_raw_parts(strides_buf.as_ptr().cast::<u32>(), n as usize) };
+            h.set_visible_strides(slot, strides_slice);
             RELOCATED.fetch_add(1, Relaxed);
         }
         Some((slot, hit))
     })?;
     if !cache_hit {
+        // SAFETY: `srcs[..n]` was initialized in the loop above.
+        let srcs_slice = unsafe { std::slice::from_raw_parts_mut(srcs.as_mut_ptr().cast::<D3D12_CPU_DESCRIPTOR_HANDLE>(), n as usize) };
         if any_null {
             let null_handle = null_srv_slot(&g.device)?;
-            for s in &mut srcs[..n as usize] {
+            for s in srcs_slice.iter_mut() {
                 if s.ptr == 0 {
                     *s = null_handle;
                 }
@@ -1310,7 +1458,7 @@ pub fn relocate_table(
         }
         // Execute ONE batched `CopyDescriptors` call OUTSIDE `HEAPS` lock so all 8 worker threads copy in parallel!
         // SAFETY: `dst_start..` is exclusively reserved in our dynamic ring; all `srcs` are live CPU-only shadow slots.
-        unsafe { copy_contiguous_dst(&g.device, dst_start, &srcs[..n as usize], copy_step, copy_kind) };
+        unsafe { copy_contiguous_dst(&g.device, dst_start, srcs_slice, copy_step, copy_kind) };
     }
     for r in &cbs_stack[..cbs_len] {
         r.run_or_record(placed);
@@ -1497,14 +1645,20 @@ pub fn made(heap: This) {
             (count, 0, 0)
         };
         let bit_words = ((shadow_count as usize) + 63) / 64;
+        let title_start = (*heap.cast::<DescriptorHeap>()).start;
+        let title_step = u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32));
+        let title_end = title_start.saturating_add(u64::from(shadow_count).saturating_mul(title_step));
+        let title_shift = if title_step.is_power_of_two() { title_step.trailing_zeros() } else { 0 };
         let h = HostHeap {
             sources: if visible.is_some() { vec![(0, 0); count as usize] } else { Vec::new() },
             cbs: FastMap::default(),
             cbs_bits: vec![0; bit_words],
             textures: FastMap::default(),
             tex_bits: vec![0; bit_words],
-            title_start: unsafe { (*heap.cast::<DescriptorHeap>()).start },
-            title_step: u64::from(nova_d3d12x::heap::increment(d.kind).unwrap_or(32)),
+            title_start,
+            title_step,
+            title_end,
+            title_shift,
             kinds: vec![0; shadow_count as usize],
             addrs: vec![0; if kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV { shadow_count as usize } else { 0 }],
             strides: vec![0; strides_cpu_len],
