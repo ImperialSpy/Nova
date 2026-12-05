@@ -63,6 +63,19 @@ pub struct ListStates {
 impl ListStates {
     /// `t` is to be in `wanted` from here on in `list`: a barrier if the list already used it in another state.
     pub fn want(&mut self, list: &ID3D12GraphicsCommandList, t: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        // Drain the batched barriers first: `want_batched` queues a transition and updates the
+        // logical state at once, but the GPU has not run it yet. An immediate barrier emitted here
+        // would name that not-yet-reached state as its before-state (a wrong before-state hangs
+        // the GPU with no word from the debug layer, see the header of this file) and would jump
+        // ahead of the queued barriers in the command stream. Flushing first makes the logical
+        // state match the GPU state again, so the barrier below names a state the texture is
+        // really in. This is a no-op when nothing is pending (the common case: `set_common`
+        // already flushed at draw.rs:2658), and `flush` takes no lock and calls back into
+        // nothing, so there is no reentrancy here. The callers that can reach this with pending
+        // work are the twin copies (`twin::use_colour`/`use_depth` -> `copy`/`copy_stencil`),
+        // called from `transition_tex` inside `set_common` between `want_batched` calls and the
+        // flush at its end, and from `set_targets` before its own flush.
+        self.flush(list);
         let key = t.as_raw() as usize;
         // NOVA_LITWATCH (draw/litwatch.rs): the lit target put in a state (first use in the list, or a change).
         if crate::draw::litwatch::on() && self.map.get(&key).is_none_or(|e| e.1 != wanted) {

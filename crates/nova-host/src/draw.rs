@@ -557,6 +557,14 @@ pub fn closing(l: &mut NovaList) {
     }
 }
 
+/// Invalidate both roots' prepped tables (draw.rs:135-148), for callers outside draw.rs:
+/// `State.roots` is private to this module, so present.rs cannot call `Root::clear_prepped`
+/// itself. Same two lines `command_inner` runs for Targets/Copy/ClearUav/Barrier.
+pub(crate) fn clear_prepped(l: &mut NovaList) {
+    l.draw.roots[0].clear_prepped();
+    l.draw.roots[1].clear_prepped();
+}
+
 pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32, stencil: u8) {
     // On unless NOVA_DEPTH_CLEAR=0 (once it removed the device; since 878abcb it runs, and without it depth is never
     // cleared).
@@ -570,6 +578,10 @@ pub fn clear_depth(l: &mut NovaList, view: &TargetRecord, flags: u32, depth: f32
     };
     crate::twin::use_depth(l, &t, if flags & 1 != 0 { crate::twin::DepthUse::Overwrite } else { crate::twin::DepthUse::Write });
     l.states.want(&l.list, &t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    // A clear rewrites the texture: root tables prepped against its old contents are stale from
+    // here on (same invalidation Targets/Copy/ClearUav/Barrier do in command_inner).
+    l.draw.roots[0].clear_prepped();
+    l.draw.roots[1].clear_prepped();
     // SAFETY: an open list, the texture in DEPTH_WRITE from here on (states.rs), our slot.
     unsafe { l.list.ClearDepthStencilView(slot, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, None) };
     l.held.push(t);
@@ -2361,6 +2373,22 @@ fn bind(l: &mut NovaList, compute: bool) -> bool {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
     };
+    // Bug 1 — recheck the builder guard AFTER the wait above, on the pipeline that is
+    // actually about to be bound. The pre-bind check (builder_off, in Dispatch and in
+    // Indirect) only saw the pipeline as it was before the wait: when it was not ready
+    // yet, builder_off() returned false ("not a builder"), ready_or_wait() then waited
+    // up to 2 s (NOVA_PSO_WAIT=1), and the pipeline that came back could be a builder
+    // program — which bind() then issued as a dispatch. The first time a builder
+    // program ran whole it wrote garbage over the title's objects (see builder_off).
+    // This is the choke point: every compute dispatch (direct Dispatch and Indirect
+    // kind 2) goes through bind(l, true), so one check here closes the race for both,
+    // including the time Indirect spends in clamp() between its early check and bind().
+    // Graphics binds are untouched (compute == false): a builder program is a compute
+    // program (pso.rs builder_of requires a Cs stage; HostPipeline.compute is
+    // Kind::Compute), and bind_mesh() already refuses compute pipelines.
+    if compute && builder_blocked(hp) {
+        return false;
+    }
     if hp.skipped
         || hp.compute != compute
         || (!compute && hp.stages.first().is_some_and(|s| s.shader.stage == "mesh"))
@@ -2399,18 +2427,36 @@ pub static ROOT_CB_COPIES: AtomicU64 = AtomicU64::new(0);
 /// (run skip, a dispatch, 80 s in).
 pub static BUILDER_OFF: AtomicU64 = AtomicU64::new(0);
 
-fn builder_off(l: &NovaList) -> bool {
+/// Whether the title's structure builder runs in this process (NOVA_BVH_BUILDER=1).
+/// Off by default; read once. Note this is the nova-host switch — the old runtime's
+/// NVRT_BVH_BUILDER is a different variable, read elsewhere (lib.rs install() only
+/// consults NOVA_BVH_BUILDER for the NVRT_BVH_MISS default).
+fn builder_enabled() -> bool {
     static RUNS: OnceLock<bool> = OnceLock::new();
-    if *RUNS.get_or_init(|| std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    *RUNS.get_or_init(|| std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// True when `hp` is a builder pipeline and the builder is disabled: the dispatch must
+/// be left out. Counts the refusal in BUILDER_OFF. Callers that already screened the
+/// ready pipeline with builder_off() never reach here for it, so each dispatch attempt
+/// is counted once.
+fn builder_blocked(hp: &crate::pso::HostPipeline) -> bool {
+    if hp.builder && !builder_enabled() {
+        BUILDER_OFF.fetch_add(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn builder_off(l: &NovaList) -> bool {
+    if builder_enabled() {
         return false;
     }
     let Some(hp) = crate::pso::ready(l.draw.pipeline as This) else {
         return false;
     };
-    if hp.builder {
-        BUILDER_OFF.fetch_add(1, Relaxed);
-    }
-    hp.builder
+    builder_blocked(hp)
 }
 
 /// Indirect executions run on the host, and left out (pipeline not ready, arguments outside memory the GPU reads).

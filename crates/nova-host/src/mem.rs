@@ -1073,6 +1073,13 @@ pub fn free_physical_pages(pages: &[u64]) {
 
 /// XMemMapPhysicalPages (None: unmap).
 pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
+    // Drain pending async submits before taking `MEM`'s write lock: `XMem::map_physical_pages` may
+    // call `CardHost::map_tiles` (`UpdateTileMappings` directly on `g.queue`), which must not
+    // overtake earlier guest submissions still queued on `nova-send`. Draining before `with()`
+    // avoids an AB-BA deadlock with `nova-send` acquiring `MEM` inside `placed::record_for_submit`.
+    if count > 0 {
+        crate::present::flush_submit_queue();
+    }
     let (r, region, is_reserved) = with(|x| {
         let region = x.region(at).map(|g| (g.start, g.len, g.backing));
         let is_reserved = x.reserved_tile(at).is_ok();
@@ -1161,6 +1168,12 @@ pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
 
 /// CopyPageMappingsBatchX: maps 64 KiB page ranges from `pool` into GPU-only reserved slices via UpdateTileMappings.
 pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
+    // Drain pending async submits before taking `MEM`'s write lock so `CardHost::map_tiles`
+    // (`UpdateTileMappings` directly on `g.queue`) cannot overtake earlier guest submissions still
+    // queued on `nova-send`, without deadlocking `nova-send`'s `MEM` lookups in `placed`.
+    if !batches.is_empty() {
+        crate::present::flush_submit_queue();
+    }
     let mut unmapped: Vec<(u64, u64)> = Vec::new();
     with(|x| {
         for &(dest_va, ranges) in batches {

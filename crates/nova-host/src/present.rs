@@ -930,6 +930,10 @@ impl HostList for NovaList {
         // NOVA_CLEAR_TEST=1: the title's clears in magenta (whether a cleared target reaches the screen at all).
         static TEST: OnceLock<bool> = OnceLock::new();
         let color = if *TEST.get_or_init(|| std::env::var("NOVA_CLEAR_TEST").is_ok_and(|v| v == "1")) { [1.0, 0.0, 1.0, 1.0] } else { color };
+        // A clear rewrites the texture: root tables prepped against its old contents are stale from
+        // here on (same invalidation Targets/Copy/ClearUav/Barrier do in command_inner, draw.rs).
+        // Via draw::clear_prepped: State.roots is private to draw.rs.
+        crate::draw::clear_prepped(self);
         // SAFETY: an open list; the texture in RENDER_TARGET from here on (states.rs); our slot.
         unsafe { self.list.ClearRenderTargetView(slot, &color, None) };
         self.held.push(texture);
@@ -1100,7 +1104,7 @@ fn wait_submitted(v: u64) {
     }
 }
 
-fn flush_submit_queue() {
+pub(crate) fn flush_submit_queue() {
     let target = SUBMIT_RESERVED.load(std::sync::atomic::Ordering::Acquire);
     wait_submitted(target);
 }

@@ -1336,7 +1336,19 @@ pub fn alias_view(
                 && let Some((f, plane)) = nova_d3d12x::format::depth_srv_of(host, named)
                 && let Some(c) = crate::twin::colour_for(device, &out, plane == 1)
             {
-                (c, f)
+                // `f` is the SRV format of the depth texture (`depth_srv_of`), but `c` is the
+                // twin, not that texture: a stencil twin is R8_TYPELESS and a depth-plane twin
+                // is R32_TYPELESS, so a UAV in `f` (47/46 for R24G8, 22/21 for R32G8X24) names
+                // a depth-stencil family the twin is not in, and the view is refused (or the
+                // device removed). The UAV format follows the twin's own format, as
+                // descriptor.rs:1906-1913 already does for the descriptor path.
+                // `c` is live: `colour_for` just made it or looked it up.
+                let uav_fmt = match c.GetDesc().Format {
+                    DXGI_FORMAT_R8_TYPELESS => 62, // R8_UINT, the stencil twin's UAV form
+                    DXGI_FORMAT_R32_TYPELESS => 41, // R32_FLOAT, the depth-plane / R32 twin's
+                    _ => f, // R16_TYPELESS twin: `f` is 56 (R16_UNORM), already a valid UAV format
+                };
+                (c, uav_fmt)
             } else {
                 ALIASED[2].fetch_add(1, Relaxed);
                 return None;

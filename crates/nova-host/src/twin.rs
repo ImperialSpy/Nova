@@ -547,7 +547,7 @@ fn restore_depth_state(l: &mut NovaList, a: &ID3D12Resource, b: &ID3D12Resource)
 
 /// Whether `t` is a twin.
 pub fn is_twin(t: &ID3D12Resource) -> bool {
-    ANY.load(Relaxed) && with(|all| all.by_colour.contains_key(&(t.as_raw() as usize)))
+    ANY.load(Relaxed) && with_read(|all| all.by_colour.contains_key(&(t.as_raw() as usize)))
 }
 
 /// The twin of host depth texture `depth`, if one was made.
@@ -555,7 +555,7 @@ pub fn twin_of(depth: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !ANY.load(Relaxed) {
         return None;
     }
-    with(|all| all.by_depth.get(&(depth.as_raw() as usize)).map(|t| t.colour.clone()))
+    with_read(|all| all.by_depth.get(&(depth.as_raw() as usize)).map(|t| t.colour.clone()))
 }
 
 fn copy(l: &mut NovaList, dst: &ID3D12Resource, src: &ID3D12Resource) {
