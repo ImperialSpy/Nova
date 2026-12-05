@@ -61,7 +61,7 @@ card with a recent driver, and **your own dump** of the title's console release.
    Windows may say the publisher is unknown (the file is not signed): "More
    info", then "Run anyway".
 4. The first start preloads the shaders in [the preload window](#the-preload-window).
-   Skip (or Esc) starts the game at once, and what is done is kept.
+   Play now (or Enter, or Esc) starts the game at once, and what is done is kept.
 
 - Settings saved in the F1 menu win over `Start-Nova.cmd`'s. Anything after the
   file name goes to `nova.exe play`: `Start-Nova.cmd --fps 60`, or
@@ -161,14 +161,15 @@ TOOLS > PRELOAD SHADERS, with `nova.exe play --preload` or with
 `nova.exe preload`. The preload shows its progress in a window of its own: a
 wireframe brain whose neurons light up from its centre outwards as the work goes
 on, a ring for the whole preload, the percentage, which of the three steps it is
-at (translating the shaders, building the pipelines, storing the pipeline
-library), the counts, and about how long is left.
+at (translating the shaders, building the pipelines, storing them for loading),
+the counts, about how long is left, and the preload's log.
 
-Skip (or Esc, or closing the window) asks, then stops the preload and starts the
-game. What was done is kept, and the next preload goes on from there.
-`NVRT_PRELOAD_WINDOW=0` shows the progress in the console only. The window is
-drawn on the CPU, on a thread of its own, so it uses nothing of the graphics card
-the pipelines are built on.
+Play now (or Enter, or Esc) stops the preload and starts the game. What was done
+is kept, and the next preload goes on from there. Quit (or closing the window)
+stops it and starts nothing. With `NVRT_PRELOAD_CONTROLS=1` the window also has
+load presets and a pause button. `NVRT_PRELOAD_WINDOW=0` shows the progress in
+the console only. The window is drawn on the CPU, so it uses nothing of the
+graphics card the pipelines are built on.
 
 ## Frame generation: what your card supports
 
