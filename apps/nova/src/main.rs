@@ -37,7 +37,7 @@ use nvrt_core::i18n;
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside nova.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is
 /// older: Windows 10's stops at shader model 6.5, and the translated shaders
-/// are 6.6 (`Nova play` fetches it there; 2026-11-27, an RTX 3060 on
+/// are 6.6 (`nova play` fetches it there; 2026-11-27, an RTX 3060 on
 /// Windows 10 22H2 had every pipeline refused). Without the folder, nothing changes.
 ///
 /// A `D3D12Core.dll` there of another version (other forks' guides put 1.618
@@ -170,7 +170,7 @@ pub(crate) fn on_wine() -> bool {
 
 /// Asks Windows for the Agility SDK version of the `D3D12\D3D12Core.dll`
 /// beside this program, or for its own runtime where there is none. First
-/// thing in `main`, and again after `Nova play` fetched the file: Windows
+/// thing in `main`, and again after `nova play` fetched the file: Windows
 /// reads `D3D12SDKVersion` when Direct3D 12 is first used.
 #[cfg(windows)]
 pub(crate) fn match_d3d12_core() {
@@ -341,7 +341,7 @@ fn check_d3d12_beside() {
 
 #[derive(Parser)]
 #[command(
-    name = "Nova",
+    name = "nova",
     version,
     about = i18n::text("cli.about")
 )]
@@ -746,7 +746,7 @@ fn main() -> Result<()> {
     }
     // Their shader cache key and pipelines must be the ones a start uses,
     // and standalone shaders/warm/preload clear stale translator artifacts and
-    // stamp `translator.txt` so the next `Nova play` keeps what they built.
+    // stamp `translator.txt` so the next `nova play` keeps what they built.
     #[cfg(windows)]
     if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
         let named_cache = nvrt_core::folders::cache_named();
@@ -754,6 +754,19 @@ fn main() -> Result<()> {
         if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
             play::clear_stale_shaders(named_cache);
         }
+    }
+    // A start of the game always leaves a log: a direct `run --execute` that names
+    // no file (`NVRT_LOG_FILE`) gets one beside the play logs (`NVRT_LOG_FILE=off`:
+    // none, this window only).
+    #[cfg(windows)]
+    if let Command::Run { execute: true, .. } = &cli.command
+        && std::env::var_os("NVRT_LOG_FILE").is_none()
+        && let Some(log) = play::run_log()
+    {
+        println!("Log: {}", log.display());
+        // SAFETY: before logging is set up and before any thread of ours reads the
+        // environment, as `play` sets its settings.
+        unsafe { std::env::set_var("NVRT_LOG_FILE", &log) };
     }
     nvrt_core::logging::init("info");
     match cli.command {
@@ -877,7 +890,7 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::ShaderModel => {
-            // The card asked: the game's (`Nova play` reads the last line, the model).
+            // The card asked: the game's (`nova play` reads the last line, the model).
             if let Some(card) = nvrt_hle::streamline::adapter_name() {
                 println!("card {card}");
             }
@@ -918,11 +931,11 @@ fn main() -> Result<()> {
             nvrt_hle::runtime::set_title_args(title_args);
             // MFG Unlocker named by the script launcher (`build-Nova.ps1 -ForceMfg` sets
             // NVRT_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
-            // MFG Unlocker when the F1 menu (or Nova-settings.txt) turned it on: `Nova play`
+            // MFG Unlocker when the F1 menu (or Nova-settings.txt) turned it on: `nova play`
             // names the DLL itself in `NVRT_MFG_UNLOCKER_DLL`, while this path — what
             // scripts\build-Nova.ps1 and the Steam program that runs it use — only ever set
             // `NVRT_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
-            // game. Only a start that runs the title loads it (`Nova run` without `--execute`
+            // game. Only a start that runs the title loads it (`nova run` without `--execute`
             // binds the image and stops).
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
@@ -1082,7 +1095,7 @@ mod tests {
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(
-            std::iter::once("Nova")
+            std::iter::once("nova")
                 .chain(args.iter().copied())
                 .chain(job_args.iter().copied()),
         )?;
@@ -1293,7 +1306,7 @@ mod tests {
     fn preload_used_and_all_are_mutually_exclusive() {
         use clap::Parser;
 
-        assert!(super::Cli::try_parse_from(["Nova", "preload", "--used", "--all"]).is_err());
+        assert!(super::Cli::try_parse_from(["nova", "preload", "--used", "--all"]).is_err());
     }
 
 }

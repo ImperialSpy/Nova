@@ -123,7 +123,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // it against 30.9 without, 88 against 38 MB a frame of title memory
     // copied for the card and 21.6 against 0.8 MB a frame copied back.
     // Not applied when the title's FidelityFX path is asked for (DLSS,
-    // frame generation, `NVRT_FSR_PATH`: `Nova run` says so).
+    // frame generation, `NVRT_FSR_PATH`: `nova run` says so).
     patches: &[
         CodePatch {
             name: "upscaler choice",

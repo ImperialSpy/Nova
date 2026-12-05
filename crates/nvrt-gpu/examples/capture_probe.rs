@@ -1,6 +1,6 @@
 //! What a recorded frame (`NVRT_RECORD`, `docs/replay.md`) bound for one
 //! pipeline, read from the capture's files alone: no device is made and
-//! nothing is run (`Nova replay` hangs some cards).
+//! nothing is run (`nova replay` hangs some cards).
 //!
 //!     cargo run --release -p nvrt-gpu --example capture_probe -- <capture-n folder> <text> [ids]
 //!

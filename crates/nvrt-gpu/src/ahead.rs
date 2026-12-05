@@ -198,7 +198,7 @@ fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
 }
 
 /// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
-/// in store. Never starts [`fill`], so tools like `Nova warm` do not spawn it.
+/// in store. Never starts [`fill`], so tools like `nova warm` do not spawn it.
 pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
     if first() == 0 || !CARD_WANTED.load(Ordering::Relaxed) {
         return None;

@@ -2961,7 +2961,7 @@ mod tests {
             .collect();
 
         // `keep_alive = true`: live gameplay (`Pending::made` holds every `HostPipeline`).
-        // `keep_alive = false`: `Nova warm` (`known::make` drops each `HostPipeline` right
+        // `keep_alive = false`: `nova warm` (`known::make` drops each `HostPipeline` right
         // after compiling it, which without `ROOT_SIGNATURES` destroys the driver root
         // signature on every PSO and forces full driver recreation on the next!).
         let uncached_batch = |keep_alive: bool| {
@@ -3094,7 +3094,7 @@ mod tests {
         );
         eprintln!(
             "bench 500 HostPipeline root signatures (25 unique layouts, {ROUNDS} rounds):\n  \
-             NVRT_ROOT_CACHE=0 (Nova warm drop-each): median {med_off_drop:.3} ms\n  \
+             NVRT_ROOT_CACHE=0 (nova warm drop-each): median {med_off_drop:.3} ms\n  \
              NVRT_ROOT_CACHE=0 (live keep-alive):        median {med_off_keep:.3} ms\n  \
              NVRT_ROOT_CACHE=1 (cold 25 misses+475 hits): median {med_cold:.3} ms ({:.2}x vs drop-each, {:.2}x vs keep-alive)\n  \
              NVRT_ROOT_CACHE=1 (warm 500 hits):           median {med_warm:.3} ms ({:.1}x vs drop-each, {:.1}x vs keep-alive)",

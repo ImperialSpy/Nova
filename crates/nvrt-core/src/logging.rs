@@ -6,7 +6,8 @@
 //! logs info and above whatever the filter asks for.
 //!
 //! `NVRT_LOG_FILE=<path>`: every line is added to that file too, without
-//! colours (`Nova play` names one for each start).
+//! colours (`nova play` names one for each start, and so does `Nova
+//! run --execute` when this is unset). `off`, `0` or empty: no file.
 //!
 //! Lines are written by a thread of their own: the thread that logs only
 //! hands its formatted line over. Written where they were logged, every line
@@ -18,6 +19,10 @@
 //! Ryzen 7 H 260). A line that finds the queue full is dropped and counted,
 //! never waited for. `NVRT_LOG_SYNC=1`: written where they are logged,
 //! as before.
+//!
+//! Every line goes through [`crate::hide::scrub_bytes`] on its way out: once
+//! the title is known, its names (folder, executable, manifest) are written
+//! as `XboxRetailGame.01`, in the console and in the file.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +143,7 @@ fn write_lines_to(
     counters: &Counters,
 ) {
     while let Ok((to, bytes)) = lines.recv() {
+        let bytes = crate::hide::scrub_bytes(&bytes).unwrap_or(bytes);
         match to {
             To::Console => {
                 let _ = console.write_all(&bytes);
@@ -158,6 +164,14 @@ fn write_lines_to(
             }
         }
     }
+}
+
+/// The file `NVRT_LOG_FILE` names; empty, `off` or `0`: none.
+fn log_file_named() -> Option<std::ffi::OsString> {
+    std::env::var_os("NVRT_LOG_FILE").filter(|path| {
+        let text = path.to_string_lossy();
+        !(text.trim().is_empty() || text.eq_ignore_ascii_case("off") || text == "0")
+    })
 }
 
 /// Waits, at most `most`, until every line handed to the writing thread
@@ -203,7 +217,7 @@ pub fn init(default_level: &str) {
             }
         }
     };
-    let file = std::env::var_os("NVRT_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
+    let file = log_file_named().and_then(|path| open(&path));
     let sync = sync_enabled(std::env::var_os("NVRT_LOG_SYNC").as_deref());
     if !sync {
         let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
@@ -230,11 +244,57 @@ pub fn init(default_level: &str) {
         }
         // No thread for the lines: written where they are logged after all
         // (the file was handed to the thread that did not start).
-        let file = std::env::var_os("NVRT_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
+        let file = log_file_named().and_then(|path| open(&path));
         init_sync(filter, file);
         return;
     }
     init_sync(filter, file);
+}
+
+/// A line written where it was logged (`NVRT_LOG_SYNC=1`): gathered,
+/// then scrubbed of the title's names and written whole when the layer is
+/// done with it.
+struct Direct {
+    to: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+    bytes: Vec<u8>,
+}
+
+impl Write for Direct {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        let bytes = crate::hide::scrub_bytes(&bytes).unwrap_or(bytes);
+        match &self.to {
+            Some(file) => {
+                let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(&bytes);
+            }
+            None => {
+                let _ = std::io::stderr().write_all(&bytes);
+            }
+        }
+    }
+}
+
+/// Makes a [`Direct`] line for the console (`to` is `None`) or the file.
+struct DirectTo(Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DirectTo {
+    type Writer = Direct;
+    fn make_writer(&'a self) -> Direct {
+        Direct { to: self.0.clone(), bytes: Vec::with_capacity(256) }
+    }
 }
 
 /// Lines written where they are logged (`NVRT_LOG_SYNC=1`), as before.
@@ -243,12 +303,12 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         tracing_subscriber::fmt::layer()
             .with_target(true)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(DirectTo(Some(std::sync::Arc::new(std::sync::Mutex::new(file)))))
     });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(DirectTo(None)))
         .with(file)
         .try_init();
 }

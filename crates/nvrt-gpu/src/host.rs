@@ -2374,7 +2374,7 @@ fn create() -> anyhow::Result<Host> {
             sm => tracing::error!(
                 model = %sm.map_or("unknown".to_owned(), |sm| format!("{}.{}", sm.0, sm.1)),
                 "host shader model below 6.6: no translated shader can run here. On Windows 10, \
-                 `Nova play` fetches Microsoft's newer Direct3D 12 runtime (D3D12\\D3D12Core.dll \
+                 `nova play` fetches Microsoft's newer Direct3D 12 runtime (D3D12\\D3D12Core.dll \
                  beside nova.exe); otherwise update the graphics driver"
             ),
         }
@@ -19190,8 +19190,6 @@ struct Meter {
     budget: pacing::Window,
     samples: Option<Vec<u128>>,
     intervals: Vec<f32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
 }
 
 /// The length of each presented frame, in tenths of a millisecond (diagnostics builds):
@@ -19284,7 +19282,6 @@ impl Meter {
             budget: pacing::Window::default(),
             samples: std::env::var_os("NVRT_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
-            caption: None,
         }
     }
 
@@ -19974,15 +19971,8 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
+        // The caption is ours alone: "Nova" and the rates. The title's own text is
+        // not kept (the window is named "Nova" when it is made, lifecycle.rs).
         // With frame generation showing more frames than are rendered, both rates.
         // (With the build's name, so a player can tell which exe runs: #306, #307.)
         let build = crate::start_notice::BUILD;
@@ -19990,7 +19980,7 @@ impl Meter {
             1 => format!(" | Nova {build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | Nova {build} {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -20628,7 +20618,7 @@ impl Host {
     }
 
     /// Lets the swap chain and what presents with it go, once everything
-    /// sent has run (`Nova upscaler-check`: before Streamline is shut
+    /// sent has run (`nova upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);

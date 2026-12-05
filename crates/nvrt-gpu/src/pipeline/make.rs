@@ -160,10 +160,15 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
     }
 }
 
-/// Configuration for opt-in skipping of ray-tracing compute passes while the
-/// structure builder is off. Independently selectable from `NVRT_BVH_NO_HIT`
-/// so miss-only shaders and skipped producers can be A/B compared separately
-/// against the same baseline; always off when `NVRT_BVH_BUILDER=1`.
+/// Skipping of ray-tracing compute passes while the structure builder is off
+/// (on by default; `NVRT_RT_SKIP_DEAD=0` / `NVRT_RT_SKIP_GATHER_COPY=0`
+/// keep them). Every ray they trace misses, so they only cost card time.
+/// Independent of `NVRT_BVH_NO_HIT`; always off when `NVRT_BVH_BUILDER=1`
+/// or hardware ray tracing is on.
+///
+/// RTX 4070 Ti SUPER, 1440p without an upscaler, the same view held for 85 s
+/// in two runs: the title's lists took 31.9 ms of card time a frame instead of
+/// 33.4 (26.7 -> 28.0 fps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
@@ -177,8 +182,8 @@ impl DeadRtPolicy {
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
-        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
-        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
+        let skip_dead = !builder_on && skip_dead_env.is_none_or(|v| v != "0");
+        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_none_or(|v| v != "0");
         Self {
             skip_dead,
             skip_gather_copy,
@@ -199,7 +204,7 @@ impl DeadRtPolicy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
                     skip_gather_copy = policy.skip_gather_copy,
-                    "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
+                    "ray-tracing compute passes skipped while ray tracing is off"
                 );
             }
             policy
@@ -3165,15 +3170,15 @@ mod tests {
     }
 
     #[test]
-    fn dead_rt_policy_is_opt_in_independent_and_blocked_when_builder_is_on() {
+    fn dead_rt_policy_is_on_by_default_independent_and_blocked_when_builder_is_on() {
         use std::ffi::OsStr;
         let s = OsStr::new;
 
         assert_eq!(
             DeadRtPolicy::from_env(None, None, None),
             DeadRtPolicy {
-                skip_dead: false,
-                skip_gather_copy: false,
+                skip_dead: true,
+                skip_gather_copy: true,
             }
         );
         assert_eq!(
@@ -3184,14 +3189,14 @@ mod tests {
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, Some(s("1")), None),
+            DeadRtPolicy::from_env(None, Some(s("1")), Some(s("0"))),
             DeadRtPolicy {
                 skip_dead: true,
                 skip_gather_copy: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, Some(s("1"))),
+            DeadRtPolicy::from_env(None, Some(s("0")), None),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_gather_copy: true,

@@ -552,6 +552,14 @@ fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: O
     delta
 }
 
+/// The text of the title's top-level window: "Nova", never the name the
+/// title gives it (that would show the title's own name in the caption and
+/// the taskbar). The frame rate is added to it once frames are shown
+/// (nvrt-gpu host.rs).
+const WINDOW_NAME: PCWSTR = w!("Nova");
+/// [`WINDOW_NAME`] for [`CreateWindowExA`].
+const WINDOW_NAME_A: PCSTR = c"Nova".as_ptr().cast();
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -569,7 +577,9 @@ pub extern "system" fn CreateWindowExW(
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let name = if parent.is_null() && !name.is_null() { WINDOW_NAME } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window named "Nova").
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -597,7 +607,9 @@ pub extern "system" fn CreateWindowExA(
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let name = if parent.is_null() && !name.is_null() { WINDOW_NAME_A } else { name };
+    // SAFETY: the title's own arguments, forwarded (the size fitted, a
+    // top-level window named "Nova").
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,

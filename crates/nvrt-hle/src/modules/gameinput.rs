@@ -41,7 +41,7 @@ mod haptics;
 #[cfg(any(windows, test))]
 mod generic;
 
-/// `Nova pads`: the pads XInput lists, then what each generic HID pad
+/// `nova pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `NVRT_PAD_BUTTONS`).
 #[cfg(windows)]
 pub fn monitor_pads(seconds: u64) {
@@ -845,7 +845,7 @@ fn rumble_motors(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..6].copy_from_slice(b"Nova");
+        id[..4].copy_from_slice(b"Nova");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,

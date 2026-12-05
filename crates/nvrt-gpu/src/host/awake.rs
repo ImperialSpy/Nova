@@ -4,7 +4,7 @@
 //! driver takes that for a light load and lowers the clocks, and what comes
 //! next starts slow: a captured frame whose lists take 30 ms sent in one go
 //! takes 38-40 ms with waits of 1.2-2.4 ms between its submissions
-//! (`Nova replay --pace`).
+//! (`nova replay --pace`).
 //!
 //! One group of 64 threads counts on a compute queue, over and
 //! over: it takes one or two of the card's few thousand wave slots, and the

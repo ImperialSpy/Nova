@@ -1,4 +1,4 @@
-//! `Nova warm`: host pipelines made ahead of a run (`known_pipelines`), in
+//! `nova warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::HashSet;

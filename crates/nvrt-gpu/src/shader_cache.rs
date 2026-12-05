@@ -204,7 +204,7 @@ fn build() -> [u8; 32] {
         }
         // `NVRT_BVH_MISS` is in that list by its value, but whether rays
         // miss every node is that and the title's builder being off
-        // (`nvrt_shader::emit::bvh_miss`). `Nova play` sets the switch
+        // (`nvrt_shader::emit::bvh_miss`). `nova play` sets the switch
         // always and the menu's RAY TRACING sets the builder: under one key
         // a run with the builder was served the translations of the runs
         // without it, and a run without it those of a run with. Keyed only
@@ -298,7 +298,7 @@ pub(crate) fn translation() -> [u8; 32] {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`Nova shaders`): whether it was there already, or why it does
+/// for it (`nova shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {

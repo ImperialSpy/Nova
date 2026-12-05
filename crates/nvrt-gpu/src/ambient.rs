@@ -188,7 +188,7 @@ fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> boo
 /// title's own light whenever the builder runs): the diffuse light the
 /// title's resolve leaves is kept between `least` and `most` times the
 /// estimate, its detail inside the band, its swings and black rooms not.
-/// The estimate is `NVRT_AMBIENT`'s share (`Nova play` sets 0.8): with
+/// The estimate is `NVRT_AMBIENT`'s share (`nova play` sets 0.8): with
 /// it unset or a constant, the band does nothing, and says so once.
 /// (77137b9's third field, a share of its own, is not taken.)
 #[derive(Clone, Copy, PartialEq, Debug)]

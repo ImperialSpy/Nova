@@ -128,7 +128,7 @@ fn narrow_text(s: *const c_char) -> Option<String> {
 /// As documented: the title ends (suspended first, as on any end) and the
 /// game starts again in a new process; this never returns.
 /// The title relaunches itself (its own path from `GetModuleFileNameA`) with
-/// arguments from its configuration. The new `Nova run` gets the same
+/// arguments from its configuration. The new `nova run` gets the same
 /// options, the new executable, and the title's arguments after `--`
 /// (the title reads the whole command line).
 extern "system" fn launch_new_game(

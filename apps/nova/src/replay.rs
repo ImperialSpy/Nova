@@ -1,4 +1,4 @@
-//! `Nova replay`: a captured frame run again (docs/replay.md).
+//! `nova replay`: a captured frame run again (docs/replay.md).
 
 use std::path::PathBuf;
 

@@ -6315,6 +6315,35 @@ fn wc_bar_allowed_with_uav(mode: Option<&str>, cutoff: Option<u64>, len: u64, al
     }
 }
 
+/// `NVRT_READONLY_BAR=1` (off by default): the host copy of a title
+/// buffer the title made without unordered access, or that lies wholly in
+/// pages the title made GPU read-only ([`GPU_READONLY`]), is one buffer in
+/// card memory the CPU maps (Resizable BAR), as `wc_bar` does for
+/// write-combined ones, within the same room ([`wc_mapped_for`]): read-only
+/// host copies in BAR memory. Never read on the CPU: no shader is meant to
+/// write it, so there is no snapshot nor copy-back (CPU reads of that memory
+/// cross the bus uncached, some 30 MB/s).
+///
+/// RTX 4070 Ti SUPER, 1440p, the first ~155 s of gameplay, one run each
+/// (2026-12-02): 2,048 buffers, 139 MB; 35.8 fps against 32.1, 95th
+/// percentile 48.8 ms against 54.2, frames over 50 ms 5.6 % against 10.7 %,
+/// over 100 ms 0.28 % against 0.58 %, the worst 307 ms against 2,236.
+///
+/// shortcut: a shader that writes it through an unordered view of a larger
+/// resource over the same memory writes the copy on the card, and that does
+/// not come back to title memory (as for `wc_bar`).
+fn readonly_bar() -> bool {
+    crate::asked_for!("NVRT_READONLY_BAR")
+}
+
+/// Host copies made by [`readonly_bar`] since the start, and their bytes.
+static READONLY_BAR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether all of `[start, start + len)` lies in GPU read-only pages.
+fn all_gpu_readonly(start: u64, len: u64) -> bool {
+    len != 0 && writable_subranges(start, len).is_some_and(|w| w.is_empty())
+}
+
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -12451,6 +12480,36 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
+            entry.shadow = Some(Arc::new(shadow));
+            return BufferHit::Found(entry.shadow.clone());
+        }
+        // Shaders only read it (the title made it without unordered access,
+        // or all of it lies in pages the title made GPU read-only): with
+        // `NVRT_READONLY_BAR=1`, one buffer in card
+        // memory the CPU maps, as for `wc_bar`: the CPU writes the title's
+        // bytes straight into it at the refresh and shaders read it at the
+        // card's speed, with no second side and nothing to send up
+        // ([`readonly_bar`]).
+        if readonly_bar()
+            && (!entry.allow_uav || all_gpu_readonly(key.0, len))
+            && let Some((buffer, data)) = wc_mapped_for(size)
+        {
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x}, GPU read-only, mapped on the card", key.0)
+            });
+            let made = READONLY_BAR[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = READONLY_BAR[1].fetch_add(size, Ordering::Relaxed) + size;
+            if made.is_power_of_two() {
+                tracing::info!(
+                    made,
+                    mb = bytes >> 20,
+                    "GPU read-only title buffers whose host copy is card memory the CPU maps, since the start (NVRT_READONLY_BAR)"
+                );
+            }
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
             entry.shadow = Some(Arc::new(shadow));
             return BufferHit::Found(entry.shadow.clone());
         }

@@ -634,7 +634,7 @@ fn refuse(file: &str) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// The title's argument list: the program, then what was given after `--`.
-/// The host's own would be ours (`Nova run <exe> ...`), and the title
+/// The host's own would be ours (`nova run <exe> ...`), and the title
 /// looks at fixed places in it (`-skipToIIS` only as the first argument).
 struct TitleArgv {
     count: std::cell::UnsafeCell<i32>,
@@ -754,7 +754,7 @@ fn title_command_line() -> &'static (std::ffi::CString, Vec<u16>) {
 }
 
 /// The command line that matches [`__p___argv`]: the host's is ours
-/// (`Nova play <exe> --res ...`), options the title must not see. The
+/// (`nova play <exe> --res ...`), options the title must not see. The
 /// narrow line is the wide one in the ANSI code page, as Windows gives it
 /// (a character the code page lacks becomes its default character); a NUL
 /// inside an argument ends it there, as in [`title_argv`].

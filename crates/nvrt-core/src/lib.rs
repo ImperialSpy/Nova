@@ -11,6 +11,7 @@
 pub mod config;
 pub mod folders;
 pub mod i18n;
+pub mod hide;
 pub mod logging;
 pub mod pad;
 pub mod policy;

@@ -6,9 +6,9 @@
 //! `with_static_samplers`). The driver's cache on disk finds a pipeline again
 //! only where those places are the same. The title's pipelines are made by
 //! several threads in the order the title asks for them, so the places
-//! differed from run to run and from the processes of `Nova warm`:
+//! differed from run to run and from the processes of `nova warm`:
 //!
-//! - 120 pipelines made by `Nova warm --these` from a folder never used
+//! - 120 pipelines made by `nova warm --these` from a folder never used
 //!   before: 13.6 s the first time, 0.6 s again in the same order, 2.5 s in
 //!   the reverse order (compiled again), 0.6 s in the reverse order again.
 //! - The title started to its menu from a folder whose pipelines `Nova
@@ -86,7 +86,7 @@ pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// What `Nova warm` adds to its fingerprint: pipelines made with the
+/// What `nova warm` adds to its fingerprint: pipelines made with the
 /// samplers in another order are not the driver's to find again.
 pub(crate) fn order() -> Vec<u8> {
     if !on() {

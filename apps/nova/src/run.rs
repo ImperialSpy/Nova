@@ -345,6 +345,13 @@ pub fn run(
     use nvrt_hle::{HleResolver, HostPolicy};
     use nvrt_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // From here on the title's names (folder, executable, manifest) are
+    // written as `XboxRetailGame.01` in the log and in this window.
+    let exe_text = exe
+        .canonicalize()
+        .map_or_else(|_| exe.to_path_buf(), |p| crate::play::without_verbatim_prefix(&p));
+    nvrt_core::hide::title(&exe_text);
+
     if execute {
         check_cpu_features()?;
         // RAY TRACING on the card's cores where it has them, for both launchers.
@@ -772,7 +779,7 @@ pub fn run(
             title_dir.display(),
             if absent.len() == 1 { "it" } else { "them" },
         );
-        println!("missing dlls   {message}");
+        println!("missing dlls   {}", nvrt_core::hide::scrub(&message));
         // None of their imports can be bound, so the title stops at its first
         // call into one (the game, build 1.0.2.1, at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
@@ -801,7 +808,8 @@ pub fn run(
     let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
-            "bound          {name}: {} hle, {} host, {} title, {} missing",
+            "bound          {}: {} hle, {} host, {} title, {} missing",
+            nvrt_core::hide::scrub(name),
             report.hle,
             report.host,
             report.title,

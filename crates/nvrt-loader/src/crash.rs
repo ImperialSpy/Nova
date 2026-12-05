@@ -79,7 +79,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
-    eprint!("{text}");
+    eprint!("{}", nvrt_core::hide::scrub(&text));
     append_to_log(&text);
 }
 
@@ -95,6 +95,9 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    // The title's names (its folder, executable and manifest) as in the play log
+    // (nvrt-core hide.rs): crash logs get shared too.
+    let record = nvrt_core::hide::scrub(&record);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // Formatting directly into the file can append fragments separately.
     // Use one append, with no lock to acquire from an exception handler.

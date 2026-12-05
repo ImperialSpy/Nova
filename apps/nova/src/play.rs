@@ -1,4 +1,4 @@
-//! `Nova play`, and `Nova` started with no command at all (a double
+//! `nova play`, and `Nova` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's executable, is all
 //! there is to start. What `scripts\build-Nova.ps1` does, built in.
@@ -10,23 +10,23 @@
 //!
 //! NVIDIA's DLSS and frame generation files are NVIDIA's and are not part of
 //! this program. Where they are missing, the first start asks once whether to
-//! fetch them from NVIDIA's own GitHub (`Nova get-dlss` does it later);
+//! fetch them from NVIDIA's own GitHub (`nova get-dlss` does it later);
 //! without them the title runs with its own upscaling.
 //!
 //! AMD's FSR 3 frame generation files are AMD's, likewise: on a card without
 //! DLSS Frame Generation (or with FSR 3 chosen in F1) the first start asks
-//! once whether to fetch them from AMD's own GitHub (`Nova get-fsr`).
+//! once whether to fetch them from AMD's own GitHub (`nova get-fsr`).
 //!
 //! The one thing that goes beside the program: on a PC whose Direct3D 12 runs
 //! no shader model 6.6 (Windows 10's own stops at 6.5), Microsoft's newer
 //! runtime, `D3D12\D3D12Core.dll` from Microsoft's NuGet package, after asking
-//! (`Nova get-d3d12`). Windows loads it only from there (main.rs).
+//! (`nova get-d3d12`). Windows loads it only from there (main.rs).
 //!
 //! MFG Unlocker, someone else's mod that unlocks DLSS Frame Generation on RTX
 //! 20 and 30 cards, is an option (F1, MFG UNLOCKER; off by default, asked once
 //! on such a card): on, it is fetched from its author's GitHub release into
 //! `%LOCALAPPDATA%\Nova\mfg-unlocker` and loaded by this program at a start
-//! with DLSS frame generation on or ready (`Nova get-mfg` fetches it by
+//! with DLSS frame generation on or ready (`nova get-mfg` fetches it by
 //! hand). It writes its own logs and settings beside the program.
 
 use std::collections::BTreeMap;
@@ -223,7 +223,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("NVRT_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
-    // Pipelines the title makes are written down, for `Nova warm`
+    // Pipelines the title makes are written down, for `nova warm`
     ("NVRT_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
@@ -716,7 +716,7 @@ pub(crate) fn explain_preload() {
 const SHADER_FOLDERS: [&str; 2] = ["shaders", "pipelines"];
 
 /// The F1 menu's "CLEAR SHADER CACHE" (`NVRT_CLEAR_SHADERS=1` at the start
-/// it asks for, #496) and `Nova clear-shaders`: deletes what the title's
+/// it asks for, #496) and `nova clear-shaders`: deletes what the title's
 /// shaders were made into so far, so the next start makes them again (as the
 /// game goes, or all at once with a preload). Settings, saves and logs are not
 /// in the cache and stay; the graphics driver's own copies are in its shader
@@ -863,7 +863,7 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
-/// Runs `Nova preload` over the title's folder with this start's settings
+/// Runs `nova preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
 pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -963,7 +963,7 @@ fn title_folder_in(folder: &Path, configured: Option<&Path>) -> bool {
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
 /// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
 /// (or a mapped drive's) becomes `\\server\share\x`.
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
@@ -1051,7 +1051,7 @@ pub(crate) fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("Nova"))
 }
 
-/// `Nova pads`: the pad settings `Nova-settings.txt` holds (`NVRT_PAD_BUTTONS`,
+/// `nova pads`: the pad settings `Nova-settings.txt` holds (`NVRT_PAD_BUTTONS`,
 /// `NVRT_GENERIC_PADS`, `NVRT_DUALSENSE`) put into the environment, as a start puts them,
 /// so it shows what the game will read. One already in the environment is kept.
 pub fn pad_settings() {
@@ -1067,7 +1067,7 @@ pub fn pad_settings() {
     }
 }
 
-/// Where `Nova get-dlss` puts NVIDIA's files.
+/// Where `nova get-dlss` puts NVIDIA's files.
 fn nvidia_home() -> Result<PathBuf> {
     Ok(home()?.join("nvidia-sdk"))
 }
@@ -1106,7 +1106,7 @@ fn streamline_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
 }
 
-/// Where `Nova get-fsr` puts AMD's files.
+/// Where `nova get-fsr` puts AMD's files.
 fn amd_home() -> Result<PathBuf> {
     Ok(home()?.join("amd-fidelityfx"))
 }
@@ -1683,33 +1683,51 @@ pub(crate) fn stamp(seconds: u64) -> String {
 /// player's own start, 2026-11-26) had the same name, and one of them was
 /// left without a log.
 fn log_file(logs: &Path) -> Result<PathBuf> {
+    named_log(logs, LOG_PREFIX, OLD_LOG_PREFIXES)
+}
+
+/// A new log under `logs` named `<prefix><date>-<time>-<process>.log`, the ten
+/// newest of these (and of the `older` names) kept. They are ordered by the
+/// date in the name, not by the whole name: an older prefix can sort after the
+/// new one (`Nova-nvidia-play-` after `nova-play-`).
+fn named_log(logs: &Path, prefix: &str, older: &[&str]) -> Result<PathBuf> {
     std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
-    // By their stamps, not their names: by name, "Nova-play-" sorts
-    // before "play-", and the older logs were kept while ours went.
     let mut old: Vec<(String, PathBuf)> = std::fs::read_dir(logs)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| Some((log_stamp(&e.file_name().to_string_lossy())?.to_owned(), e.path())))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rest = std::iter::once(prefix).chain(older.iter().copied()).find_map(|p| name.strip_prefix(p))?;
+            Some((rest.to_owned(), e.path()))
+        })
         .collect();
     old.sort();
     for (_, gone) in old.iter().rev().skip(9) {
         let _ = std::fs::remove_file(gone);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
+    Ok(logs.join(format!("{prefix}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\build-Nova.ps1's
-/// are `Nova-nvidia-<date>-<time>-<pid>.log`, kept apart from these).
-const LOG_PREFIX: &str = "Nova-play-";
-
-/// The stamp of a log name of ours, or of one from before: `play-` until
-/// 2026-11-27, then `Nova-nvidia-play-` until the name was Nova (the
-/// folder carried over keeps them). `None` for other files.
-fn log_stamp(name: &str) -> Option<&str> {
-    [LOG_PREFIX, "Nova-nvidia-play-", "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
+/// The log of a direct `nova run --execute` when nothing names one
+/// (`NVRT_LOG_FILE` unset): `nova-run-<date>-<time>-<process>.log` beside
+/// the play logs, so every start of the game leaves a log. `None` when the
+/// folder cannot be made (the run goes on, logging to its window only).
+pub(crate) fn run_log() -> Option<PathBuf> {
+    named_log(&home().ok()?.join("logs"), RUN_LOG_PREFIX, &[]).ok()
 }
+
+/// The start of the log names of direct runs ([`run_log`]).
+const RUN_LOG_PREFIX: &str = "nova-run-";
+
+/// The start of the built-in launcher's log names (scripts\build-nova.ps1's
+/// are `nova-nvidia-<date>-<time>-<pid>.log`, kept apart from these).
+const LOG_PREFIX: &str = "nova-play-";
+
+/// Names [`LOG_PREFIX`] had before, whose logs are pruned with the new ones:
+/// `play-` until 2026-11-27, then `Nova-nvidia-play-` and `Nova-play-`.
+const OLD_LOG_PREFIXES: &[&str] = &["Nova-play-", "Nova-nvidia-play-", "play-"];
 
 /// Preparation can fail before the tracing subscriber has a log file.
 /// Keep that error where a player can find it after the console closes.
@@ -1889,7 +1907,7 @@ fn fetch_fsr(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `Nova get-fsr`.
+/// `nova get-fsr`.
 pub(crate) fn get_fsr() -> Result<()> {
     let to = amd_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -1931,7 +1949,7 @@ const FETCH_MFG: &str = include_str!("../../../scripts/get-mfg-unlocker.ps1");
 /// Windows in place of one of its own, so nothing is renamed or put beside the game.
 const MFG_DLL: &str = "MFGUnlocker.dll";
 
-/// Where `Nova get-mfg` puts MFG Unlocker.
+/// Where `nova get-mfg` puts MFG Unlocker.
 fn mfg_home() -> Result<PathBuf> {
     Ok(home()?.join("mfg-unlocker"))
 }
@@ -2045,12 +2063,12 @@ fn fetch_mfg(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `Nova get-mfg`: fetches it (F1's MFG UNLOCKER turns it on).
+/// `nova get-mfg`: fetches it (F1's MFG UNLOCKER turns it on).
 pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_mfg(&to)?;
-    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `Nova play --set NVRT_MFG_UNLOCKER=1`).");
+    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `nova play --set NVRT_MFG_UNLOCKER=1`).");
     Ok(())
 }
 
@@ -2145,9 +2163,9 @@ pub(crate) fn load_mfg() {
 
 /// The same for `Nova run` (what `scripts\build-Nova.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `NVRT_MFG_UNLOCKER=1` into the
-/// environment and never named the DLL — that was `Nova play`'s doing — so the mod was on in
+/// environment and never named the DLL — that was `nova play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
-/// `Nova play` uses (#955, #1089: with `NVRT_FRAMEGEN=1`, the one thing it unlocks), and
+/// `nova play` uses (#955, #1089: with `NVRT_FRAMEGEN=1`, the one thing it unlocks), and
 /// with that off it is left out and not fetched either; the reason is said in this window and in
 /// the start's log.
 pub(crate) fn load_mfg_from_menu() {
@@ -2198,7 +2216,7 @@ fn d3d12_dir() -> Result<PathBuf> {
 }
 
 /// The highest shader model the game's GPU runs, and that GPU's name, asked by
-/// a process of our own (`Nova shader-model`: a process keeps the first
+/// a process of our own (`nova shader-model`: a process keeps the first
 /// Direct3D 12 runtime it loads, and this one is yet to choose). `None`: no
 /// answer.
 fn shader_model() -> Option<((u32, u32), Option<String>)> {
@@ -2292,7 +2310,7 @@ fn fetch_d3d12(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `Nova get-d3d12`.
+/// `nova get-d3d12`.
 pub(crate) fn get_d3d12() -> Result<()> {
     fetch_d3d12(&d3d12_dir()?)
 }
@@ -2379,7 +2397,7 @@ fn check_shader_model() -> Result<()> {
     }
     if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`Nova get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("`nova get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
@@ -2395,7 +2413,7 @@ fn check_shader_model() -> Result<()> {
         if to.join("D3D12Core.dll").is_file() {
             runtime_in_place_advice(crate::windows_build())
         } else {
-            "`Nova get-d3d12` fetches Microsoft's newer runtime into D3D12 beside nova.exe; \
+            "`nova get-d3d12` fetches Microsoft's newer runtime into D3D12 beside nova.exe; \
              or use Windows 11"
                 .to_owned()
         }
@@ -2687,6 +2705,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     anyhow::ensure!(exe.is_file(), tr_format("play.executable_not_found", &[&exe.display()]));
     let exe =
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
+    // The log's first line (below) names the title's executable among the settings:
+    // its names are hidden from here on (nvrt-core hide.rs).
+    nvrt_core::hide::title(&exe);
 
     check_shader_model()?;
     if let Some((ram, files)) = nvrt_hle::streamline::ram_and_page_files()
@@ -2955,7 +2976,7 @@ fn keep_ram() {
     }
 }
 
-/// What a plain `Nova play` puts into the environment, for `shaders`, `warm` and
+/// What a plain `nova play` puts into the environment, for `shaders`, `warm` and
 /// `preload` run on their own: several of these switches are part of the shader cache
 /// key, so translations and pipelines made without them are not the ones a start looks for.
 /// A variable already set stays as it is, and a start's `--set` is not known here (as a
@@ -4306,7 +4327,7 @@ NVRT_MENU_S_RES=360
         assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3000 Ada Generation Laptop GPU"));
     }
 
-    /// `Nova shader-model`'s answer is read as the model and the card asked, so that a
+    /// `nova shader-model`'s answer is read as the model and the card asked, so that a
     /// refusal names the card it measured (#1035); an answer without a card line still reads.
     #[test]
     fn the_shader_model_answer_names_its_card() {
@@ -4373,6 +4394,30 @@ NVRT_MENU_S_RES=360
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    /// Old names are pruned by their date with the new ones: the newest are
+    /// kept whatever their prefix, and other files are left alone.
+    #[test]
+    fn logs_are_pruned_by_date_across_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+        for day in 10..16 {
+            std::fs::write(logs.join(format!("Nova-nvidia-play-202611{day}-000000-1.log")), "").unwrap();
+            std::fs::write(logs.join(format!("nova-play-202612{day}-000000-1.log")), "").unwrap();
+        }
+        std::fs::write(logs.join("nova-20261101-000000.log"), "").unwrap();
+        let new = log_file(logs).unwrap();
+        assert!(new.file_name().unwrap().to_string_lossy().starts_with("nova-play-"));
+        let mut left: Vec<String> =
+            std::fs::read_dir(logs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let old_kept = left.iter().filter(|n| n.starts_with("Nova-nvidia-play-")).count();
+        let new_kept = left.iter().filter(|n| n.starts_with("nova-play-")).count();
+        // Nine kept beside the new one: the six newer names and the three newest old ones.
+        assert_eq!((new_kept, old_kept), (6, 3), "{left:?}");
+        assert!(left.contains(&"Nova-nvidia-play-20261115-000000-1.log".to_owned()));
+        assert!(left.contains(&"nova-20261101-000000.log".to_owned()));
     }
 
     /// The page files' most, as Windows keeps them; a size Windows manages is none.

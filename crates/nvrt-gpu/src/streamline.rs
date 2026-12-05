@@ -1139,12 +1139,12 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// (foxhound issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which nova.exe asks for) runs 6.6. Made in a process of
-/// its own (`Nova shader-model`), since a process keeps the first runtime it loads.
+/// its own (`nova shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     // The card the title's device is made on ([`game_adapter`]), not Windows' first adapter:
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
-    // and its answer stopped `Nova play` before a card that runs 6.6 was ever asked (#1035:
+    // and its answer stopped `nova play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
     let (adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
@@ -3722,7 +3722,7 @@ pub(crate) fn resizing() {
     }
 }
 
-/// `Nova upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
+/// `nova upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
 /// this PC, without the title. Always: the library loads (signature,
 /// `slInit`) and says what this GPU supports. With `device`: the host device
 /// is made and handed over (versions, the queue through the device proxy

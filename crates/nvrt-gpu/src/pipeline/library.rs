@@ -1053,7 +1053,7 @@ impl Drop for NameOnly {
 
 /// Runs `f` with [`pipeline`] loading and making nothing on this thread:
 /// the name of the first pipeline `f` asked for, which is what its host
-/// description holds. `Nova warm` marks what it made by this name, so a
+/// description holds. `nova warm` marks what it made by this name, so a
 /// change of the translator's settings makes again only the pipelines whose
 /// code or root signature it changed.
 pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
@@ -1740,7 +1740,7 @@ fn compact_to_dir<T>(
 /// whole. The early list still names the title's other pipelines, so the
 /// next run starts them at their creation, as before; those no longer in
 /// the library are compiled then, which the driver's own cache on disk
-/// makes quick where it holds them (`Nova warm` fills it).
+/// makes quick where it holds them (`nova warm` fills it).
 fn compact() {
     let (Some(library), Some(host)) = (library(), crate::host::host()) else {
         return;
@@ -1799,7 +1799,7 @@ fn compact() {
 }
 
 /// At the end of a title's run: [`compact`], then [`save`] what is left.
-/// (Not for the tools that fill the library, `Nova preload`: their few
+/// (Not for the tools that fill the library, `nova preload`: their few
 /// pipelines would take the place of the whole.)
 pub(crate) fn finish() {
     compact();

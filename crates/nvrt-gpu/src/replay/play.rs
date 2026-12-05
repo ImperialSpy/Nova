@@ -452,7 +452,7 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
-/// Loads a capture and runs it: the whole of `Nova replay`. The reports,
+/// Loads a capture and runs it: the whole of `nova replay`. The reports,
 /// with what each is of.
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
     let mut player = Player::load(folder, options)?;
