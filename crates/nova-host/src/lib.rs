@@ -37,6 +37,7 @@ mod gputime;
 mod splash;
 #[cfg(windows)]
 mod twin;
+pub mod osd;
 
 use nova_d3d12x::device::{self, Backend};
 use nova_d3d12x::object::{HRESULT, Iid, NOTE, REPORT, This};
