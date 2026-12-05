@@ -20,18 +20,18 @@ use windows::core::s;
 use crate::present::gpu;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
-    uint kind;
+    uint kind_flags;
     uint stride;
     uint records;
-    uint has_count;
+    uint dst_off;
+    uint budget_off;
 };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer cnt : register(t1);
 RWByteAddressBuffer dst : register(u0);
-RWByteAddressBuffer budget : register(u1);
-RWByteAddressBuffer stats : register(u2);
+RWByteAddressBuffer stats : register(u1);
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint BUDGET = 1u << 27;
@@ -39,14 +39,18 @@ static const uint BUDGET = 1u << 27;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (records == 0) {
-        if (id.x == 0) budget.Store(0, 0);
+        if (id.x == 0) dst.Store(budget_off, 0u);
         return;
     }
     if (id.x >= records) return;
+    uint kind = kind_flags & 0xffu;
+    uint has_count = (kind_flags >> 8) & 1u;
+    uint reset_budget = (kind_flags >> 9) & 1u;
     uint n = records;
     if (has_count != 0) n = min(n, cnt.Load(0));
     uint at = id.x * stride;
-    for (uint o = 0; o < stride; o += 4) dst.Store(at + o, src.Load(at + o));
+    uint out_at = dst_off + at;
+    for (uint o = 0; o < stride; o += 4) dst.Store(out_at + o, src.Load(at + o));
     bool live = id.x < n;
     uint cost = 0;
     uint2 w = uint2(0, 0);
@@ -86,15 +90,24 @@ void main(uint3 id : SV_DispatchThreadID) {
         g = uint3(g.x, one, one);
         cost = g.x * 128u;
     }
-    if (cost > 0) {
+    if (reset_budget != 0u) {
+        if (cost <= BUDGET) {
+            dst.Store(budget_off, cost);
+        } else {
+            dst.Store(budget_off, BUDGET);
+            if (mesh_was_nonzero) stats.InterlockedAdd(12, 1);
+            w = uint2(0, 0);
+            g = uint3(0, 0, 0);
+        }
+    } else if (cost > 0) {
         uint before = 0;
-        budget.InterlockedOr(0, 0, before);
+        dst.InterlockedOr(budget_off, 0, before);
         bool fit = false;
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = (BUDGET - before < cost) ? BUDGET : (before + cost);
             uint prev = 0;
-            budget.InterlockedCompareExchange(0, before, next, prev);
+            dst.InterlockedCompareExchange(budget_off, before, next, prev);
             if (prev == before) {
                 fit = (BUDGET - before >= cost);
                 break;
@@ -108,9 +121,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
     if (kind <= 1) {
-        dst.Store2(at, w);
+        dst.Store2(out_at, w);
     } else {
-        dst.Store3(at, g);
+        dst.Store3(out_at, g);
     }
 }
 "#;
@@ -120,8 +133,6 @@ struct Pass {
     pso: ID3D12PipelineState,
     scratch: ID3D12Resource,
     scratch_va: u64,
-    budgets: ID3D12Resource,
-    budgets_va: u64,
     _stats: ID3D12Resource,
     stats_va: u64,
     stats_map: *mut u32,
@@ -135,13 +146,54 @@ unsafe impl Sync for Pass {}
 const RING: u64 = 64 << 20;
 /// The most bytes of records one execution takes.
 const MOST: u64 = 4 << 20;
-/// Ring of per-list budget words (each 16 bytes so root UAVs are 16-byte aligned).
+/// Ring of per-list budget words appended after `RING + MOST` in `scratch` (16-byte stride).
 const BUDGETS: u64 = 4096;
 const BUDGET_STRIDE: u64 = 16;
-static NEXT: AtomicU64 = AtomicU64::new(0);
-static BUDGET_NEXT: AtomicU64 = AtomicU64::new(0);
+const BUDGET_BASE: u64 = RING + MOST;
+/// Per-thread scratch ring chunk (eliminates cross-thread `NEXT` atomic contention).
+const TLS_CHUNK: u64 = 256 << 10;
+
+#[repr(align(64))]
+struct AlignedAtomic(AtomicU64);
+
+static NEXT: AlignedAtomic = AlignedAtomic(AtomicU64::new(0));
+static BUDGET_NEXT: AlignedAtomic = AlignedAtomic(AtomicU64::new(0));
 /// Executions clamped, and left out (arguments outside memory the GPU reads, too many records, no pass).
 pub static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    static TLS_RING: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static TLS_CLAMPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn alloc_scratch(bytes: u64) -> u64 {
+    if bytes <= TLS_CHUNK {
+        let (pos, end) = TLS_RING.get();
+        if pos + bytes <= end {
+            TLS_RING.set((pos + bytes, end));
+            return pos;
+        }
+        // `scratch` has `RING + MOST` bytes before `BUDGET_BASE`, and `TLS_CHUNK <= MOST`, so
+        // `base + TLS_CHUNK < BUDGET_BASE` without wrapping inside a chunk.
+        let base = NEXT.0.fetch_add(TLS_CHUNK, Relaxed) & (RING - 1);
+        TLS_RING.set((base + bytes, base + TLS_CHUNK));
+        base
+    } else {
+        NEXT.0.fetch_add(bytes, Relaxed) & (RING - 1)
+    }
+}
+
+#[inline]
+fn bump_clamped() {
+    let n = TLS_CLAMPED.get() + 1;
+    if n >= 16 {
+        TLS_CLAMPED.set(0);
+        COUNTS[0].fetch_add(n, Relaxed);
+    } else {
+        TLS_CLAMPED.set(n);
+    }
+}
 
 fn pass() -> Option<&'static Pass> {
     static P: OnceLock<Option<Pass>> = OnceLock::new();
@@ -184,7 +236,7 @@ fn pass() -> Option<&'static Pass> {
                 .ok()?;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: RING + MOST,
+                Width: BUDGET_BASE + BUDGETS * BUDGET_STRIDE,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -207,21 +259,6 @@ fn pass() -> Option<&'static Pass> {
                 .ok()?;
             let scratch = scratch?;
             let scratch_va = scratch.GetGPUVirtualAddress();
-            let mut bdesc = desc;
-            bdesc.Width = BUDGETS * BUDGET_STRIDE;
-            let mut budgets: Option<ID3D12Resource> = None;
-            g.device
-                .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &bdesc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut budgets,
-                )
-                .ok()?;
-            let budgets = budgets?;
-            let budgets_va = budgets.GetGPUVirtualAddress();
             let mut sdesc = desc;
             sdesc.Width = 64;
             let cached = D3D12_HEAP_PROPERTIES {
@@ -243,7 +280,7 @@ fn pass() -> Option<&'static Pass> {
             std::ptr::write_bytes(smap.cast::<u8>(), 0, 64);
             let stats_va = stats.GetGPUVirtualAddress();
             tracing::warn!(target: "nova", "nova draws: indirect clamp ready");
-            Some(Pass { root, pso, scratch, scratch_va, budgets, budgets_va, _stats: stats, stats_va, stats_map: smap.cast() })
+            Some(Pass { root, pso, scratch, scratch_va, _stats: stats, stats_va, stats_map: smap.cast() })
         }
     })
     .as_ref()
@@ -326,13 +363,13 @@ pub fn clamp(
         None => None,
     };
     let bytes = (records * u64::from(stride)).next_multiple_of(256);
-    // `scratch` has `RING + MOST` bytes, so masking `fetch_add` to `RING - 1` guarantees `at + bytes <= RING + MOST`
-    // without a CAS retry loop across recording threads.
-    let at = NEXT.fetch_add(bytes, Relaxed) & (RING - 1);
+    let at = alloc_scratch(bytes);
     let first_on_list = budget_slot.is_none();
-    let slot = *budget_slot.get_or_insert_with(|| (BUDGET_NEXT.fetch_add(1, Relaxed) % BUDGETS) as u32);
-    let budget_va = p.budgets_va + u64::from(slot) * BUDGET_STRIDE;
-    let constants = [kind, stride, records as u32, u32::from(count_va.is_some())];
+    let slot = *budget_slot.get_or_insert_with(|| (BUDGET_NEXT.0.fetch_add(1, Relaxed) % BUDGETS) as u32);
+    let budget_off = (BUDGET_BASE + u64::from(slot) * BUDGET_STRIDE) as u32;
+    let inline_reset = first_on_list && records == 1;
+    let kind_flags = (kind & 0xff) | (u32::from(count_va.is_some()) << 8) | (u32::from(inline_reset) << 9);
+    let constants = [kind_flags, stride, records as u32, at as u32, budget_off];
     let uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
@@ -341,26 +378,35 @@ pub fn clamp(
     // SAFETY: an open list; buffers of ours and the title's memory, which outlive it.
     unsafe {
         // What wrote the records is done first.
-        list.ResourceBarrier(&[uav.clone()]);
+        list.ResourceBarrier(std::slice::from_ref(&uav));
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pso);
         list.SetComputeRootShaderResourceView(1, args_va);
         list.SetComputeRootShaderResourceView(2, count_va.unwrap_or(args_va));
-        list.SetComputeRootUnorderedAccessView(3, p.scratch_va + at);
-        list.SetComputeRootUnorderedAccessView(4, budget_va);
-        list.SetComputeRootUnorderedAccessView(5, p.stats_va);
-        if first_on_list {
-            let zero = [0u32; 4];
-            list.SetComputeRoot32BitConstants(0, 4, zero.as_ptr().cast(), 0);
+        list.SetComputeRootUnorderedAccessView(3, p.scratch_va);
+        list.SetComputeRootUnorderedAccessView(4, p.stats_va);
+        if first_on_list && !inline_reset {
+            let zero = [0u32, 0, 0, 0, budget_off];
+            list.SetComputeRoot32BitConstants(0, 5, zero.as_ptr().cast(), 0);
             list.Dispatch(1, 1, 1);
-            list.ResourceBarrier(&[uav]);
+            let scratch_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer for the call (not released: ManuallyDrop).
+                        pResource: std::mem::transmute_copy(&p.scratch),
+                    }),
+                },
+                ..Default::default()
+            };
+            list.ResourceBarrier(&[scratch_uav]);
         }
-        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
         list.Dispatch((records as u32).div_ceil(64), 1, 1);
     }
     // (The scratch buffer was promoted from COMMON to UNORDERED_ACCESS by the dispatch.)
     transition(list, &p.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    COUNTS[0].fetch_add(1, Relaxed);
+    bump_clamped();
     Some(Clamped { buffer: &p.scratch, offset: at, records: records as u32 })
 }
 

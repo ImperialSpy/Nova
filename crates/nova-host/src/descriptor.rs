@@ -18,10 +18,10 @@ use nova_d3d12x::object::This;
 use nova_d3d12x::resource::Resource;
 use nova_d3d12x::view::View;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 
 use crate::present::gpu;
-use crate::states::FastMap;
+use crate::states::{FastMap, FastSet};
 
 /// Views made, null views (nothing the host can show yet), placed views left null, console samplers left as the
 /// default, writes and copies outside the host heap's slots, heaps mirrored.
@@ -61,14 +61,28 @@ impl RingRefresh {
         }
     }
 
-    fn run_or_record(self, placed: &mut Vec<u64>) {
+    fn run_or_record(self, placed: &mut Vec<u64>, refreshed: &mut FastSet<(u64, u64)>) {
         match self {
             RingRefresh::PlacedTex(address) => {
                 if !placed.contains(&address) {
                     placed.push(address);
                 }
             }
-            other => other.run(),
+            RingRefresh::Cb(address, size) => {
+                if refreshed.insert((address, u64::from(size))) {
+                    self.run();
+                }
+            }
+            RingRefresh::AlignedBuf(address, size, align) => {
+                if refreshed.insert((address, u64::from(size) | (align << 32))) {
+                    self.run();
+                }
+            }
+            RingRefresh::CpuBuf(_, _, ring_off) => {
+                if refreshed.insert((ring_off | (1u64 << 63), 0)) {
+                    self.run();
+                }
+            }
         }
     }
 }
@@ -373,6 +387,14 @@ fn view_title_address(v: &View) -> u64 {
     match v {
         View::Constants { address, .. } => *address,
         View::Resource { resource, desc } => {
+            if let Some(d) = desc
+                && word(d, 4) == 11
+            {
+                let loc = qword(d, 16);
+                if loc != 0 {
+                    return loc;
+                }
+            }
             if resource.is_null() {
                 return 0;
             }
@@ -401,6 +423,12 @@ fn view_title_address(v: &View) -> u64 {
             }
         }
         View::PlacedResource { resource, desc } => {
+            if word(desc, 4) == 11 {
+                let loc = qword(desc, 16);
+                if loc != 0 {
+                    return loc;
+                }
+            }
             let base = qword(desc, 40);
             if base == 0 {
                 return 0;
@@ -435,6 +463,20 @@ pub fn view_address(table_handle: u64, dword: u32) -> u64 {
     let target = nova_d3d12x::view::tag_at(at).map_or(at, |(src, _)| src);
     with_read(|all| {
         locate_in_all(all, target, None)
+            .and_then(|(h, index)| h.addrs.get(index as usize).copied())
+            .unwrap_or(0)
+    })
+}
+
+/// Fast `USER_VIEW_ADDRESS` lookup for an already-resolved `target` descriptor address, checking `heap_hint` first
+/// (O(1) hash lookup) before scanning all heaps.
+pub(crate) fn view_address_hint(heap_hint: usize, target: u64) -> u64 {
+    if target == 0 {
+        return 0;
+    }
+    with_read(|all| {
+        let hint = if heap_hint != 0 { all.get(&heap_hint) } else { None };
+        locate_in_all(all, target, hint)
             .and_then(|(h, index)| h.addrs.get(index as usize).copied())
             .unwrap_or(0)
     })
@@ -936,7 +978,8 @@ unsafe fn copy_pairs(
 /// Combined hot path for `draw.rs`: uses a shared `RwLock::read()` fast path when no slots in `index..index+n`
 /// changed (95%+ of draws -> zero contention across all 8 recording threads!), and executes `CopyDescriptorsSimple`
 /// **outside** the `HEAPS` lock whenever slots do need bringing in.
-pub fn prepare_table(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_table(
     heap: This,
     index: u32,
     n: u32,
@@ -944,6 +987,7 @@ pub fn prepare_table(
     want_textures: bool,
     texs: &mut Vec<(ID3D12Resource, bool)>,
     placed: &mut Vec<u64>,
+    refreshed: &mut FastSet<(u64, u64)>,
     mut on_tex: impl FnMut(&ID3D12Resource, bool),
 ) {
     let Some(g) = gpu() else {
@@ -1127,10 +1171,10 @@ pub fn prepare_table(
         }
     }
     for r in &cbs_stack[..cbs_len] {
-        r.run_or_record(placed);
+        r.run_or_record(placed, refreshed);
     }
     for r in cbs_overflow {
-        r.run_or_record(placed);
+        r.run_or_record(placed, refreshed);
     }
 }
 
@@ -1311,12 +1355,14 @@ fn locate_in_all<'a>(
 /// (and strides) into the dynamic ring below `memdir::base()` and returns `Some(new_slot)`.
 /// Reuses an existing ring slot across command lists when the same `(title_index, n)` has unchanged descriptor tags
 /// within the current ring quarter, and notifies `on_tex` directly under `HEAPS.read()` with zero COM clones.
-pub fn relocate_table(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relocate_table(
     heap: This,
     title_index: u32,
     n: u32,
     want_textures: bool,
     placed: &mut Vec<u64>,
+    refreshed: &mut FastSet<(u64, u64)>,
     mut on_tex: impl FnMut(&ID3D12Resource, bool),
 ) -> Option<u32> {
     if n == 0 || n > 128 {
@@ -1461,10 +1507,10 @@ pub fn relocate_table(
         unsafe { copy_contiguous_dst(&g.device, dst_start, srcs_slice, copy_step, copy_kind) };
     }
     for r in &cbs_stack[..cbs_len] {
-        r.run_or_record(placed);
+        r.run_or_record(placed, refreshed);
     }
     for r in cbs_overflow {
-        r.run_or_record(placed);
+        r.run_or_record(placed, refreshed);
     }
     Some(slot)
 }
@@ -1865,6 +1911,28 @@ fn width_of(r: &ID3D12Resource) -> u64 {
     unsafe { r.GetDesc() }.Width
 }
 
+/// Creates a host `RaytracingAccelerationStructure` SRV at `at` for `console_va` (falls back to a null SRV if HWRT is inactive).
+unsafe fn make_tlas_srv(device: &ID3D12Device, console_va: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let (host_va, _kept) = crate::hwrt::tlas_for_descriptor(console_va);
+    if host_va == 0 {
+        null_srv(device, at, true);
+        return false;
+    }
+    let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                Location: host_va,
+            },
+        },
+    };
+    // SAFETY: `at` is a live CPU descriptor slot of our shadow heap; `host_va` is a live host TLAS GPU VA.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const d), at) };
+    true
+}
+
 /// Makes `v` at host slot `at` (a shadow slot); false: a null view was made instead.
 fn make(
     device: &ID3D12Device,
@@ -1911,6 +1979,16 @@ fn make(
                 false
             }
             View::Resource { resource, desc } => {
+                if let Some(bytes) = desc
+                    && u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]))
+                        == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+                {
+                    let mut console_va = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
+                    if console_va == 0 && !resource.is_null() {
+                        console_va = (*resource.cast::<Resource>()).address();
+                    }
+                    return make_tlas_srv(device, console_va, at);
+                }
                 // Non-RT/DS/UAV title texture backed by title memory (e.g. CPU-decoded Bink Y/Cb/Cr video planes,
                 // UI/font atlases): detile from title memory via `placed::view` so CPU/DirectStorage writes reach the GPU
                 // instead of reading an empty host texture.
@@ -2126,6 +2204,15 @@ fn make(
                 }
             }
             View::PlacedResource { resource, desc } => {
+                if u32::from_le_bytes(desc[4..8].try_into().unwrap_or([0; 4]))
+                    == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+                {
+                    let mut console_va = u64::from_le_bytes(desc[16..24].try_into().unwrap_or([0; 8]));
+                    if console_va == 0 {
+                        console_va = u64::from_le_bytes(desc[40..48].try_into().unwrap_or([0; 8]));
+                    }
+                    return make_tlas_srv(device, console_va, at);
+                }
                 // Buffers in title memory: a view of the memory itself, at the view's address.
                 let is_buffer = u32::from_le_bytes(resource[0..4].try_into().unwrap_or([0; 4])) == 1;
                 if is_buffer {

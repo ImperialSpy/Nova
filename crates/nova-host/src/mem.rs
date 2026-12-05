@@ -221,15 +221,34 @@ impl CardHost {
         })
     }
 
-    /// Zero-COM-call GPU virtual address lookup for `mem::gpu_address()` (no `ID3D12Resource` clone, no `GetDesc`).
-    fn gpu_va_at(&self, id: BlockId, offset: u64) -> Option<(u64, u64)> {
+    /// Zero-COM-call GPU virtual address lookup returning `(gpu_va, room, span_start, span_end, span_gpu_base)`
+    /// so `mem::gpu_address()` can cache the linear `(span_start..span_end) -> span_gpu_base` mapping thread-locally.
+    fn gpu_va_span(
+        &self,
+        id: BlockId,
+        at: u64,
+        offset: u64,
+        region_start: u64,
+        region_end: u64,
+    ) -> Option<(u64, u64, u64, u64, u64)> {
         match self.blocks.get(&id)? {
-            Blk::Heap { gpu_va, .. } => Some((gpu_va + offset, u64::MAX)),
+            Blk::Heap { gpu_va, .. } => {
+                let va = gpu_va + offset;
+                let room = region_end.saturating_sub(at);
+                let base_gpu = va - (at - region_start);
+                Some((va, room, region_start, region_end, base_gpu))
+            }
             Blk::Reserved { slices, .. } => {
                 let idx = (offset / RESERVED_SLICE) as usize;
                 let local = offset % RESERVED_SLICE;
                 let &(_, gpu_va, width) = slices.get(idx)?;
-                Some((gpu_va + local, width.saturating_sub(local)))
+                let slice_room = width.saturating_sub(local);
+                let room = region_end.saturating_sub(at).min(slice_room);
+                let slice_va_start = at - local;
+                let span_start = slice_va_start.max(region_start);
+                let span_end = at.saturating_add(room);
+                let base_gpu = gpu_va + (span_start - slice_va_start);
+                Some((gpu_va + local, room, span_start, span_end, base_gpu))
             }
             Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
         }
@@ -747,12 +766,28 @@ fn sample_page_hash(at: u64, dense: bool) -> u64 {
     }
 }
 
+struct MirrorScanState {
+    shard: usize,
+    offset: usize,
+    epoch: u64,
+    dense: bool,
+    cached: Vec<(u64, u64, BlockId, u32, bool)>,
+}
+
 static MIRROR_HASHES: Mutex<Option<crate::states::FastMap<u64, u64>>> = Mutex::new(None);
-static MIRROR_SCAN: Mutex<(usize, usize)> = Mutex::new((0, 0));
+static MIRROR_SCAN: Mutex<MirrorScanState> = Mutex::new(MirrorScanState {
+    shard: 0,
+    offset: 0,
+    epoch: u64::MAX,
+    dense: true,
+    cached: Vec::new(),
+});
 static MIRROR_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIRROR_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MAPPING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REGION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIRTY_HINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Monotonic epoch bumped whenever physical page mappings or allocations change (O(1) remap check).
 pub fn mapping_epoch() -> u64 {
@@ -886,10 +921,14 @@ fn mirrors_mode() -> u8 {
 
 /// O(dirty) refresh of mirrored pages written by DirectStorage (`write_physical`) after they were mapped into `V`.
 pub fn refresh_dirty_mirrors() -> u64 {
-    if mirrors_mode() == 0 {
+    if mirrors_mode() == 0 || !DIRTY_HINT.load(std::sync::atomic::Ordering::Acquire) {
         return 0;
     }
-    let n = with(|x| x.refresh_dirty_mirrors());
+    let n = with(|x| {
+        let n = x.refresh_dirty_mirrors();
+        DIRTY_HINT.store(false, std::sync::atomic::Ordering::Release);
+        n
+    });
     if n > 0 {
         MIRROR_DIRTY.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
@@ -937,30 +976,57 @@ pub fn refresh_cpu_mirrors_budgeted(max_pages: usize, max_us: u64) -> u64 {
         return 0;
     }
     // Serialize global scans so overlapping sweeps never detach and clobber `MIRROR_HASHES`.
-    let Ok(mut cursor) = MIRROR_SCAN.try_lock() else {
+    let Ok(mut state) = MIRROR_SCAN.try_lock() else {
         return 0;
     };
     let unbounded = max_pages == usize::MAX && max_us == u64::MAX;
     let started = (!unbounded).then(std::time::Instant::now);
-    let (dense, candidates) = with_read(|x| {
-        let dense = x.report.mirrored_pages <= 2048;
-        let shard = if unbounded {
-            let s = (!dense).then_some(cursor.0 % MIRROR_SCAN_SHARDS);
-            cursor.0 = cursor.0.wrapping_add(1);
-            cursor.1 = 0;
-            s
-        } else {
-            Some(cursor.0 % MIRROR_SCAN_SHARDS)
-        };
-        (dense, x.collect_mirrors_slice(shard))
-    });
-    if candidates.is_empty() {
-        if !unbounded {
-            cursor.0 = (cursor.0 + 1) % MIRROR_SCAN_SHARDS;
-            cursor.1 = 0;
+    let over_budget = || started.is_some_and(|t| t.elapsed().as_micros() as u64 >= max_us);
+
+    if unbounded {
+        with_read(|x| {
+            let dense = x.report.mirrored_pages <= 2048;
+            let s = (!dense).then_some(state.shard % MIRROR_SCAN_SHARDS);
+            state.shard = state.shard.wrapping_add(1);
+            state.offset = 0;
+            state.epoch = u64::MAX;
+            state.dense = dense;
+            state.cached = x.collect_mirrors_slice(s);
+        });
+        if state.cached.is_empty() {
+            return 0;
         }
-        return 0;
+    } else {
+        let cur_epoch = mapping_epoch();
+        if state.cached.is_empty() || state.epoch != cur_epoch {
+            // Never stall `present()` waiting behind a writer on `MEM`: skip this frame if write-locked.
+            let Ok(guard) = MEM.try_read() else {
+                return 0;
+            };
+            let Some(x) = guard.as_ref() else {
+                return 0;
+            };
+            let dense = x.report.mirrored_pages <= 2048;
+            let shard = state.shard % MIRROR_SCAN_SHARDS;
+            state.cached = x.collect_mirrors_slice(Some(shard));
+            state.dense = dense;
+            state.epoch = cur_epoch;
+            if state.offset >= state.cached.len() {
+                state.offset = 0;
+            }
+            drop(guard);
+            if state.cached.is_empty() {
+                state.shard = (state.shard + 1) % MIRROR_SCAN_SHARDS;
+                state.offset = 0;
+                return 0;
+            }
+            if over_budget() {
+                return 0;
+            }
+        }
     }
+
+    let dense = state.dense;
     let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);
     let mut prev = {
         let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
@@ -971,51 +1037,68 @@ pub fn refresh_cpu_mirrors_budgeted(max_pages: usize, max_us: u64) -> u64 {
             h.take().unwrap_or_default()
         }
     };
-    let start = if unbounded || cursor.1 >= candidates.len() { 0 } else { cursor.1 };
-    const MAX_BUDGETED_COPIES: usize = 32;
-    let mut due = Vec::new();
+    let start = if unbounded || state.offset >= state.cached.len() { 0 } else { state.offset };
+    const MAX_BUDGETED_COPIES: usize = 16;
+    let mut copied_pages: Vec<u64> = Vec::new();
     let mut scanned = 0usize;
     let mut next_idx = start;
-    for (idx, &(page, at, block, tile, is_dirty)) in candidates.iter().enumerate().skip(start) {
+    for (idx, &(page, at, block, tile, is_dirty)) in state.cached.iter().enumerate().skip(start) {
         if !unbounded {
-            if scanned >= max_pages || due.len() >= MAX_BUDGETED_COPIES {
+            if scanned >= max_pages || copied_pages.len() >= MAX_BUDGETED_COPIES {
                 break;
             }
-            if scanned > 0
-                && (scanned & 63) == 0
-                && started.is_some_and(|t| t.elapsed().as_micros() as u64 >= max_us)
-            {
+            if (scanned & 31) == 0 && over_budget() {
                 break;
             }
         }
-        if is_dirty {
-            due.push((page, at, block, tile));
+        let needs_copy = if is_dirty {
+            true
         } else {
             let now = sample_page_hash(at, dense);
-            let changed = match prev.get(&at) {
-                Some(&old) => old != now,
-                None => true,
-            };
-            if changed {
-                due.push((page, at, block, tile));
+            prev.get(&at).copied() != Some(now)
+        };
+        if needs_copy {
+            if !unbounded && over_budget() {
+                break;
             }
+            // Copy under `MEM.read()` (revalidating the mirror entry) instead of `MEM.write()`, so recording threads
+            // stay unblocked and budgeted frames never stall behind writers.
+            let guard = if unbounded {
+                MEM.read().unwrap_or_else(|e| e.into_inner())
+            } else {
+                let Ok(g) = MEM.try_read() else {
+                    break;
+                };
+                g
+            };
+            if let Some(x) = guard.as_ref()
+                && let Some((cur_at, cur_blk, cur_tile, _)) = x.mirror_info(page)
+                && (cur_at, cur_blk, cur_tile) == (at, block, tile)
+                && let Some(sample) = x.host.copy_tile_sampled(block, tile, at, dense, |_| {})
+            {
+                prev.insert(at, sample);
+                copied_pages.push(page);
+            }
+            drop(guard);
+            scanned += 1;
+            next_idx = idx + 1;
+            if !unbounded && over_budget() {
+                break;
+            }
+        } else {
+            scanned += 1;
+            next_idx = idx + 1;
         }
-        scanned += 1;
-        next_idx = idx + 1;
     }
     if !unbounded {
-        if next_idx >= candidates.len() {
-            cursor.0 = (cursor.0 + 1) % MIRROR_SCAN_SHARDS;
-            cursor.1 = 0;
+        if next_idx >= state.cached.len() {
+            state.shard = (state.shard + 1) % MIRROR_SCAN_SHARDS;
+            state.offset = 0;
+            state.cached.clear();
         } else {
-            cursor.1 = next_idx;
+            state.offset = next_idx;
         }
     }
-    let changed = if !due.is_empty() {
-        with(|x| x.copy_mirror_tiles(&due))
-    } else {
-        Vec::new()
-    };
     {
         let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(updated) = h.take() {
@@ -1023,10 +1106,10 @@ pub fn refresh_cpu_mirrors_budgeted(max_pages: usize, max_us: u64) -> u64 {
         }
         *h = Some(prev);
     }
-    if !changed.is_empty() {
-        let n = changed.len() as u64;
+    if !copied_pages.is_empty() {
+        let n = copied_pages.len() as u64;
         MIRROR_CPU.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        crate::placed::pages_written(&changed);
+        crate::placed::pages_written(&copied_pages);
         n
     } else {
         0
@@ -1070,6 +1153,9 @@ fn noted(what: &str, e: &MemError) {
 pub fn virtual_alloc(at: u64, len: u64, kind: u32, flags: u64, protect: u32) -> Option<u64> {
     let got = with(|x| {
         let r = x.virtual_alloc(at, len, kind, flags, protect);
+        if r.is_ok() {
+            REGION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         let shown = r.as_ref().ok().and_then(|&a| x.region(a).map(|g| (g.start, g.backing, g.compromise)));
         (r, shown)
     });
@@ -1095,7 +1181,22 @@ pub fn virtual_alloc(at: u64, len: u64, kind: u32, flags: u64, protect: u32) -> 
 
 /// The title's VirtualFree on nova memory.
 pub fn virtual_free(at: u64, len: u64, kind: u32) -> bool {
-    with(|x| x.virtual_free(at, len, kind)).map_err(|e| noted("VirtualFree", &e)).is_ok()
+    let (r, freed_len) = with(|x| {
+        let span = if len == 0 {
+            x.region(at).map_or(0, |g| g.len)
+        } else {
+            len
+        };
+        let r = x.virtual_free(at, len, kind);
+        if r.is_ok() {
+            REGION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        (r, span)
+    });
+    if r.is_ok() && freed_len > 0 {
+        crate::hwrt::title_memory_freed(at, freed_len);
+    }
+    r.map_err(|e| noted("VirtualFree", &e)).is_ok()
 }
 
 /// Whether `at` lies in nova memory (a region or a placeholder of the nova's).
@@ -1131,8 +1232,13 @@ pub fn map_physical_pages(at: u64, count: u64, pages: Option<&[u64]>) -> bool {
     if r.is_ok() && count > 0 {
         MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    if r.is_ok() && is_reserved && count > 0 && pages.is_none_or(|p| p.iter().all(|&n| n == 0)) {
-        crate::placed::unmap_range(at & !(TILE - 1), count.saturating_mul(TILE));
+    if r.is_ok() && count > 0 && pages.is_none_or(|p| p.iter().all(|&n| n == 0)) {
+        let start = at & !(TILE - 1);
+        let bytes = count.saturating_mul(TILE);
+        if is_reserved {
+            crate::placed::unmap_range(start, bytes);
+        }
+        crate::hwrt::title_memory_freed(start, bytes);
     }
     static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1161,7 +1267,15 @@ pub fn pages_known(pages: &[u64]) -> bool {
 
 /// DirectStorage into physical pages.
 pub fn write_physical(pages: &[u64], offset: u64, data: &[u8]) -> bool {
-    let ok = with(|x| x.write_physical(pages, offset, data)).map_err(|e| noted("a DirectStorage write", &e)).is_ok();
+    let ok = with(|x| {
+        let r = x.write_physical(pages, offset, data);
+        if r.is_ok() && !data.is_empty() && x.report.mirrored_pages > 0 {
+            DIRTY_HINT.store(true, std::sync::atomic::Ordering::Release);
+        }
+        r
+    })
+    .map_err(|e| noted("a DirectStorage write", &e))
+    .is_ok();
     // The pages written, for textures placed on them (placed.rs: detiled again at their next view).
     if ok && !data.is_empty() {
         let first = (offset / 0x1_0000) as usize;
@@ -1190,13 +1304,74 @@ pub fn region_of(at: u64) -> Option<(u64, u64, u32)> {
     with_read(|x| x.region(at).map(|r| (r.start, r.len, r.protect.0)))
 }
 
+struct GpuVaCache {
+    epoch: u64,
+    len: usize,
+    next: usize,
+    entries: [(u64, u64, u64); 8],
+}
+
+thread_local! {
+    static GPU_VA_CACHE: std::cell::RefCell<GpuVaCache> = const {
+        std::cell::RefCell::new(GpuVaCache {
+            epoch: u64::MAX,
+            len: 0,
+            next: 0,
+            entries: [(0, 0, 0); 8],
+        })
+    };
+}
+
 /// The host GPU address of title address `at` (card memory), and the bytes of its region from there.
 pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
-    with_read(|x| {
+    let epoch = REGION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let hit = GPU_VA_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.epoch != epoch {
+            cache.epoch = epoch;
+            cache.len = 0;
+            cache.next = 0;
+            return None;
+        }
+        for &(s, e, base) in &cache.entries[..cache.len] {
+            if at >= s && at < e {
+                return Some((base + (at - s), e - at));
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let (res, snap_epoch) = with_read(|x| {
+        let ep = REGION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let r = x.region(at)?;
         let v = x.gpu_address(at).ok()?;
-        let (gpu_va, slice_room) = x.host.gpu_va_at(v.at.resource, v.at.offset)?;
-        Some((gpu_va, v.room.min(slice_room)))
-    })
+        let span = x.host.gpu_va_span(v.at.resource, at, v.at.offset, r.start, r.start + r.len)?;
+        Some((span, ep))
+    })?;
+    let (gpu_va, room, s, e, base) = res;
+    if s < e {
+        GPU_VA_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.epoch != snap_epoch {
+                cache.epoch = snap_epoch;
+                cache.len = 0;
+                cache.next = 0;
+            }
+            let slot = if cache.len < cache.entries.len() {
+                let i = cache.len;
+                cache.len += 1;
+                i
+            } else {
+                let i = cache.next;
+                cache.next = (i + 1) % cache.entries.len();
+                i
+            };
+            cache.entries[slot] = (s, e, base);
+        });
+    }
+    Some((gpu_va, room))
 }
 
 /// The host buffer behind title address `at` (card memory, or PC memory the GPU reads), the offset there, and the
@@ -1302,6 +1477,7 @@ pub fn copy_page_mappings(pool: u64, batches: &[(u64, &[(u32, u32, u32)])]) {
     }
     for (start, len) in unmapped {
         crate::placed::unmap_range(start, len);
+        crate::hwrt::title_memory_freed(start, len);
     }
 }
 

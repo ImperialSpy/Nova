@@ -246,6 +246,234 @@ impl Root {
     }
 }
 
+/// 128-entry 2-way set-associative per-list cache of `mem::gpu_address(a) -> Option<u64>`.
+/// Key `0` = empty; value `u64::MAX` = `None` (CPU-only memory).
+struct GpuVaCache {
+    entries: [(u64, u64); 128],
+    next: usize,
+}
+
+impl Default for GpuVaCache {
+    fn default() -> Self {
+        Self { entries: [(0, 0); 128], next: 0 }
+    }
+}
+
+impl GpuVaCache {
+    #[inline]
+    fn set_of(addr: u64) -> usize {
+        ((((addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize) << 1
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries = [(0, 0); 128];
+        self.next = 0;
+    }
+
+    #[inline]
+    fn get(&self, addr: u64) -> Option<Option<u64>> {
+        let base = Self::set_of(addr);
+        let a = self.entries[base];
+        if a.0 == addr {
+            return Some((a.1 != u64::MAX).then_some(a.1));
+        }
+        let b = self.entries[base + 1];
+        if b.0 == addr {
+            return Some((b.1 != u64::MAX).then_some(b.1));
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: u64, va: Option<u64>) {
+        let val = va.unwrap_or(u64::MAX);
+        let base = Self::set_of(addr);
+        if self.entries[base].0 == addr || self.entries[base].0 == 0 {
+            self.entries[base] = (addr, val);
+        } else if self.entries[base + 1].0 == addr || self.entries[base + 1].0 == 0 {
+            self.entries[base + 1] = (addr, val);
+        } else {
+            let way = self.next & 1;
+            self.entries[base + way] = (addr, val);
+            self.next ^= 1;
+        }
+    }
+}
+
+/// 64-entry 2-way set-associative per-list cache of unaligned root CBV copies (`title_addr -> copied_gpu_va`).
+/// All `root_constant_copy` copies execute once in the submission prelude, so reusing the same slice within a list
+/// avoids redundant `MEM.read()` / `QUEUED.write()` / `CB_COPIES.lock()` contention and duplicate 16 KiB copies.
+struct RootCbCache {
+    entries: [(u64, u64); 64],
+    next: usize,
+}
+
+impl Default for RootCbCache {
+    fn default() -> Self {
+        Self { entries: [(0, 0); 64], next: 0 }
+    }
+}
+
+impl RootCbCache {
+    #[inline]
+    fn set_of(addr: u64) -> usize {
+        ((((addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 59) as usize) << 1
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries = [(0, 0); 64];
+        self.next = 0;
+    }
+
+    #[inline]
+    fn get(&self, addr: u64) -> Option<u64> {
+        let base = Self::set_of(addr);
+        let a = self.entries[base];
+        if a.0 == addr {
+            return Some(a.1);
+        }
+        let b = self.entries[base + 1];
+        if b.0 == addr {
+            return Some(b.1);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: u64, copied_va: u64) {
+        let base = Self::set_of(addr);
+        if self.entries[base].0 == addr || self.entries[base].0 == 0 {
+            self.entries[base] = (addr, copied_va);
+        } else if self.entries[base + 1].0 == addr || self.entries[base + 1].0 == 0 {
+            self.entries[base + 1] = (addr, copied_va);
+        } else {
+            let way = self.next & 1;
+            self.entries[base + way] = (addr, copied_va);
+            self.next ^= 1;
+        }
+    }
+}
+
+/// 64-entry 2-way set-associative per-list cache of `USER_VIEW_ADDRESS` (`(src, write) -> title_gpu_addr`),
+/// avoiding `HEAPS.read()` on repeated descriptor address lookups within the same command list.
+struct ViewAddrCache {
+    entries: [(u64, u32, u64); 64],
+    next: usize,
+}
+
+impl Default for ViewAddrCache {
+    fn default() -> Self {
+        Self { entries: [(0, 0, 0); 64], next: 0 }
+    }
+}
+
+impl ViewAddrCache {
+    #[inline]
+    fn set_of(src: u64) -> usize {
+        ((((src >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 59) as usize) << 1
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries = [(0, 0, 0); 64];
+        self.next = 0;
+    }
+
+    #[inline]
+    fn get(&self, src: u64, write: u32) -> Option<u64> {
+        let base = Self::set_of(src);
+        let a = self.entries[base];
+        if a.0 == src && a.1 == write {
+            return Some(a.2);
+        }
+        let b = self.entries[base + 1];
+        if b.0 == src && b.1 == write {
+            return Some(b.2);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, src: u64, write: u32, addr: u64) {
+        let base = Self::set_of(src);
+        if self.entries[base].0 == src || self.entries[base].0 == 0 {
+            self.entries[base] = (src, write, addr);
+        } else if self.entries[base + 1].0 == src || self.entries[base + 1].0 == 0 {
+            self.entries[base + 1] = (src, write, addr);
+        } else {
+            let way = self.next & 1;
+            self.entries[base + way] = (src, write, addr);
+            self.next ^= 1;
+        }
+    }
+}
+
+/// Exact per-root cache of the last `Set*Root32BitConstants` call for up to 4 stage user-data parameters (`n <= 32`).
+struct RootConstCache {
+    slots: [(u32, u32, [u32; 32]); 4],
+    next: usize,
+}
+
+impl Default for RootConstCache {
+    fn default() -> Self {
+        Self { slots: [(0, 0, [0; 32]); 4], next: 0 }
+    }
+}
+
+impl RootConstCache {
+    #[inline]
+    fn clear(&mut self) {
+        for s in &mut self.slots {
+            s.1 = 0;
+        }
+        self.next = 0;
+    }
+
+    #[inline]
+    fn unchanged(&mut self, param: u32, words: &[u32]) -> bool {
+        let n = words.len();
+        if n == 0 || n > 32 {
+            for s in &mut self.slots {
+                if s.1 != 0 && s.0 == param {
+                    s.1 = 0;
+                }
+            }
+            return false;
+        }
+        let n32 = n as u32;
+        for s in &mut self.slots {
+            if s.1 != 0 && s.0 == param {
+                if s.1 == n32 && &s.2[..n] == words {
+                    return true;
+                }
+                s.1 = n32;
+                s.2[..n].copy_from_slice(words);
+                return false;
+            }
+        }
+        let idx = self.next;
+        self.next = (idx + 1) & 3;
+        self.slots[idx].0 = param;
+        self.slots[idx].1 = n32;
+        self.slots[idx].2[..n].copy_from_slice(words);
+        false
+    }
+}
+
+/// Lock-free cache for `memdir::addresses()` (both GPU VAs are immutable once the directory is created).
+#[inline]
+fn memdir_addresses() -> Option<(u64, u64)> {
+    static CACHED: OnceLock<(u64, u64)> = OnceLock::new();
+    if let Some(&pair) = CACHED.get() {
+        return Some(pair);
+    }
+    let pair = crate::memdir::addresses()?;
+    let _ = CACHED.set(pair);
+    Some(pair)
+}
+
 #[derive(Default)]
 pub struct State {
     roots: [Root; 2],
@@ -268,10 +496,21 @@ pub struct State {
     /// Per-list recording time accumulators (flushed once in `closing()` to avoid cross-core atomic false sharing).
     pub(crate) rec_total_ns: u64,
     rec_ns: [u64; 6],
+    /// Per-list telemetry counters flushed once in `closing()`.
+    mem_users: u64,
+    view_addr_users: u64,
+    indexed_views: u64,
+    root_cb_copies: u64,
+    /// Per-list caches for `rec_views_ms` / `rec_prep_ms` hot paths.
+    gpu_va_cache: GpuVaCache,
+    root_cb_cache: RootCbCache,
+    view_addr_cache: ViewAddrCache,
+    refreshed_cbs: crate::states::FastSet<(u64, u64)>,
     /// What was last set on the host list (to set it again only when it changed).
     set_pipeline: usize,
     set_root_sig: [usize; 2],
-    set_root_views: [[u64; 16]; 2],
+    set_root_views: [[u64; 32]; 2],
+    set_root_consts: [RootConstCache; 2],
     set_heaps: [usize; 2],
     set_topology: u32,
     set_blend: Option<[u32; 4]>,
@@ -362,7 +601,9 @@ fn note_replay(l: &mut NovaList, c: &Command<'_>) {
 pub fn after_cut(l: &mut NovaList) {
     l.draw.set_pipeline = 0;
     l.draw.set_root_sig = [0, 0];
-    l.draw.set_root_views = [[0; 16]; 2];
+    l.draw.set_root_views = [[0; 32]; 2];
+    l.draw.set_root_consts[0].clear();
+    l.draw.set_root_consts[1].clear();
     l.draw.set_heaps = [0, 0];
     l.draw.set_topology = 0;
     l.draw.set_blend = None;
@@ -370,6 +611,10 @@ pub fn after_cut(l: &mut NovaList) {
     l.draw.uav_clean = false;
     l.draw.roots[0].clear_table_cache();
     l.draw.roots[1].clear_table_cache();
+    l.draw.gpu_va_cache.clear();
+    l.draw.root_cb_cache.clear();
+    l.draw.view_addr_cache.clear();
+    l.draw.refreshed_cbs.clear();
     if !on() || !l.open {
         return;
     }
@@ -414,12 +659,15 @@ pub fn after_cut(l: &mut NovaList) {
     l.draw.replay = r;
 }
 
-/// After a pass of ours recorded in the title's list (twin.rs `publish`): the pipeline, root signature, heaps and
-/// tables are set again by the next draw's `set_common`; the topology, viewports, scissors and targets here.
-fn after_pass(l: &mut NovaList) {
+/// After a pass of ours recorded in the title's list (twin.rs `publish`, Streamline DLSS, or DXR 1.1 HWRT):
+/// invalidates cached root signature, PSO, heaps, root views, root constants, topology and targets, then restores
+/// the title's topology, viewports, scissors and targets.
+pub(crate) fn after_pass(l: &mut NovaList) {
     l.draw.set_pipeline = 0;
     l.draw.set_root_sig = [0, 0];
-    l.draw.set_root_views = [[0; 16]; 2];
+    l.draw.set_root_views = [[0; 32]; 2];
+    l.draw.set_root_consts[0].clear();
+    l.draw.set_root_consts[1].clear();
     l.draw.set_heaps = [0, 0];
     l.draw.set_topology = 0;
     l.draw.set_blend = None;
@@ -634,6 +882,18 @@ pub fn closing(l: &mut NovaList) {
         if *ns != 0 {
             REC_TIME[i].fetch_add(std::mem::take(ns), Relaxed);
         }
+    }
+    if l.draw.mem_users != 0 {
+        MEMORY_USERS.fetch_add(std::mem::take(&mut l.draw.mem_users), Relaxed);
+    }
+    if l.draw.view_addr_users != 0 {
+        VIEW_ADDRESS_USERS.fetch_add(std::mem::take(&mut l.draw.view_addr_users), Relaxed);
+    }
+    if l.draw.indexed_views != 0 {
+        INDEXED_VIEWS.fetch_add(std::mem::take(&mut l.draw.indexed_views), Relaxed);
+    }
+    if l.draw.root_cb_copies != 0 {
+        ROOT_CB_COPIES.fetch_add(std::mem::take(&mut l.draw.root_cb_copies), Relaxed);
     }
 }
 
@@ -858,6 +1118,16 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             set_targets(l, targets, depth);
         }
         Command::Draw { vertices, instances, first, first_instance } => {
+            if crate::streamline::hudless_wanted()
+                && l.draw.depth.is_none()
+                && l.draw.colour.len() == 1
+                && vertices == 3
+                && instances == 1
+                && crate::pso::ready(l.draw.pipeline as This).is_some_and(|hp| hp.interface_composite)
+            {
+                let target = l.draw.colour[0].clone();
+                let _ = crate::streamline::hudless_capture(l, &target);
+            }
             if bind(l, false) {
                 // SAFETY: an open list with its state set.
                 mark(l);
@@ -871,6 +1141,16 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::DrawIndexed { indices, instances, first, base, first_instance } => {
+            if crate::streamline::hudless_wanted()
+                && l.draw.depth.is_none()
+                && l.draw.colour.len() == 1
+                && indices == 3
+                && instances == 1
+                && crate::pso::ready(l.draw.pipeline as This).is_some_and(|hp| hp.interface_composite)
+            {
+                let target = l.draw.colour[0].clone();
+                let _ = crate::streamline::hudless_capture(l, &target);
+            }
             if bind(l, false) {
                 // SAFETY: as above.
                 mark(l);
@@ -890,6 +1170,12 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 // SAFETY: as above.
                 mark(l);
                 unsafe { l.list.Dispatch(x, y, z) };
+                if let Some(rq) = crate::pso::ready(l.draw.pipeline as This)
+                    .and_then(|hp| hp.ray_queries.as_ref())
+                    .filter(|rq| rq.found() > 0)
+                {
+                    crate::hwrt::note_dispatch(rq);
+                }
                 l.draw.uav_clean = false;
                 if let Some(role) = l.draw.ambient_role {
                     maybe_run_ambient(l, role);
@@ -961,7 +1247,9 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             if clamped.is_some() {
                 l.draw.set_pipeline = 0;
                 l.draw.set_root_sig = [0, 0];
-                l.draw.set_root_views = [[0; 16]; 2];
+                l.draw.set_root_views = [[0; 32]; 2];
+                l.draw.set_root_consts[0].clear();
+                l.draw.set_root_consts[1].clear();
             }
             let ready = clamped.is_some()
                 && match kind {
@@ -972,6 +1260,12 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             let qslot = if ready && kind == 10 { mesh_stats_begin(l) } else { None };
             if ready && let Some(c) = &clamped && indirect(l, kind, stride, c) {
                 if kind == 2 {
+                    if let Some(rq) = crate::pso::ready(l.draw.pipeline as This)
+                        .and_then(|hp| hp.ray_queries.as_ref())
+                        .filter(|rq| rq.found() > 0)
+                    {
+                        crate::hwrt::note_dispatch(rq);
+                    }
                     l.draw.uav_clean = false;
                     if let Some(role) = l.draw.ambient_role {
                         maybe_run_ambient(l, role);
@@ -2064,7 +2358,9 @@ fn maybe_run_ambient(l: &mut NovaList, role: crate::ambient::Role) {
     if ran {
         l.draw.set_pipeline = 0;
         l.draw.set_root_sig = [0, 0];
-        l.draw.set_root_views = [[0; 16]; 2];
+        l.draw.set_root_views = [[0; 32]; 2];
+        l.draw.set_root_consts[0].clear();
+        l.draw.set_root_consts[1].clear();
         l.draw.set_heaps = [0, 0];
         l.draw.uav_clean = true;
     }
@@ -2719,7 +3015,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             // Changing descriptor heaps invalidates root signature bindings; re-set the root and pipeline below.
             l.draw.set_pipeline = 0;
             l.draw.set_root_sig = [0, 0];
-            l.draw.set_root_views = [[0; 16]; 2];
+            l.draw.set_root_views = [[0; 32]; 2];
+            l.draw.set_root_consts[0].clear();
+            l.draw.set_root_consts[1].clear();
         }
         let r_idx = root_of(compute);
         if l.draw.set_pipeline != l.draw.pipeline {
@@ -2731,7 +3029,8 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     l.list.SetGraphicsRootSignature(&hp.root);
                 }
                 l.draw.set_root_sig[r_idx] = root_raw;
-                l.draw.set_root_views[r_idx] = [0; 16];
+                l.draw.set_root_views[r_idx] = [0; 32];
+                l.draw.set_root_consts[r_idx].clear();
             }
             l.list.SetPipelineState(&hp.pso);
             name_pipeline(l.draw.pipeline, &hp.pso);
@@ -2790,13 +3089,15 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     l.draw.roots[r_idx].table_reloc[s] = (handle, span, Some(cached_slot));
                 } else {
                     let mut placed_uses = std::mem::take(&mut l.placed_uses);
+                    let mut refreshed_cbs = std::mem::take(&mut l.draw.refreshed_cbs);
                     let mut saw_uav = false;
-                    let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, |tex, is_uav| {
+                    let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, &mut refreshed_cbs, |tex, is_uav| {
                         if is_uav {
                             saw_uav = true;
                         }
                         transition_tex(l, tex, is_uav);
                     });
+                    l.draw.refreshed_cbs = refreshed_cbs;
                     l.placed_uses = placed_uses;
                     relocated[s] = res;
                     l.draw.roots[r_idx].table_reloc[s] = (handle, span, res);
@@ -2841,12 +3142,14 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 if do_ensure || want_textures {
                     reloc_texs.clear();
                     let mut placed_uses = std::mem::take(&mut l.placed_uses);
-                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, &mut placed_uses, |tex, is_uav| {
+                    let mut refreshed_cbs = std::mem::take(&mut l.draw.refreshed_cbs);
+                    crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, &mut placed_uses, &mut refreshed_cbs, |tex, is_uav| {
                         if is_uav {
                             saw_uav = true;
                         }
                         transition_tex(l, tex, is_uav);
                     });
+                    l.draw.refreshed_cbs = refreshed_cbs;
                     l.placed_uses = placed_uses;
                 }
                 if !saw_uav {
@@ -2893,7 +3196,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 }
             }
             if indexed_n > 0 {
-                INDEXED_VIEWS.fetch_add(indexed_n, Relaxed);
+                l.draw.indexed_views += indexed_n;
             }
             if t.host.root_srvs.contains(&SLOT_STRIDES) && l.draw.heaps[0] != 0 {
                 crate::descriptor::ensure_bindless(l.draw.heaps[0] as This);
@@ -2903,10 +3206,12 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             }
             let t_views = prof.then(std::time::Instant::now);
             if t.host.root_srvs.contains(&SLOT_MEMORY) {
-                MEMORY_USERS.fetch_add(1, Relaxed);
+                l.draw.mem_users += 1;
             }
             if let Some((param, n)) = stage.user_data {
-                let root = &l.draw.roots[r_idx];
+                let draw = &mut l.draw;
+                let root = &draw.roots[r_idx];
+                let view_addr_cache = &mut draw.view_addr_cache;
                 let mut stack_words = [0u32; 64];
                 let mut heap_words: Vec<u32>;
                 let words: &mut [u32] = if (n as usize) <= 64 {
@@ -2938,7 +3243,26 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                                 Some((k, a)) if k == (u.slot, u.dword) => a,
                                 _ => {
                                     let table = root.tables.get(s).copied().unwrap_or(0);
-                                    let a = crate::descriptor::view_address(table, u.dword);
+                                    let a = if table == 0 {
+                                        0
+                                    } else {
+                                        let at = table.wrapping_add(u64::from(u.dword) * 4);
+                                        let heap_hint = root.table_loc.get(s).copied().flatten().map_or(0, |(h, _, _, _)| h as usize);
+                                        if let Some((src, write)) = nova_d3d12x::view::tag_at(at)
+                                            && src != 0
+                                        {
+                                            match view_addr_cache.get(src, write) {
+                                                Some(cached) => cached,
+                                                None => {
+                                                    let resolved = crate::descriptor::view_address_hint(heap_hint, src);
+                                                    view_addr_cache.insert(src, write, resolved);
+                                                    resolved
+                                                }
+                                            }
+                                        } else {
+                                            crate::descriptor::view_address_hint(heap_hint, at)
+                                        }
+                                    };
                                     last_view_addr = Some(((u.slot, u.dword), a));
                                     a
                                 }
@@ -2953,12 +3277,14 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     }
                 }
                 if saw_view_addr {
-                    VIEW_ADDRESS_USERS.fetch_add(1, Relaxed);
+                    draw.view_addr_users += 1;
                 }
-                if compute {
-                    l.list.SetComputeRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
-                } else {
-                    l.list.SetGraphicsRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
+                if !draw.set_root_consts[r_idx].unchanged(param, words) {
+                    if compute {
+                        l.list.SetComputeRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
+                    } else {
+                        l.list.SetGraphicsRoot32BitConstants(param, n, words.as_ptr().cast(), 0);
+                    }
                 }
             }
             for (list, kind) in [(&stage.root_cbvs, RootView::Constants), (&stage.root_srvs, RootView::Resource), (&stage.root_uavs, RootView::Unordered)] {
@@ -2974,43 +3300,87 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         }
                     } else if ours {
                         // Memory by address (memdir.rs): the directory and the faults; without them zeros and the sink.
-                        match (slot, crate::memdir::addresses()) {
+                        match (slot, memdir_addresses()) {
                             (SLOT_MEMORY, Some((directory, _))) => directory,
                             (SLOT_FAULTS, Some((_, faults))) => faults,
                             (SLOT_FAULTS, None) => sink,
                             _ => zero,
                         }
+                    } else if matches!(kind, RootView::Resource)
+                        && (nvrt_shader::emit::SLOT_TLAS_BASE..=nvrt_shader::emit::SLOT_TLAS_MAX).contains(&slot)
+                    {
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(tlas_slot, _, _)| tlas_slot == slot)
+                            .map_or(0, |&(_, table_slot, table_dword)| {
+                                let ts = usize::from(table_slot);
+                                let root = &l.draw.roots[r_idx];
+                                let table = root.tables.get(ts).copied().unwrap_or(0);
+                                if table == 0 {
+                                    0
+                                } else {
+                                    let at = table.wrapping_add(u64::from(table_dword) * 4);
+                                    let heap_hint = root.table_loc.get(ts).copied().flatten().map_or(0, |(h, _, _, _)| h as usize);
+                                    let src = nova_d3d12x::view::tag_at(at).map(|(s, _)| s).filter(|&s| s != 0).unwrap_or(at);
+                                    crate::descriptor::view_address_hint(heap_hint, src)
+                                }
+                            });
+                        crate::hwrt::tlas_gpu_va(l, console_va)
                     } else {
                         let a = l.draw.roots[r_idx].views.get(usize::from(slot)).copied().unwrap_or(0);
-                        match crate::mem::gpu_address(a) {
-                            // D3D12 reads a root constant buffer from its address rounded down to 256: a copy of ours
-                            // instead (the console takes 16-byte aligned ones; nvrt-gpu draw.rs `root_view`).
-                            // shortcut: 16 KiB of it (Nova takes 64 KiB, cut at the buffer's end).
-                            Some((va, _)) if a != 0 && va % 256 != 0 && matches!(kind, RootView::Constants) => {
-                                ROOT_CB_COPIES.fetch_add(1, Relaxed);
-                                crate::placed::root_constant_copy(a, 16 << 10).unwrap_or(zero)
-                            }
-                            Some((va, _)) if a != 0 => va,
-                            _ if a != 0 && !matches!(kind, RootView::Unordered) => {
-                                crate::placed::cpu_buffer_copy(a, 16 << 10, 256).map_or_else(
-                                    || {
-                                        COUNTS[6].fetch_add(1, Relaxed);
-                                        zero
-                                    },
-                                    |(_, _, va)| va,
-                                )
-                            }
-                            _ => {
-                                COUNTS[6].fetch_add(1, Relaxed);
-                                if matches!(kind, RootView::Unordered) { sink } else { zero }
+                        if a == 0 {
+                            COUNTS[6].fetch_add(1, Relaxed);
+                            if matches!(kind, RootView::Unordered) { sink } else { zero }
+                        } else {
+                            let host_va = match l.draw.gpu_va_cache.get(a) {
+                                Some(cached) => cached,
+                                None => {
+                                    let resolved = crate::mem::gpu_address(a).map(|(va, _)| va);
+                                    l.draw.gpu_va_cache.insert(a, resolved);
+                                    resolved
+                                }
+                            };
+                            match host_va {
+                                // D3D12 reads a root constant buffer from its address rounded down to 256: a copy of ours
+                                // instead (the console takes 16-byte aligned ones; nvrt-gpu draw.rs `root_view`).
+                                // shortcut: 16 KiB of it (Nova takes 64 KiB, cut at the buffer's end).
+                                Some(va) if va % 256 != 0 && matches!(kind, RootView::Constants) => {
+                                    if let Some(copied) = l.draw.root_cb_cache.get(a) {
+                                        copied
+                                    } else {
+                                        l.draw.root_cb_copies += 1;
+                                        let copied = crate::placed::root_constant_copy(a, 16 << 10).unwrap_or(zero);
+                                        if copied != zero {
+                                            l.draw.root_cb_cache.insert(a, copied);
+                                        }
+                                        copied
+                                    }
+                                }
+                                Some(va) => va,
+                                None if !matches!(kind, RootView::Unordered) => {
+                                    crate::placed::cpu_buffer_copy(a, 16 << 10, 256).map_or_else(
+                                        || {
+                                            COUNTS[6].fetch_add(1, Relaxed);
+                                            zero
+                                        },
+                                        |(_, _, va)| va,
+                                    )
+                                }
+                                None => {
+                                    COUNTS[6].fetch_add(1, Relaxed);
+                                    sink
+                                }
                             }
                         }
                     };
                     let p = param as usize;
-                    if p < 16 && va != 0 && l.draw.set_root_views[r_idx][p] == va {
+                    if p < 32 && va != 0 && l.draw.set_root_views[r_idx][p] == va {
                         continue;
                     }
-                    if p < 16 {
+                    if p < 32 {
                         l.draw.set_root_views[r_idx][p] = va;
                     }
                     match (kind, compute) {
