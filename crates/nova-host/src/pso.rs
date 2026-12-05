@@ -24,6 +24,106 @@ use crate::present::gpu;
 /// Counters for the log: shaders translated, shaders that do not translate, pipelines made, pipelines refused,
 /// mesh pipelines left out, ns spent translating, ns spent making pipelines.
 pub static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Dead ray-tracing compute pipelines skipped before translation/compilation (`NOVA_RT_SKIP_DEAD`).
+pub static RT_DEAD_PSOS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Marker stored in `Pipeline::host` when a compute pipeline is intentionally skipped by `NOVA_RT_SKIP_DEAD`
+/// (never translated or compiled into a host D3D12 PSO).
+struct DeadRtSkipped;
+
+/// Compute shader classes that only feed, walk, or resolve ray-tracing structures and
+/// produce unused work when the structure builder is off and every ray misses.
+///
+/// `CS_ScreenProbes_ActivateRays` is intentionally NEVER matched: skipping it leaves
+/// screen probes stale and causes a magenta/violet cast on surfaces lit by them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRtKind {
+    /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
+    /// Non-RT skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
+    /// `computeclothSkinning`) uses different names and never matches.
+    Skin,
+    /// `CSGenerateHairVB`: generates hair geometry for BVH input.
+    Hair,
+    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
+    /// (voxel and fallback forms do not walk BVH and must keep running).
+    ProbeTraceBvh,
+    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
+    /// against BVH.
+    RaytraceVBuffer,
+    /// `CS_RaytracingResolve*`: shades RT hits (~1,000 shaders clogging the cold
+    /// compiler queue that shade no hits when BVH is off).
+    RaytracingResolve,
+}
+
+fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
+    // CRITICAL: CS_ScreenProbes_ActivateRays must never be skipped (magenta/violet probe artifacts).
+    if has(b"CS_ScreenProbes_ActivateRays") {
+        return None;
+    }
+    if has(b"CSComputeSkinning") {
+        Some(DeadRtKind::Skin)
+    } else if has(b"CSGenerateHairVB") {
+        Some(DeadRtKind::Hair)
+    } else if has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRtKind::ProbeTraceBvh)
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRtKind::RaytraceVBuffer)
+    } else if has(b"CS_RaytracingResolve") {
+        Some(DeadRtKind::RaytracingResolve)
+    } else {
+        None
+    }
+}
+
+fn dead_rt_skip_enabled_from_env(
+    builder_env: Option<&std::ffi::OsStr>,
+    hw_rt_env: Option<&std::ffi::OsStr>,
+    skip_dead_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let rt_on = builder_env.is_some_and(|v| v == "1") || hw_rt_env.is_some_and(|v| v == "1");
+    !rt_on && skip_dead_env.is_none_or(|v| v != "0")
+}
+
+/// Whether dead ray-tracing compute passes are skipped while the BVH builder is off.
+/// Default ON unless `NOVA_BVH_BUILDER=1`, `NVRT_HW_RT=1`, or `NOVA_RT_SKIP_DEAD=0`.
+fn rt_skip_dead_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = dead_rt_skip_enabled_from_env(
+            std::env::var_os("NOVA_BVH_BUILDER").as_deref(),
+            std::env::var_os("NVRT_HW_RT").as_deref(),
+            std::env::var_os("NOVA_RT_SKIP_DEAD").as_deref(),
+        );
+        tracing::warn!(target: "nova", on, "nova pipelines: NOVA_RT_SKIP_DEAD");
+        on
+    })
+}
+
+fn dead_rt_pipeline(p: &Pipeline) -> Option<DeadRtKind> {
+    if p.kind != Kind::Compute {
+        return None;
+    }
+    p.shaders.iter().filter(|s| s.stage == "compute").find_map(|s| dead_rt_kind(&s.bytes))
+}
+
+fn is_dead_rt_pipeline(p: &Pipeline) -> Option<DeadRtKind> {
+    if !rt_skip_dead_enabled() {
+        return None;
+    }
+    dead_rt_pipeline(p)
+}
+
+fn mark_dead_rt_skipped(pp: &Pipeline) {
+    if pp.host.set(Some(Box::new(DeadRtSkipped) as Box<dyn std::any::Any + Send + Sync>)).is_ok() {
+        RT_DEAD_PSOS_SKIPPED.fetch_add(1, Relaxed);
+    }
+}
+
+/// True when `p` was intentionally skipped as a dead RT compute pass (`NOVA_RT_SKIP_DEAD`).
+pub fn is_dead_rt_skipped(p: This) -> bool {
+    pipeline(p).and_then(|pp| pp.host.get()).and_then(|opt| opt.as_ref()).is_some_and(|b| b.is::<DeadRtSkipped>())
+}
 
 /// A translated shader.
 pub struct Translated {
@@ -486,6 +586,12 @@ mod startup_tests {
 /// The title made a pipeline: if it was used in an earlier run (`pipelines.used`), prioritize translating its shaders
 /// and compiling its host PSO ahead of the remaining unused pipelines.
 pub fn made(p: This) {
+    if let Some(pp) = pipeline(p)
+        && is_dead_rt_pipeline(pp).is_some()
+    {
+        mark_dead_rt_skipped(pp);
+        return;
+    }
     if pipeline(p).is_some_and(|pp| crate::library::used(console_key(pp))) && workers().is_some() {
         PREWARM.lock().unwrap_or_else(|e| e.into_inner()).untranslated.push_back(p as usize);
         return;
@@ -499,6 +605,10 @@ pub fn wanted(p: This) {
         return;
     };
     if pp.host.get().is_some() {
+        return;
+    }
+    if is_dead_rt_pipeline(pp).is_some() {
+        mark_dead_rt_skipped(pp);
         return;
     }
     // Asked once: a flag in the pipeline would need the core's help; a set of asked ones does.
@@ -516,6 +626,10 @@ fn make(p: This) {
     let Some(pp) = pipeline(p) else {
         return;
     };
+    if is_dead_rt_pipeline(pp).is_some() {
+        mark_dead_rt_skipped(pp);
+        return;
+    }
     pp.host.get_or_init(|| {
         let started = std::time::Instant::now();
         let made = {
@@ -910,5 +1024,54 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
+    }
+}
+
+#[cfg(test)]
+mod dead_rt_tests {
+    use super::{DeadRtKind, dead_rt_kind, dead_rt_skip_enabled_from_env};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn dead_rt_kind_matches_rt_compute_passes_and_protects_activate_rays() {
+        assert_eq!(dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1\0.."), Some(DeadRtKind::Skin));
+        assert_eq!(dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."), Some(DeadRtKind::Hair));
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            Some(DeadRtKind::ProbeTraceBvh)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            Some(DeadRtKind::RaytraceVBuffer)
+        );
+        assert_eq!(dead_rt_kind(b"..\0CS_RaytracingResolve_00112233_Wrapped\0.."), Some(DeadRtKind::RaytracingResolve));
+
+        // CRITICAL: CS_ScreenProbes_ActivateRays must NEVER be skipped.
+        assert_eq!(dead_rt_kind(b"..\0CS_ScreenProbes_ActivateRays\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_ScreenProbes_ActivateRays_BVH\0.."), None);
+
+        // Non-RT skinning and non-BVH voxel/fallback/temporal passes must NEVER match.
+        assert_eq!(dead_rt_kind(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_PosOnlyLodSkinning_01234567_Wrapped\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0CS_RaytraceVBuffer_Fallback\0.."), None);
+    }
+
+    #[test]
+    fn dead_rt_policy_defaults_on_and_disables_for_zero_or_rt_enabled() {
+        let s = OsStr::new;
+        assert!(dead_rt_skip_enabled_from_env(None, None, None));
+        assert!(dead_rt_skip_enabled_from_env(Some(s("0")), None, None));
+        assert!(dead_rt_skip_enabled_from_env(None, None, Some(s("1"))));
+        assert!(!dead_rt_skip_enabled_from_env(None, None, Some(s("0"))));
+        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, None));
+        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, Some(s("1"))));
+        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), None));
+        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), Some(s("1"))));
     }
 }

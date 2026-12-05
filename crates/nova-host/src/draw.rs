@@ -205,6 +205,8 @@ pub struct State {
     strides_va: u64,
     /// Cached whether the currently bound graphics pipeline has a non-zero depth format.
     pipeline_has_depth: bool,
+    /// Cached whether the currently bound compute pipeline is a dead RT pass skipped by `NOVA_RT_SKIP_DEAD`.
+    pipeline_dead_rt: bool,
     /// Cached indirect-light / volumetric role of the currently bound compute pipeline (when RT is off).
     ambient_role: Option<crate::ambient::Role>,
     /// Reusable scratch buffer for textures collected during `relocate_table` / `prepare_table`.
@@ -620,7 +622,8 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 l.draw.pipeline = p as usize;
                 let pp = nova_d3d12x::pipeline::pipeline(p);
                 let has_depth = pp.is_some_and(|pp| pp.graphics.as_ref().is_some_and(|g| g.depth_format != 0));
-                let role = if pp.is_some_and(|pp| pp.graphics.is_none()) && crate::ambient::level() > 0.0 {
+                let dead_rt = crate::pso::is_dead_rt_skipped(p);
+                let role = if !dead_rt && pp.is_some_and(|pp| pp.graphics.is_none()) && crate::ambient::level() > 0.0 {
                     static AMBIENT_ROLE: std::sync::RwLock<Option<crate::states::FastMap<usize, Option<crate::ambient::Role>>>> =
                         std::sync::RwLock::new(None);
                     let cached = AMBIENT_ROLE
@@ -649,6 +652,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                     None
                 };
                 l.draw.pipeline_has_depth = has_depth;
+                l.draw.pipeline_dead_rt = dead_rt;
                 l.draw.ambient_role = role;
             }
         }
@@ -782,7 +786,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::Dispatch { x, y, z } => {
-            if skipped(l) || builder_off(l) {
+            if dead_rt_off(l) || skipped(l) || builder_off(l) {
                 COUNTS[3].fetch_add(1, Relaxed);
             } else if bind(l, true) {
                 // SAFETY: as above.
@@ -817,7 +821,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             // ours: then the title's pipeline and root arguments are bound again.
             let mode = indirect_mode();
             let wanted = l.draw.pipeline != 0
-                && (kind != 2 || (!skipped(l) && !builder_off(l)))
+                && (kind != 2 || (!dead_rt_off(l) && !skipped(l) && !builder_off(l)))
                 && mode != "none"
                 && !(mode == "nodispatch" && kind == 2);
             // Fast path for DispatchMesh (kind == 10): telemetry across 278k+ executions proved max_gx <= 509 and
@@ -1121,6 +1125,16 @@ fn mesh_stats_end(l: &NovaList, slot: u32) {
 
 /// Logs hardware pipeline statistics collected from sampled 1280x720 G-Buffer indirect mesh draws.
 pub fn log_mesh_stats() {
+    let rt_dead_psos = crate::pso::RT_DEAD_PSOS_SKIPPED.load(Relaxed);
+    let rt_dead_dispatches = RT_DEAD_SKIPPED.load(Relaxed);
+    if rt_dead_psos > 0 || rt_dead_dispatches > 0 {
+        tracing::warn!(
+            target: "nova",
+            rt_dead_psos_skipped = rt_dead_psos,
+            rt_dead_dispatches_skipped = rt_dead_dispatches,
+            "nova rt-skip: dead RT compute passes skipped (NOVA_RT_SKIP_DEAD)"
+        );
+    }
     let used = (MESH_QUERY_USED.load(Relaxed) as u32).min(MESH_QUERY_SLOTS);
     if used == 0 {
         return;
@@ -2369,6 +2383,9 @@ fn ready_or_wait<'a>(p: This) -> Option<&'a crate::pso::HostPipeline> {
 pub static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn bind(l: &mut NovaList, compute: bool) -> bool {
+    if compute && l.draw.pipeline_dead_rt {
+        return false;
+    }
     let Some(hp) = ready_or_wait(l.draw.pipeline as This) else {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
@@ -2420,6 +2437,19 @@ pub static MEMORY_USERS: AtomicU64 = AtomicU64::new(0);
 pub static VIEW_ADDRESS_USERS: AtomicU64 = AtomicU64::new(0);
 /// Root constant buffers not 256-aligned on the host, copied for their draw.
 pub static ROOT_CB_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Dispatches of dead ray-tracing compute passes left out while the BVH builder is off
+/// (`NOVA_RT_SKIP_DEAD`, on by default unless `NOVA_BVH_BUILDER=1` or `NOVA_RT_SKIP_DEAD=0`).
+pub static RT_DEAD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn dead_rt_off(l: &NovaList) -> bool {
+    if l.draw.pipeline_dead_rt {
+        RT_DEAD_SKIPPED.fetch_add(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
 
 /// Dispatches of the ray-tracing structure builder left out (NOVA_BVH_BUILDER=1 runs them). As Nova, which keeps
 /// the builder off by default (`NVRT_BVH_BUILDER`): its first whole run wrote garbage over the title's objects. With
