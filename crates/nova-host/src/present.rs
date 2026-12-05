@@ -508,7 +508,12 @@ struct HostTexture {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HostTexture {}
 
-static TEXTURES: Mutex<Option<HashMap<usize, HostTexture>>> = Mutex::new(None);
+struct HostEntry {
+    info: HostTexture,
+    paged: Option<crate::vram_pages::PagedTexture>,
+}
+
+static TEXTURES: Mutex<Option<HashMap<usize, HostEntry>>> = Mutex::new(None);
 static TEXTURES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOST_TEX_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOST_TEX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -522,13 +527,17 @@ pub fn host_texture_stats() -> (u64, u64) {
 /// The host texture of a title texture (made on first use), as the title described it.
 fn host_texture(resource: This) -> Option<HostTexture> {
     let g = gpu()?;
-    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(HashMap::new);
-    if let Some(t) = all.get(&(resource as usize)) {
-        return Some(t.clone());
+    {
+        let all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = all.as_ref().and_then(|m| m.get(&(resource as usize))) {
+            return Some(entry.info.clone());
+        }
     }
     // SAFETY: one of our resource objects (target records and present planes name only those).
-    let d: ResourceDesc = unsafe { (*resource.cast::<Resource>()).desc };
+    let (d, console_addr) = unsafe {
+        let r = &*resource.cast::<Resource>();
+        (r.desc, r.address())
+    };
     if d.dimension < 2 {
         return None;
     }
@@ -559,40 +568,74 @@ fn host_texture(resource: This) -> Option<HostTexture> {
         // keep depth-only when depth is requested (dsv_of handles typeless depth formats and states.rs tracks depth).
         Flags: D3D12_RESOURCE_FLAGS(if d.flags & 2 != 0 { 2 } else { (d.flags & 0x5) as i32 }),
     };
+    let mut paged_backing: Option<crate::vram_pages::PagedTexture> = None;
     let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation.
-    let _va = crate::mem::driver_allocates();
-    let made = if let Some(t) = try_committed_castable_32(&g.device, &desc, host_format) {
-        texture = Some(t);
-        Ok(())
-    } else {
-        unsafe {
-            g.device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut texture,
-            )
+    let made = {
+        let castable = {
+            let _va = crate::mem::driver_allocates();
+            try_committed_castable_32(&g.device, &desc, host_format)
+        };
+        if let Some(t) = castable {
+            texture = Some(t);
+            Ok(())
+        } else if let Some(paged) = crate::vram_pages::try_create_paged_texture(
+            g,
+            console_addr,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        ) {
+            texture = Some(paged.resource.clone());
+            paged_backing = Some(paged);
+            Ok(())
+        } else {
+            let _va = crate::mem::driver_allocates();
+            // SAFETY: plain creation.
+            unsafe {
+                g.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut texture,
+                )
+            }
         }
     };
     match (made, texture) {
         (Ok(()), Some(texture)) => {
-            // SAFETY: valid D3D12 device and resource desc.
-            let alloc_bytes = unsafe { g.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
-            let vram_bytes = if alloc_bytes == u64::MAX { 0 } else { alloc_bytes };
+            let vram_bytes = if paged_backing.is_some() {
+                0
+            } else {
+                // SAFETY: valid D3D12 device and resource desc.
+                let alloc_bytes = unsafe { g.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+                if alloc_bytes == u64::MAX { 0 } else { alloc_bytes }
+            };
             let n = TEXTURES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(target: "nova", n, width = d.width, height = d.height, format = d.format, flags = d.flags, "nova: host texture made");
+                tracing::warn!(target: "nova", n, width = d.width, height = d.height, format = d.format, flags = d.flags, paged = paged_backing.is_some(), "nova: host texture made");
             }
             let t = HostTexture { texture, format: desc.Format.0 as u32, view: wanted, vram_bytes };
-            all.insert(resource as usize, t.clone());
+            let mut all_guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all_guard.get_or_insert_with(HashMap::new);
+            if let Some(existing) = all.get(&(resource as usize)) {
+                let existing_info = existing.info.clone();
+                drop(all_guard);
+                if let Some(paged) = paged_backing {
+                    crate::vram_pages::release_paged(paged);
+                }
+                return Some(existing_info);
+            }
+            all.insert(resource as usize, HostEntry { info: t.clone(), paged: paged_backing });
             HOST_TEX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             HOST_TEX_BYTES.fetch_add(vram_bytes, std::sync::atomic::Ordering::Relaxed);
             Some(t)
         }
         (r, _) => {
+            if let Some(paged) = paged_backing {
+                crate::vram_pages::release_paged(paged);
+            }
             static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 tracing::warn!(target: "nova", ?d, result = ?r.err(), "nova: no host texture for a title texture");
@@ -669,7 +712,7 @@ pub(crate) fn existing_texture_of(resource: This) -> Option<ID3D12Resource> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|all| all.get(&(resource as usize)).map(|t| t.texture.clone()))
+        .and_then(|all| all.get(&(resource as usize)).map(|t| t.info.texture.clone()))
 }
 
 /// The host texture of a title texture (made on first use).
@@ -688,14 +731,22 @@ pub(crate) fn texture_of(resource: This) -> Option<ID3D12Resource> {
 }
 
 pub fn forget(resource: usize) {
-    if let Some(all) = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && let Some(t) = all.remove(&resource)
-    {
+    let removed = TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|all| all.remove(&resource));
+    if let Some(entry) = removed {
         HOST_TEX_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        HOST_TEX_BYTES.fetch_sub(t.vram_bytes, std::sync::atomic::Ordering::Relaxed);
-        crate::twin::forget(&t.texture);
-        crate::draw::forget_writers(&t.texture);
-        crate::states::forget(&t.texture);
+        HOST_TEX_BYTES.fetch_sub(entry.info.vram_bytes, std::sync::atomic::Ordering::Relaxed);
+        crate::twin::forget(&entry.info.texture);
+        crate::draw::forget_writers(&entry.info.texture);
+        crate::states::forget(&entry.info.texture);
+        if let Some(paged) = entry.paged {
+            after_gpu(Box::new(move || {
+                crate::vram_pages::release_paged(paged);
+            }));
+        }
     }
 }
 
@@ -2581,6 +2632,7 @@ fn log_vram_profile(frame: u64) {
         };
     let (placed_tex, placed_mb) = crate::placed::live_stats();
     let (host_tex, host_mb) = host_texture_stats();
+    let (paged_targets, unique_pool_mb, saved_mb) = crate::vram_pages::stats();
     let (twin_tex, twin_mb) = crate::twin::live_stats();
     let (detile_slots, detile_pool_mb) = crate::placed::detile_pool_stats();
     let mirrored_pages = crate::mem::mirrored_page_count();
@@ -2596,6 +2648,9 @@ fn log_vram_profile(frame: u64) {
         placed_mb,
         host_tex,
         host_mb,
+        paged_targets,
+        unique_pool_mb,
+        saved_mb,
         twin_tex,
         twin_mb,
         detile_slots,

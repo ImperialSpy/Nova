@@ -19,7 +19,7 @@
 //! the host renders them itself); other placed views stay null. Placed unordered access views stay null. Writes by
 //! the CPU outside DirectStorage and by the GPU (copies into texture memory) do not detile again yet.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -546,30 +546,62 @@ impl SourceTrack {
     }
 }
 
+/// Maximum background detile jobs admitted per submission so thousands of tiny queued textures
+/// cannot spike `prepare_ms` or `background sync_ms` in a single ExecuteCommandLists call.
+const MAX_BG_JOBS_PER_SUBMIT: usize = 64;
+/// Default per-submission wall-clock budget for background detile sync (ms), overridable via `NOVA_DETILE_BG_MS`.
+const DEFAULT_DETILE_BG_MS: f64 = 2.5;
+
+fn parse_bg_budget_ns(raw: Option<&str>) -> u64 {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v >= 0.0)
+        .unwrap_or(DEFAULT_DETILE_BG_MS)
+        .min(1000.0);
+    (ms * 1_000_000.0) as u64
+}
+
+fn detile_bg_budget_ns() -> u64 {
+    static BUDGET_NS: OnceLock<u64> = OnceLock::new();
+    *BUDGET_NS.get_or_init(|| parse_bg_budget_ns(std::env::var("NOVA_DETILE_BG_MS").ok().as_deref()))
+}
+
+/// Returns `true` when another background detile job should be deferred to a later submission
+/// because the per-submission background wall-clock budget has been exhausted.
+/// Always allows at least one background job when no urgent jobs ran so large textures never starve.
+fn should_defer_bg_job(elapsed_ns: u64, budget_ns: u64, bg_admitted: usize, has_urgent: bool) -> bool {
+    if budget_ns == 0 {
+        return has_urgent || bg_admitted > 0;
+    }
+    elapsed_ns >= budget_ns && (has_urgent || bg_admitted > 0)
+}
+
 /// Schedules urgent submission-required detile jobs ahead of the background `pending` queue so consuming draws never
-/// starve behind the staging budget, while deduplicating any stale pending job targeting the same host texture.
+/// starve behind the staging budget, while deduplicating any stale pending job targeting the same host texture
+/// and capping background jobs per submission to `max_bg_jobs`.
 fn select_batch<T>(
     pending: &mut Vec<T>,
     urgent: Vec<T>,
     budget: u64,
+    max_bg_jobs: usize,
     staging_of: impl Fn(&T) -> u64,
     key_of: impl Fn(&T) -> usize,
 ) -> Vec<T> {
-    let mut batch: Vec<T> = Vec::with_capacity(urgent.len() + pending.len());
-    let mut urgent_keys: Vec<usize> = Vec::with_capacity(urgent.len());
+    let mut batch: Vec<T> = Vec::with_capacity(urgent.len() + max_bg_jobs.min(pending.len()));
+    let mut urgent_pos: HashMap<usize, usize> = HashMap::with_capacity(urgent.len());
     for job in urgent {
         let key = key_of(&job);
-        if let Some(pos) = urgent_keys.iter().position(|&k| k == key) {
+        if let Some(&pos) = urgent_pos.get(&key) {
             batch[pos] = job;
         } else {
-            urgent_keys.push(key);
+            urgent_pos.insert(key, batch.len());
             batch.push(job);
         }
     }
-    if !urgent_keys.is_empty() {
-        pending.retain(|j| !urgent_keys.contains(&key_of(j)));
+    if !urgent_pos.is_empty() {
+        pending.retain(|j| !urgent_pos.contains_key(&key_of(j)));
     }
-    if pending.is_empty() {
+    if pending.is_empty() || max_bg_jobs == 0 {
         return batch;
     }
     let urgent_bytes: u64 = batch.iter().map(&staging_of).sum();
@@ -578,6 +610,7 @@ fn select_batch<T>(
     let take_normal = if batch.is_empty() {
         pending
             .iter()
+            .take(max_bg_jobs)
             .take_while(|j| {
                 bytes += staging_of(j);
                 bytes <= budget
@@ -588,6 +621,7 @@ fn select_batch<T>(
     } else {
         pending
             .iter()
+            .take(max_bg_jobs)
             .take_while(|j| {
                 bytes += staging_of(j);
                 bytes <= remaining_budget
@@ -681,32 +715,82 @@ static TEXTURES: Mutex<Option<BTreeMap<u64, Placed>>> = Mutex::new(None);
 /// rewrites even when the title never re-creates their SRV.
 static CPU_WATCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Checks watched CPU-reachable single-mip placed textures once per frame and re-queues detiles when their sampled
-/// content hash changes (fixes Bink video planes rewritten in recycled pool pages without recreating SRVs).
+/// Minimum interval between periodic CPU/font texture watch sweeps (4 Hz) so multi-megabyte font sheets
+/// and large `CPU_WATCHED` lists do not stall every frame.
+const TEX_WATCH_INTERVAL_MS: u64 = 250;
+/// Maximum wall-clock budget per periodic CPU/font texture watch sweep.
+const TEX_WATCH_BUDGET_NS: u64 = 1_500_000;
+
+/// Returns `true` and advances `last_ms` when at least `interval_ms` have elapsed since the previous sweep.
+fn should_run_throttled(last_ms: &AtomicU64, now_ms: u64, interval_ms: u64) -> bool {
+    let prev = last_ms.load(Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < interval_ms {
+        return false;
+    }
+    last_ms.compare_exchange(prev, now_ms.max(1), Relaxed, Relaxed).is_ok()
+}
+
+/// Checks watched CPU-reachable single-mip placed textures at most every `TEX_WATCH_INTERVAL_MS` (4 Hz) with a
+/// per-sweep wall-clock budget and round-robin cursor, re-queuing detiles when their sampled content hash changes.
+/// Active textures drawn in a command list are already synced immediately by `prepare_urgent_jobs`.
 pub fn refresh_cpu_textures() {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    if !should_run_throttled(&LAST_MS, now_ms(), TEX_WATCH_INTERVAL_MS) {
+        return;
+    }
     let addrs: Vec<u64> = CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if addrs.is_empty() {
         return;
     }
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let len = addrs.len();
+    let start = (CURSOR.load(Relaxed) as usize) % len;
     let mut dead: Vec<u64> = Vec::new();
+    let mut to_hash: Vec<(u64, u64, u64)> = Vec::with_capacity(len.min(256));
     {
-        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(all) = guard.as_mut() else {
+        let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = guard.as_ref() else {
             return;
         };
-        let writes = WRITES.load(Relaxed);
-        for addr in addrs {
-            let Some(p) = all.get_mut(&addr) else {
-                dead.push(addr);
-                continue;
-            };
-            if let Some(h) = sample_hash(addr, p.layout.size)
-                && h != p.cpu_hash
-                && queue(p, 0)
-            {
-                p.detiled_from = 0;
-                p.detiled_after = writes;
-                p.cpu_hash = h;
+        let batch_limit = len.min(256);
+        for offset in 0..batch_limit {
+            let addr = addrs[(start + offset) % len];
+            match all.get(&addr) {
+                Some(p) => to_hash.push((addr, p.layout.size, p.cpu_hash)),
+                None => dead.push(addr),
+            }
+        }
+    }
+    // Hash outside `TEXTURES` lock under a strict wall-clock budget so worker threads never stall.
+    let started = Instant::now();
+    let mut checked = 0usize;
+    let mut changed: Vec<(u64, u64)> = Vec::new();
+    for (addr, size, prev_hash) in to_hash {
+        if checked > 0 && elapsed_ns(started) >= TEX_WATCH_BUDGET_NS {
+            break;
+        }
+        checked += 1;
+        if let Some(h) = sample_hash(addr, size)
+            && h != prev_hash
+        {
+            changed.push((addr, h));
+        }
+    }
+    let advanced = (checked + dead.len()).max(1);
+    CURSOR.store(((start + advanced) % len) as u64, Relaxed);
+    if !changed.is_empty() {
+        let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(all) = guard.as_mut() {
+            let writes = WRITES.load(Relaxed);
+            for (addr, h) in changed {
+                if let Some(p) = all.get_mut(&addr)
+                    && h != p.cpu_hash
+                    && queue(p, 0)
+                {
+                    p.detiled_from = 0;
+                    p.detiled_after = writes;
+                    p.cpu_hash = h;
+                }
             }
         }
     }
@@ -920,38 +1004,77 @@ fn trace_check() {
     }
 }
 
-/// Every 30 submissions: the watched sheets whose memory changed since their detile, detiled again.
+/// At most every `TEX_WATCH_INTERVAL_MS` (4 Hz): checks watched font sheets outside `TEXTURES`/`FONTS` locks
+/// under a per-sweep budget and re-queues any whose memory changed since their detile.
 fn fonts_check() {
     trace_check();
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    if CALLS.fetch_add(1, Relaxed) % 300 != 0 {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    if !should_run_throttled(&LAST_MS, now_ms(), TEX_WATCH_INTERVAL_MS) {
         return;
     }
     let started = std::time::Instant::now();
-    // TEXTURES before FONTS, as view() takes them.
-    let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(all) = all.as_mut() else {
+    // Snapshot under TEXTURES -> FONTS lock order (as view() takes them), then hash outside both locks.
+    let mut snapshot: Vec<(u64, u64, u64)> = Vec::new();
+    {
+        let all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = all.as_ref() else {
+            return;
+        };
+        let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fonts) = fonts.as_mut() else {
+            return;
+        };
+        fonts.retain(|a, _| all.contains_key(a));
+        snapshot.reserve(fonts.len());
+        for (&a, &was) in fonts.iter() {
+            if let Some(p) = all.get(&a) {
+                snapshot.push((a, p.layout.size, was));
+            }
+        }
+    }
+    if snapshot.is_empty() {
         return;
-    };
-    let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fonts) = fonts.as_mut() else {
-        return;
-    };
-    fonts.retain(|a, _| all.contains_key(a));
-    for (a, was) in fonts.iter_mut() {
-        let Some(p) = all.get_mut(a) else {
+    }
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    let len = snapshot.len();
+    let start = (CURSOR.load(Relaxed) as usize) % len;
+    let mut checked = 0usize;
+    let mut changed: Vec<(u64, u64, u64)> = Vec::new();
+    for offset in 0..len {
+        if checked > 0 && elapsed_ns(started) >= TEX_WATCH_BUDGET_NS {
+            break;
+        }
+        checked += 1;
+        let (a, size, was) = snapshot[(start + offset) % len];
+        let Some(now) = full_hash(a, size) else {
             continue;
         };
-        let Some(now) = full_hash(*a, p.layout.size) else {
-            continue;
+        if now != was {
+            changed.push((a, size, now));
+        }
+    }
+    CURSOR.store(((start + checked.max(1)) % len) as u64, Relaxed);
+    if !changed.is_empty() {
+        let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = all.as_mut() else {
+            return;
         };
-        if now != *was {
-            static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(*a) {
-                tracing::warn!(target: "nova", address = format_args!("{a:#x}"), bytes = p.layout.size, "nova textures: font-like sheet changed after its detile (detiled again)");
+        let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fonts) = fonts.as_mut() else {
+            return;
+        };
+        for (a, size, now) in changed {
+            let Some(p) = all.get_mut(&a) else {
+                continue;
+            };
+            static SAID: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(a) {
+                tracing::warn!(target: "nova", address = format_args!("{a:#x}"), bytes = size, "nova textures: font-like sheet changed after its detile (detiled again)");
             }
             FONT_WATCH[1].fetch_add(1, Relaxed);
-            if p.detiled_from != u32::MAX && queue(p, p.detiled_from) {
+            if p.detiled_from != u32::MAX && queue(p, p.detiled_from)
+                && let Some(was) = fonts.get_mut(&a)
+            {
                 *was = now;
             }
         }
@@ -2468,10 +2591,16 @@ fn prepare_urgent_jobs(used_addrs: &[u64], mut profile: Option<&mut DetileSource
     // proven-cold static textures between periodic re-verification frames so we don't full-hash unchanged RAM
     // on every sub-frame ExecuteCommandLists submission.
     let mut to_check: Vec<(u64, usize, u64, u32, SourceTrack, bool)> = Vec::new();
+    let mut seen: Option<HashSet<u64>> = (used_addrs.len() > 1).then(|| HashSet::with_capacity(used_addrs.len()));
     {
         let mut guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(all) = guard.as_mut() {
             for &addr in used_addrs {
+                if let Some(s) = seen.as_mut()
+                    && !s.insert(addr)
+                {
+                    continue;
+                }
                 let Some(p) = all.get_mut(&addr) else {
                     continue;
                 };
@@ -2618,14 +2747,14 @@ fn prepare_detile_batch(used_addrs: &[u64], mut profile: Option<&mut DetileProfi
         }
         c
     };
-    let mut jobs = {
+    let selected = {
         let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if p.is_empty() && urgent.is_empty() && copies.is_empty() {
             return None;
         }
-        // Cap per-submission background detile budget (default 16 MiB; override via NOVA_DETILE_BUDGET_MB) so
-        // heavy world-load bursts spread smoothly across frames instead of stalling 45-60 ms on one frame or
-        // tripping Windows' 2s TDR (`0x887A0007`) on AMD/16 GB RAM systems.
+        // Cap per-submission background detile budget (default 16 MiB; override via NOVA_DETILE_BUDGET_MB)
+        // and job count (`MAX_BG_JOBS_PER_SUBMIT`) so heavy world-load bursts spread smoothly across frames
+        // instead of stalling 45-60 ms on one frame or tripping Windows' 2s TDR (`0x887A0007`) on AMD/16 GB RAM systems.
         static BUDGET_BYTES: OnceLock<u64> = OnceLock::new();
         let budget = *BUDGET_BYTES.get_or_init(|| {
             std::env::var("NOVA_DETILE_BUDGET_MB")
@@ -2635,36 +2764,89 @@ fn prepare_detile_batch(used_addrs: &[u64], mut profile: Option<&mut DetileProfi
                 .unwrap_or(16)
                 << 20
         });
-        select_batch(&mut p, urgent, budget, |j| j.staging, |j| j.texture.as_raw() as usize)
+        select_batch(&mut p, urgent, budget, MAX_BG_JOBS_PER_SUBMIT, |j| j.staging, |j| j.texture.as_raw() as usize)
+    };
+    // Batch-snapshot `(page_hashes, last_detile_fence)` for selected background jobs under a single `TEXTURES` lock
+    // instead of re-locking per job.
+    let has_bg_mirrored = selected.iter().any(|j| !j.urgent && !j.mapped_pages.is_empty());
+    let bg_snapshots: Vec<(Vec<Option<u128>>, u64)> = if has_bg_mirrored {
+        let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        selected
+            .iter()
+            .map(|j| {
+                if j.urgent || j.mapped_pages.is_empty() {
+                    (Vec::new(), 0)
+                } else {
+                    guard
+                        .as_ref()
+                        .and_then(|all| all.get(&j.address))
+                        .filter(|p| p.texture.as_raw() == j.texture.as_raw())
+                        .map_or_else(|| (Vec::new(), 0), |p| (p.track.page_hashes.clone(), p.track.last_detile_fence))
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     // Sync CPU-RAM mirrored pages for any non-urgent queued jobs not already synced in `prepare_urgent_jobs`,
     // waiting on any still-in-flight detile fence before overwriting mirror tiles in place.
-    for j in &mut jobs {
-        if let Some(p) = profile.as_deref_mut() {
-            let class = if j.urgent { &mut p.urgent } else { &mut p.background };
-            class.selected_jobs += 1;
-            class.selected_staging_bytes += j.staging;
-        }
-        if j.urgent || j.mapped_pages.is_empty() {
+    // Enforce a strict wall-clock budget (`NOVA_DETILE_BG_MS`, default 2.5 ms) on background detiles so remaining
+    // background jobs defer cleanly to the next submission while urgent jobs stay unthrottled.
+    let bg_budget_ns = detile_bg_budget_ns();
+    let has_urgent = selected.iter().any(|j| j.urgent);
+    let bg_started = Instant::now();
+    let mut bg_admitted = 0usize;
+    let mut bg_exhausted = false;
+    let mut jobs = Vec::with_capacity(selected.len());
+    let mut deferred = Vec::new();
+    for (idx, mut j) in selected.into_iter().enumerate() {
+        if j.urgent {
+            if let Some(p) = profile.as_deref_mut() {
+                p.urgent.selected_jobs += 1;
+                p.urgent.selected_staging_bytes += j.staging;
+            }
+            jobs.push(j);
             continue;
         }
-        let (prev_hashes, last_fence) = {
-            let guard = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .and_then(|all| all.get(&j.address))
-                .filter(|p| p.texture.as_raw() == j.texture.as_raw())
-                .map_or_else(|| (Vec::new(), 0), |p| (p.track.page_hashes.clone(), p.track.last_detile_fence))
-        };
-        let sync = sync_detile_mirrors(
-            &j.mapped_pages,
-            &prev_hashes,
-            last_fence,
-            profile.as_deref_mut().map(|p| &mut p.background),
-        );
-        if sync.any_mirrored {
-            j.page_hashes = Some(sync.hashes);
+        if bg_exhausted || should_defer_bg_job(elapsed_ns(bg_started), bg_budget_ns, bg_admitted, has_urgent) {
+            bg_exhausted = true;
+            deferred.push(j);
+            continue;
         }
+        if !j.mapped_pages.is_empty() {
+            let (prev_hashes, last_fence) = bg_snapshots
+                .get(idx)
+                .map_or((&[][..], 0), |(h, f)| (h.as_slice(), *f));
+            let sync = sync_detile_mirrors(
+                &j.mapped_pages,
+                prev_hashes,
+                last_fence,
+                profile.as_deref_mut().map(|p| &mut p.background),
+            );
+            if sync.any_mirrored {
+                j.page_hashes = Some(sync.hashes);
+            }
+        }
+        if let Some(p) = profile.as_deref_mut() {
+            p.background.selected_jobs += 1;
+            p.background.selected_staging_bytes += j.staging;
+        }
+        bg_admitted += 1;
+        jobs.push(j);
+    }
+    if !deferred.is_empty() {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if p.is_empty() {
+            *p = deferred;
+        } else {
+            let newer: HashSet<usize> = p.iter().map(|j| j.texture.as_raw() as usize).collect();
+            deferred.retain(|j| !newer.contains(&(j.texture.as_raw() as usize)));
+            deferred.append(&mut *p);
+            *p = deferred;
+        }
+    }
+    if jobs.is_empty() && copies.is_empty() {
+        return None;
     }
     let started = profile.is_some().then(Instant::now);
     let detiles = record_detile_batch(jobs, copies, profile.as_deref_mut().map(|p| &mut p.pool_ns));
@@ -3086,7 +3268,7 @@ mod tests {
             FakeJob { key: 99, staging: 12 << 20, generation: 1 }, // stale pending job for urgent texture 99
         ];
         let urgent = vec![FakeJob { key: 99, staging: 12 << 20, generation: 2 }];
-        let batch = select_batch(&mut pending, urgent, BUDGET, |j| j.staging, |j| j.key);
+        let batch = select_batch(&mut pending, urgent, BUDGET, MAX_BG_JOBS_PER_SUBMIT, |j| j.staging, |j| j.key);
         // Urgent job 99 (gen 2) runs first, replaces stale pending gen 1, and job 1 fits within remaining budget.
         assert_eq!(
             batch,
@@ -3192,5 +3374,45 @@ mod tests {
         assert!(!should_shrink_pool_buf(16 << 20, DETILE_STAGING_STEADY_CAP, 0, 100_000));
         assert!(!should_shrink_pool_buf(128 << 20, DETILE_STAGING_STEADY_CAP, 95_000, 100_000));
         assert!(should_shrink_pool_buf(128 << 20, DETILE_STAGING_STEADY_CAP, 80_000, 100_000));
+    }
+
+    #[test]
+    fn background_detile_caps_job_count_and_wall_clock_budget() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct SmallJob {
+            key: usize,
+            staging: u64,
+        }
+        // 200 tiny (4 KiB) pending background jobs fit inside 16 MiB, but must cap at MAX_BG_JOBS_PER_SUBMIT.
+        let mut pending: Vec<SmallJob> = (0..200).map(|i| SmallJob { key: i, staging: 4096 }).collect();
+        let urgent = vec![
+            SmallJob { key: 1000, staging: 4096 },
+            SmallJob { key: 1001, staging: 4096 },
+        ];
+        let batch = select_batch(&mut pending, urgent, 16 << 20, MAX_BG_JOBS_PER_SUBMIT, |j| j.staging, |j| j.key);
+        assert_eq!(batch.len(), 2 + MAX_BG_JOBS_PER_SUBMIT);
+        assert_eq!(pending.len(), 200 - MAX_BG_JOBS_PER_SUBMIT);
+
+        // Wall-clock budget parser and deferral policy.
+        assert_eq!(parse_bg_budget_ns(None), 2_500_000);
+        assert_eq!(parse_bg_budget_ns(Some("4.5")), 4_500_000);
+        assert_eq!(parse_bg_budget_ns(Some("-1")), 2_500_000);
+        assert_eq!(parse_bg_budget_ns(Some("bad")), 2_500_000);
+        assert!(!should_defer_bg_job(1_000_000, 2_500_000, 10, false));
+        assert!(!should_defer_bg_job(3_000_000, 2_500_000, 0, false));
+        assert!(should_defer_bg_job(3_000_000, 2_500_000, 1, false));
+        assert!(should_defer_bg_job(3_000_000, 2_500_000, 0, true));
+    }
+
+    #[test]
+    fn tex_and_font_watch_throttle_limits_sweeps_to_4hz() {
+        let last = AtomicU64::new(0);
+        assert!(should_run_throttled(&last, 0, TEX_WATCH_INTERVAL_MS));
+        assert!(!should_run_throttled(&last, 0, TEX_WATCH_INTERVAL_MS));
+        assert!(!should_run_throttled(&last, 16, TEX_WATCH_INTERVAL_MS));
+        assert!(!should_run_throttled(&last, 250, TEX_WATCH_INTERVAL_MS));
+        assert!(should_run_throttled(&last, 251, TEX_WATCH_INTERVAL_MS));
+        assert!(!should_run_throttled(&last, 500, TEX_WATCH_INTERVAL_MS));
+        assert!(should_run_throttled(&last, 501, TEX_WATCH_INTERVAL_MS));
     }
 }

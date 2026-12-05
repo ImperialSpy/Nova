@@ -16,6 +16,8 @@ pub mod streamline;
 #[cfg(windows)]
 pub mod hwrt;
 #[cfg(windows)]
+pub mod vram_pages;
+#[cfg(windows)]
 mod present;
 #[cfg(windows)]
 mod descriptor;
