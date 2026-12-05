@@ -20,7 +20,7 @@
 //! the CPU outside DirectStorage and by the GPU (copies into texture memory) do not detile again yet.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -52,6 +52,76 @@ static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_OVERLAP: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_UNMAP: AtomicU64 = AtomicU64::new(0);
 pub static EVICT_VRAM: AtomicU64 = AtomicU64::new(0);
+pub static LOW_MIP_TRIMMED: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_MIP_BIAS: AtomicU32 = AtomicU32::new(0);
+static LAST_PRESSURE_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current VRAM-pressure mip bias (`0`, `1`, or `2`).
+pub fn pressure_mip_bias() -> u32 {
+    PRESSURE_MIP_BIAS.load(Relaxed)
+}
+
+fn low_mip_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NOVA_LOW_MIP").is_ok_and(|v| v == "0"))
+}
+
+/// Computes the next VRAM-pressure mip bias with hysteresis:
+/// - `>= 93%`: bias 2 (`base_mip + 2`)
+/// - `>= 85%`: at least bias 1 (`base_mip + 1`; stays at 2 if already 2)
+/// - `< 70%`: returns to 0 (full resolution)
+/// - `70..85%`: holds 1 if at 1, steps down 2 -> 1, stays 0 if at 0.
+fn next_mip_bias(current_bias: u32, budget: u64, used: u64) -> u32 {
+    if budget == 0 {
+        return 0;
+    }
+    let pct = ((u128::from(used) * 100) / u128::from(budget)) as u64;
+    if pct >= 93 {
+        2
+    } else if pct >= 85 {
+        current_bias.max(1)
+    } else if pct < 70 {
+        0
+    } else {
+        current_bias.min(1)
+    }
+}
+
+fn update_mip_bias(budget: u64, used: u64) -> u32 {
+    if !low_mip_on() {
+        PRESSURE_MIP_BIAS.store(0, Relaxed);
+        return 0;
+    }
+    let prev = PRESSURE_MIP_BIAS.load(Relaxed);
+    let next = next_mip_bias(prev, budget, used);
+    if next != prev {
+        PRESSURE_MIP_BIAS.store(next, Relaxed);
+        tracing::warn!(
+            target: "nova",
+            prev_bias = prev,
+            new_bias = next,
+            local_used_mb = used >> 20,
+            local_budget_mb = budget >> 20,
+            "nova textures: VRAM pressure mip bias changed"
+        );
+    }
+    next
+}
+
+fn current_mip_bias() -> u32 {
+    if !low_mip_on() {
+        return 0;
+    }
+    let now = now_ms();
+    let last = LAST_PRESSURE_CHECK_MS.load(Relaxed);
+    if now.saturating_sub(last) >= 250
+        && LAST_PRESSURE_CHECK_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+        && let Some((local_used, local_budget, _, _)) = gpu().and_then(|g| g.vram_info())
+    {
+        return update_mip_bias(local_budget, local_used);
+    }
+    PRESSURE_MIP_BIAS.load(Relaxed)
+}
 
 fn now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -61,7 +131,8 @@ fn now_ms() -> u64 {
 /// Tiered idle timeout (ms) and byte target to free given live DXGI VRAM budget and current usage:
 /// - <= 8.5 GiB budget (8 GB cards): start evicting at 78% (3 s idle, target 75%), escalate at 88% (1.5 s, target 70%).
 /// - 8.5-12 GiB budget (10 GB cards): 85% (5 s, target 80%), escalate at 93% (3 s, target 84%).
-/// - >= 12 GiB budget (12/16/24 GB cards): 88% (5 s, target 82%), escalate at 94% (3 s, target 85%).
+/// - >= 12 GiB budget (12/16/24 GB cards): 88% (30 s idle, target 82%), escalate at 94% (5 s, target 85%);
+///   pressure-based low-mip (`next_mip_bias`) handles 85-93% pressure softly before evicting recent textures.
 fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const TIER_8G_MAX: u64 = (8 << 30) + (512 << 20);
@@ -75,7 +146,7 @@ fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     } else if budget < TIER_12G_MIN {
         (85, 93, 80, 84, 5_000, 3_000)
     } else {
-        (88, 94, 82, 85, 5_000, 3_000)
+        (88, 94, 82, 85, 30_000, 5_000)
     };
     if used < share(warn_pct) {
         (KEPT_MS, u64::MAX)
@@ -86,22 +157,33 @@ fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
-/// Evicts least-recently-used idle placed textures when DXGI reports local VRAM pressure (>= 85% of budget).
-/// Nullifies any descriptor heap SRVs referencing evicted addresses before deferring `ID3D12Resource` drops via
-/// `after_gpu`, so the GPU can never page-fault on a freed texture.
+/// Evicts least-recently-used idle placed textures when DXGI reports local VRAM pressure.
+/// Updates pressure-based low-mip bias first so high-VRAM pressure trims top mips of new large multi-mip textures
+/// before resorting to nullifying SRVs. Nullifies any descriptor heap SRVs referencing evicted addresses before
+/// deferring `ID3D12Resource` drops via `after_gpu`, so the GPU can never page-fault on a freed texture.
 pub fn evict_vram_budget() {
-    if !evict_on() || !vram_evict_on() {
-        return;
-    }
     let Some(g) = gpu() else {
         return;
     };
     let Some((local_used, local_budget, _shared_used, _shared_budget)) = g.vram_info() else {
         return;
     };
-    let (idle_ms, target_bytes) = vram_keep(local_budget, local_used);
-    // Below 85% of local VRAM budget (`target_bytes == u64::MAX`), only drop textures idle for 10+ minutes.
     let now = now_ms();
+    LAST_PRESSURE_CHECK_MS.store(now, Relaxed);
+    let _ = update_mip_bias(local_budget, local_used);
+    if !evict_on() || !vram_evict_on() {
+        return;
+    }
+    let (mut idle_ms, target_bytes) = vram_keep(local_budget, local_used);
+    // On >= 12 GiB cards when placed textures are a minor share of VRAM (< 1/3 of budget) and pressure is not yet
+    // critical (< 94%), only evict truly stale textures (60 s+) instead of evicting recently-used world textures.
+    const TIER_12G_MIN: u64 = 12 << 30;
+    if local_budget >= TIER_12G_MIN
+        && local_used < local_budget / 100 * 94
+        && LIVE_BYTES.load(Relaxed) < local_budget / 3
+    {
+        idle_ms = idle_ms.max(60_000);
+    }
     let watched: std::collections::HashSet<u64> =
         CPU_WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
     // Protect textures currently bound in any shader-visible descriptor heap (bindless world textures never
@@ -135,8 +217,13 @@ pub fn evict_vram_budget() {
         if candidates.is_empty() || avail_bytes < (16 << 20) {
             return;
         }
-        // Oldest unused textures first (cap per sweep so we drain smoothly without long stalls).
-        candidates.sort_unstable();
+        // Truly stale and largest textures first (10 s idle buckets, largest VRAM bytes first within each bucket)
+        // so we free the target budget by evicting far fewer textures.
+        candidates.sort_unstable_by(|a, b| {
+            let bucket_a = now.saturating_sub(a.0) / 10_000;
+            let bucket_b = now.saturating_sub(b.0) / 10_000;
+            bucket_b.cmp(&bucket_a).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
+        });
         let cap_bytes = if target_bytes == u64::MAX { 256 << 20 } else { target_bytes.min(512 << 20) };
         for (_, addr, _) in candidates {
             if freed_bytes >= cap_bytes || dropped.len() >= 512 {
@@ -982,6 +1069,17 @@ fn trim_base_mip(d: &ResourceDesc, first: u32, mips: u32) -> u32 {
     b
 }
 
+/// Computes the host texture's `base_mip`, applying VRAM-pressure low-mip bias (`bias > 0`) only to large
+/// multi-mip 2D textures (>= 256 KiB, protecting single-mip UI/fonts/video and render-target/depth/UAV textures).
+fn pressure_base_mip(d: &ResourceDesc, first: u32, mips: u32, layout_size: u64, bias: u32) -> u32 {
+    let streamed = trim_base_mip(d, first, mips);
+    if bias == 0 || d.dimension != 3 || d.flags & 0x7 != 0 || mips <= 1 || layout_size < (256 << 10) {
+        return streamed;
+    }
+    let target = first.saturating_add(bias).min(mips.saturating_sub(1));
+    trim_base_mip(d, target, mips).max(streamed)
+}
+
 fn make_texture(d: &ResourceDesc, base_mip: u32, mips: u32) -> Option<(ID3D12Resource, u32, u64)> {
     let g = gpu()?;
     let format = family(nova_d3d12x::format::pc_format(d.format));
@@ -1036,9 +1134,13 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         return ViewResult::Unhandled;
     }
     let first = first_level(desc);
+    let bias = current_mip_bias();
     let mut all = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_with(BTreeMap::new);
-    if all.get(&address).is_some_and(|p| p.desc != *resource || first < p.base_mip) {
+    if all.get(&address).is_some_and(|p| {
+        p.desc != *resource
+            || (first < p.base_mip && pressure_base_mip(&d, first, p.mips, p.layout.size, bias) < p.base_mip)
+    }) {
         // Another texture at this memory now (or higher-detail mips streamed in): the old host copy goes once the GPU
         // is done with it.
         if let Some(old) = all.remove(&address) {
@@ -1056,7 +1158,11 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         };
         let layout = t.planes[0].layout.clone();
         let mips = layout.desc.mips;
-        let base_mip = trim_base_mip(&d, first, mips);
+        let streamed_base = trim_base_mip(&d, first, mips);
+        let base_mip = pressure_base_mip(&d, first, mips, layout.size, bias);
+        if base_mip > streamed_base {
+            LOW_MIP_TRIMMED.fetch_add(1, Relaxed);
+        }
         let Some((texture, format, vram_bytes)) = make_texture(&d, base_mip, mips) else {
             return ViewResult::Unhandled;
         };
@@ -1117,8 +1223,9 @@ pub fn view(device: &ID3D12Device, resource: &[u8; 56], desc: &[u8; 64], at: D3D
         }
     }
     let cpu_written = cpu_now.is_some_and(|h| h != p.cpu_hash);
-    if first < p.detiled_from || ds_written || cpu_written {
-        let from = first.min(if p.detiled_from == u32::MAX { first } else { p.detiled_from });
+    let effective_first = first.max(p.base_mip);
+    if effective_first < p.detiled_from || ds_written || cpu_written {
+        let from = effective_first.min(if p.detiled_from == u32::MAX { effective_first } else { p.detiled_from });
         let to = if !ds_written && !cpu_written && p.detiled_from < p.mips {
             DETILE_MIPS_SKIPPED.fetch_add(u64::from(p.mips - p.detiled_from), Relaxed);
             p.detiled_from
@@ -1242,7 +1349,9 @@ pub fn resource_gone(r: usize) {
 }
 
 /// The host texture of the title's resource at `address` whose description matches `d` (its size and dimension).
-fn rendered_at(address: u64, d: &ResourceDesc) -> Option<ID3D12Resource> {
+/// When `create_if_missing` is false (probed before `placed::view`), only returns already-created host textures so
+/// unrendered placed textures never materialize phantom VRAM allocations.
+fn rendered_at(address: u64, d: &ResourceDesc, create_if_missing: bool) -> Option<ID3D12Resource> {
     let want_fam = family(nova_d3d12x::format::pc_format(d.format));
     let candidates = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&address)?.clone();
     for r in candidates {
@@ -1255,7 +1364,14 @@ fn rendered_at(address: u64, d: &ResourceDesc) -> Option<ID3D12Resource> {
             && rd.height == d.height
             && family(nova_d3d12x::format::pc_format(rd.format)) == want_fam
         {
-            return crate::present::texture_of(r as nova_d3d12x::object::This);
+            let got = if create_if_missing || (rd.flags & 0x7 != 0) {
+                crate::present::texture_of(r as nova_d3d12x::object::This)
+            } else {
+                crate::present::existing_texture_of(r as nova_d3d12x::object::This)
+            };
+            if got.is_some() {
+                return got;
+            }
         }
     }
     None
@@ -1299,7 +1415,7 @@ pub fn alias_view(
         }
         return None;
     }
-    let Some(t) = rendered_at(address, &d) else {
+    let Some(t) = rendered_at(address, &d, !quiet_miss) else {
         if !quiet_miss {
             // The first misses, with the nearest resource below the address (what the views name, against what exists).
             static TOLD: AtomicU64 = AtomicU64::new(0);
@@ -2993,10 +3109,82 @@ mod tests {
         assert!(target8 > 0 && target8 < u64::MAX);
         // Same 80% on 16 GB tier stays in comfortable keep window (10 min, no target).
         assert_eq!(vram_keep(b16, b16 / 100 * 80), (600_000, u64::MAX));
-        // 90% on 16 GB tier evicts with 5 s idle down to 82%.
+        // 90% on 16 GB tier evicts only stale textures (30 s idle) down to 82%.
         let (idle16, target16) = vram_keep(b16, b16 / 100 * 90);
-        assert_eq!(idle16, 5_000);
+        assert_eq!(idle16, 30_000);
         assert_eq!(target16, b16 / 100 * 90 - b16 / 100 * 82);
+        // Critical 95% on 16 GB tier drops idle floor to 5 s down to 85%.
+        let (idle16_crit, target16_crit) = vram_keep(b16, b16 / 100 * 95);
+        assert_eq!(idle16_crit, 5_000);
+        assert_eq!(target16_crit, b16 / 100 * 95 - b16 / 100 * 85);
+    }
+
+    #[test]
+    fn low_mip_pressure_tier_and_hysteresis() {
+        let b = 10_000u64 << 20; // exact multiple of 100
+        let pct = |p: u64| b / 100 * p;
+        // Zero budget never biases.
+        assert_eq!(next_mip_bias(0, 0, 100), 0);
+        assert_eq!(next_mip_bias(2, 0, 100), 0);
+        // Rising pressure: <85% -> 0, 85..93% -> 1, >=93% -> 2.
+        assert_eq!(next_mip_bias(0, b, pct(84)), 0);
+        assert_eq!(next_mip_bias(0, b, pct(85)), 1);
+        assert_eq!(next_mip_bias(0, b, pct(92)), 1);
+        assert_eq!(next_mip_bias(0, b, pct(93)), 2);
+        assert_eq!(next_mip_bias(1, b, pct(93)), 2);
+        // Hysteresis from bias 2: holds 2 at >=85%, steps down to 1 in 70..85%, clears to 0 below 70%.
+        assert_eq!(next_mip_bias(2, b, pct(86)), 2);
+        assert_eq!(next_mip_bias(2, b, pct(84)), 1);
+        assert_eq!(next_mip_bias(2, b, pct(70)), 1);
+        assert_eq!(next_mip_bias(2, b, pct(69)), 0);
+        // Hysteresis from bias 1: holds 1 in 70..93%, clears to 0 below 70%.
+        assert_eq!(next_mip_bias(1, b, pct(84)), 1);
+        assert_eq!(next_mip_bias(1, b, pct(70)), 1);
+        assert_eq!(next_mip_bias(1, b, pct(69)), 0);
+    }
+
+    #[test]
+    fn pressure_base_mip_trims_large_multimip_and_protects_ui_rt_small() {
+        let mut d = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 12,
+            format: 98, // BC7
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let big = 4 << 20; // 4 MiB
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 0), 0);
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 1), 1);
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 2), 2);
+        // Adds on top of streamed first level when safe.
+        assert_eq!(pressure_base_mip(&d, 1, 12, big, 1), 2);
+        // Protects small textures (< 256 KiB).
+        assert_eq!(pressure_base_mip(&d, 0, 12, 128 << 10, 2), 0);
+        // Protects single-mip 2D textures (UI, fonts, video planes).
+        assert_eq!(pressure_base_mip(&d, 0, 1, big, 2), 0);
+        // Protects render targets, depth, and UAV textures.
+        d.flags = 1;
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 2), 0);
+        d.flags = 2;
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 2), 0);
+        d.flags = 4;
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 2), 0);
+        // Protects 3D textures.
+        d.flags = 0;
+        d.dimension = 4;
+        assert_eq!(pressure_base_mip(&d, 0, 12, big, 2), 0);
+        // Preserves BC 4x4 alignment via trim_base_mip when trimming near the bottom of the chain.
+        d.dimension = 3;
+        d.width = 8;
+        d.height = 8;
+        d.mip_levels = 4;
+        assert_eq!(pressure_base_mip(&d, 0, 4, big, 2), 1);
     }
 
     #[test]

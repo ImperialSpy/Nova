@@ -69,6 +69,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 impl Gpu {
     fn new() -> windows::core::Result<Gpu> {
+        crate::osd::load_saved_settings();
         // SAFETY (all): plain creation calls with out pointers of ours.
         unsafe {
             // NOVA_DRED=1: DRED alone (breadcrumbs and the page fault's address when the device goes; cheap, no
@@ -653,6 +654,18 @@ pub static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub(crate) fn has_flag(r: &ID3D12Resource, f: D3D12_RESOURCE_FLAGS) -> bool {
     // SAFETY: a live resource.
     unsafe { r.GetDesc() }.Flags.0 & f.0 != 0
+}
+
+/// The host texture of a title texture ONLY if it already exists in `TEXTURES` (never allocates an empty one).
+pub(crate) fn existing_texture_of(resource: This) -> Option<ID3D12Resource> {
+    if resource.is_null() {
+        return None;
+    }
+    TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|all| all.get(&(resource as usize)).map(|t| t.texture.clone()))
 }
 
 /// The host texture of a title texture (made on first use).
@@ -2266,7 +2279,8 @@ fn sync_interval() -> u32 {
 fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTexture>, frame: u64) -> windows::core::Result<()> {
     // Live F11 borderless fullscreen toggle + saved preference restore.
     crate::splash::poll_hotkeys(p.hwnd);
-    let interval = sync_interval();
+    crate::osd::poll_hotkeys();
+    let interval = crate::osd::vsync_interval().unwrap_or_else(sync_interval);
     let startup_overlay = if crate::splash::active() {
         let overlay = overlay(g).and_then(|o| overlay_pso(g, o, p.format).map(|pso| (o, pso)));
         if overlay.is_none() {
@@ -2382,6 +2396,13 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             p.list.OMSetRenderTargets(1, Some(&raw const handle), false, None);
             p.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             p.list.DrawInstanced(3, 1, 0, 0);
+        }
+        if crate::osd::is_open() {
+            if now != D3D12_RESOURCE_STATE_COPY_DEST {
+                p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                now = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
+            crate::osd::draw(g, &p.list, &buffer, p.width, p.height, p.format, frame);
         }
         p.list.ResourceBarrier(&[transition(&buffer, now, D3D12_RESOURCE_STATE_PRESENT)]);
         let mut probes = Vec::new();
@@ -2524,6 +2545,7 @@ fn log_vram_profile(frame: u64) {
         };
     let (placed_tex, placed_mb) = crate::placed::live_stats();
     let (host_tex, host_mb) = host_texture_stats();
+    let (twin_tex, twin_mb) = crate::twin::live_stats();
     let (detile_slots, detile_pool_mb) = crate::placed::detile_pool_stats();
     let mirrored_pages = crate::mem::mirrored_page_count();
     let mirrored_mb = mirrored_pages >> 4;
@@ -2538,6 +2560,8 @@ fn log_vram_profile(frame: u64) {
         placed_mb,
         host_tex,
         host_mb,
+        twin_tex,
+        twin_mb,
         detile_slots,
         detile_pool_mb,
         mirrored_pages,

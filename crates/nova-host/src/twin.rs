@@ -41,6 +41,8 @@ struct Twin {
     newer: AtomicU8,
     /// Of a depth-stencil texture: its depth plane's twin and what copies and draws it.
     plane: Option<Plane>,
+    /// Total host VRAM bytes allocated for this twin (`colour` + optional `plane.texture` + `plane.through`).
+    vram_bytes: u64,
 }
 
 struct Plane {
@@ -80,8 +82,14 @@ pub static PLANES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `publish`.
 static WRITTEN: Mutex<Vec<(usize, Arc<Twin>)>> = Mutex::new(Vec::new());
 static ANY_WRITTEN: AtomicBool = AtomicBool::new(false);
-/// The heaps of twins the title let go: a list still in flight may name them (never freed; a few a session).
-static GONE: Mutex<Vec<ID3D12DescriptorHeap>> = Mutex::new(Vec::new());
+/// Live twin count and total committed VRAM bytes currently held in `TWINS`.
+static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(live_twin_count, live_twin_mb)` currently resident in `TWINS`.
+pub fn live_stats() -> (u64, u64) {
+    (LIVE_COUNT.load(Relaxed), LIVE_BYTES.load(Relaxed) >> 20)
+}
 
 fn stencil_twins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -118,9 +126,16 @@ fn committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12
     made
 }
 
-/// The depth plane's twin of depth-stencil texture `d`, its copy buffer and its views.
-fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<Plane> {
-    let texture = committed(device, &D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, Alignment: 0, ..*d })?;
+fn alloc_bytes(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> u64 {
+    // SAFETY: plain query on a live device.
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes;
+    if bytes == u64::MAX { 0 } else { bytes }
+}
+
+/// The depth plane's twin of depth-stencil texture `d`, its copy buffer, its views, and total VRAM bytes.
+fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<(Plane, u64)> {
+    let tex_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, Alignment: 0, ..*d };
+    let texture = committed(device, &tex_desc)?;
     // The stencil plane's subresources follow the depth plane's.
     let planes = u32::from(d.MipLevels.max(1)) * u32::from(d.DepthOrArraySize.max(1));
     let mut bytes = 0u64;
@@ -129,19 +144,18 @@ fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<Plane> {
     if bytes == 0 || bytes == u64::MAX {
         return None;
     }
-    let through = committed(
-        device,
-        &D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        },
-    )?;
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let through = committed(device, &buf_desc)?;
+    let vram_bytes = alloc_bytes(device, &tex_desc).saturating_add(alloc_bytes(device, &buf_desc));
     let mips = u32::from(d.MipLevels.max(1));
     // SAFETY: plain creation; each view in its own slot.
     let views = unsafe {
@@ -168,7 +182,7 @@ fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<Plane> {
         }
         heap
     };
-    Some(Plane { texture, through, views })
+    Some((Plane { texture, through, views }, vram_bytes))
 }
 
 fn with<R>(f: impl FnOnce(&mut Twins) -> R) -> R {
@@ -200,51 +214,70 @@ pub fn colour_for(device: &ID3D12Device, depth: &ID3D12Resource, stencil: bool) 
         COUNTS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let plane = if with_stencil {
-        let Some(p) = plane_for(device, &d) else {
+    let (plane, plane_bytes) = if with_stencil {
+        let Some((p, pb)) = plane_for(device, &d) else {
             COUNTS[3].fetch_add(1, Relaxed);
             return None;
         };
-        PLANES[0].fetch_add(1, Relaxed);
-        tracing::warn!(target: "nova", width = d.Width, height = d.Height, layers = d.DepthOrArraySize, mips = d.MipLevels, format = d.Format.0, "nova twins: stencil and depth plane twins made for a depth-stencil texture with unordered access");
-        Some(p)
+        (Some(p), pb)
     } else {
-        None
+        (None, 0)
     };
-    let n = COUNTS[0].fetch_add(1, Relaxed);
-    if n < 8 && plane.is_none() {
-        tracing::warn!(target: "nova", n, width = d.Width, height = d.Height, layers = d.DepthOrArraySize, mips = d.MipLevels, format = d.Format.0, "nova twins: colour twin made for a depth texture with unordered access");
-    }
+    let vram_bytes = alloc_bytes(device, &desc).saturating_add(plane_bytes);
     // The depth side may already hold contents: the first unordered access copies them over.
-    let twin = Arc::new(Twin { depth: depth.clone(), colour, newer: AtomicU8::new(DEPTH_NEWER), plane });
-    with(|all| {
-        let t = all.by_depth.entry(key).or_insert_with(|| twin.clone()).clone();
-        all.by_colour.insert(t.colour.as_raw() as usize, t.clone());
-        if let Some(p) = &t.plane {
-            all.by_colour.insert(p.texture.as_raw() as usize, t.clone());
+    let twin = Arc::new(Twin { depth: depth.clone(), colour, newer: AtomicU8::new(DEPTH_NEWER), plane, vram_bytes });
+    let (inserted, out) = with(|all| {
+        if let Some(existing) = all.by_depth.get(&key) {
+            return (false, pick(existing, stencil));
         }
+        all.by_depth.insert(key, twin.clone());
+        all.by_colour.insert(twin.colour.as_raw() as usize, twin.clone());
+        if let Some(p) = &twin.plane {
+            all.by_colour.insert(p.texture.as_raw() as usize, twin.clone());
+        }
+        LIVE_COUNT.fetch_add(1, Relaxed);
+        LIVE_BYTES.fetch_add(vram_bytes, Relaxed);
         ANY.store(true, Relaxed);
-        Some(pick(&t, stencil))
-    })
+        (true, pick(&twin, stencil))
+    });
+    if inserted {
+        let n = COUNTS[0].fetch_add(1, Relaxed);
+        if twin.plane.is_some() {
+            PLANES[0].fetch_add(1, Relaxed);
+            tracing::warn!(target: "nova", width = d.Width, height = d.Height, layers = d.DepthOrArraySize, mips = d.MipLevels, format = d.Format.0, vram_mb = vram_bytes >> 20, "nova twins: stencil and depth plane twins made for a depth-stencil texture with unordered access");
+        } else if n < 8 {
+            tracing::warn!(target: "nova", n, width = d.Width, height = d.Height, layers = d.DepthOrArraySize, mips = d.MipLevels, format = d.Format.0, vram_mb = vram_bytes >> 20, "nova twins: colour twin made for a depth texture with unordered access");
+        }
+    }
+    Some(out)
 }
 
-/// The title let host depth texture `depth` go: its twin goes too.
+/// The title let host depth texture `depth` go: its twin goes too (dropped after in-flight GPU work completes).
 pub fn forget(depth: &ID3D12Resource) {
     if !ANY.load(Relaxed) {
         return;
     }
-    with(|all| {
-        if let Some(t) = all.by_depth.remove(&(depth.as_raw() as usize)) {
-            all.by_colour.remove(&(t.colour.as_raw() as usize));
-            crate::states::forget(&t.colour);
-            if let Some(p) = &t.plane {
-                all.by_colour.remove(&(p.texture.as_raw() as usize));
-                crate::states::forget(&p.texture);
-                crate::states::forget(&p.through);
-                GONE.lock().unwrap_or_else(|e| e.into_inner()).push(p.views.clone());
-            }
+    let removed = with(|all| {
+        let t = all.by_depth.remove(&(depth.as_raw() as usize))?;
+        all.by_colour.remove(&(t.colour.as_raw() as usize));
+        crate::states::forget(&t.colour);
+        if let Some(p) = &t.plane {
+            all.by_colour.remove(&(p.texture.as_raw() as usize));
+            crate::states::forget(&p.texture);
+            crate::states::forget(&p.through);
         }
+        LIVE_COUNT.fetch_sub(1, Relaxed);
+        LIVE_BYTES.fetch_sub(t.vram_bytes, Relaxed);
+        Some(t)
     });
+    if let Some(t) = removed {
+        if ANY_WRITTEN.load(Relaxed) {
+            let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            w.retain(|(_, x)| !Arc::ptr_eq(x, &t));
+            ANY_WRITTEN.store(!w.is_empty(), Relaxed);
+        }
+        crate::present::after_gpu(Box::new(move || drop(t)));
+    }
 }
 
 /// What a use does to the depth side.
