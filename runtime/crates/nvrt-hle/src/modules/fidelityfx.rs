@@ -152,10 +152,26 @@ pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
 }
 
+fn streamline_serving() -> bool {
+    if super::d3d12x::nova_renderer() {
+        nova_host::streamline::serving()
+    } else {
+        streamline::serving()
+    }
+}
+
+fn streamline_upscaling() -> bool {
+    if super::d3d12x::nova_renderer() {
+        nova_host::streamline::upscaling()
+    } else {
+        streamline::upscaling()
+    }
+}
+
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline_serving() || pc::active()) {
             return found;
         }
         match (&found, symbol) {
@@ -173,7 +189,7 @@ impl ImportResolver for Interpose<'_> {
 /// `GetProcAddress` (`modules::kernel`), so that a title that looks the
 /// API up rather than importing it is served the same.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline_serving() {
         return address;
     }
     interpose(name, address).unwrap_or(address)
@@ -248,13 +264,13 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     };
     // SAFETY: an upscaler description, by its type.
     let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
-    if pc::active() && !streamline::upscaling() {
+    if pc::active() && !streamline_upscaling() {
         return pc::create(context, asked, memory);
     }
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let shipping = streamline_upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -281,7 +297,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     if code != OK || context.is_null() {
         // Frame generation without DLSS leaves the upscaling to the title's
         // own FidelityFX, which is made for the Series S sizes only.
-        if code != OK && !streamline::upscaling() {
+        if code != OK && !streamline_upscaling() {
             tracing::error!(
                 code,
                 max_render = ?asked.max_render,
@@ -314,7 +330,11 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
         // SAFETY: the title passes its context.
         let handle = unsafe { *context } as usize;
         if contexts(|c| c.remove(&handle)).is_some() {
-            streamline::upscaler_destroyed(handle);
+            if super::d3d12x::nova_renderer() {
+                nova_host::streamline::upscaler_destroyed(handle as u64);
+            } else {
+                streamline::upscaler_destroyed(handle);
+            }
         }
     }
     // SAFETY: the title's own function, with its arguments.
@@ -371,6 +391,17 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: an upscaling, by its type.
     let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
+    if super::d3d12x::nova_renderer() {
+        let up = nova_upscale(&d, &created, handle);
+        if nova_host::streamline::upscale(&up) {
+            return OK;
+        }
+        if created.clamped {
+            once!(warn, "FidelityFX (nova): DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            return OK;
+        }
+        return own();
+    }
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
@@ -440,6 +471,30 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         list: d.list.cast::<Object>().cast_const(),
         resources: d.resources.map(|r| (r.resource.cast::<Object>().cast_const(), r.state)),
         camera: Camera {
+            jitter: d.jitter,
+            motion_scale: d.motion_scale,
+            render: d.render_size,
+            output,
+            near: d.camera_near,
+            far: d.camera_far,
+            fov_y: d.camera_fov_angle_vertical,
+            reset: d.reset != 0,
+            flags: created.flags,
+        },
+        pre_exposure: d.pre_exposure,
+        frame_ms: d.frame_time_delta,
+        view_space_to_meters: d.view_space_to_meters_factor,
+    }
+}
+
+/// An upscaling in `nova_host::streamline`'s terms.
+fn nova_upscale(d: &DispatchUpscale, created: &Created, context: usize) -> nova_host::streamline::Upscale {
+    let output = if d.upscale_size == [0, 0] { created.max_output } else { d.upscale_size };
+    nova_host::streamline::Upscale {
+        context: context as u64,
+        list: d.list.cast_const(),
+        resources: d.resources.map(|r| (r.resource.cast_const(), r.state)),
+        camera: nova_host::streamline::plan::Camera {
             jitter: d.jitter,
             motion_scale: d.motion_scale,
             render: d.render_size,

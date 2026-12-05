@@ -197,9 +197,33 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 }
 
 /// `NVRT_RENDERER=nova`: the title's device is Nova's (`crates/nova-host`, `docs/d3d12x.md`).
-pub(crate) fn nova_renderer() -> bool {
+pub fn nova_renderer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVRT_RENDERER").is_ok_and(|v| v.trim() == "nova"))
+}
+
+/// Initializes `nova_host::streamline` when `NVRT_RENDERER=nova` is active.
+#[cfg(windows)]
+pub fn init_nova_streamline(series_s: bool, full_size_fits: bool) -> Result<nvrt_gpu::streamline::Available, String> {
+    let mut nova_asked = nova_host::streamline::Asked::from_env()?;
+    nova_asked.series_s = series_s;
+    nova_asked.fit_console();
+    nova_asked.mode = nova_asked.mode.for_scene(full_size_fits);
+    let a = nova_host::streamline::init(&nova_asked);
+    Ok(nvrt_gpu::streamline::Available {
+        dlss: a.dlss,
+        framegen: a.framegen,
+        fsr_framegen: false,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn init_nova_streamline(_series_s: bool, _full_size_fits: bool) -> Result<nvrt_gpu::streamline::Available, String> {
+    Ok(nvrt_gpu::streamline::Available {
+        dlss: false,
+        framegen: false,
+        fsr_framegen: false,
+    })
 }
 
 /// scarlett-re (nova): the nova's device, its committed resources from the title's allocator (as the Nova one).

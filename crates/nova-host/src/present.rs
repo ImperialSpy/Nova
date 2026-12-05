@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowTextW};
 use windows::core::{Interface, PCWSTR};
 
-const BUFFERS: u32 = 3;
+const BUFFERS: u32 = 8;
 /// Render target views of ours, a ring (lists run and finish before it wraps: execution waits).
 const TARGET_VIEWS: u32 = 16384;
 
@@ -167,8 +167,12 @@ impl Gpu {
             if debug_on {
                 message_callback(&device);
             }
-            let queue: ID3D12CommandQueue =
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+            crate::streamline::device_made(&device);
+            let queue_desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+            let queue: ID3D12CommandQueue = match crate::streamline::proxied_queue(&device, &queue_desc) {
+                Some((native, _proxy)) => native,
+                None => device.CreateCommandQueue(&queue_desc)?,
+            };
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
             let rtv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -871,6 +875,8 @@ impl HostList for NovaList {
         }
         self.work = false;
         self.closed_ok = false;
+        crate::streamline::discard_pending(self.list.as_raw() as u64);
+        crate::hwrt::list_reset(self.list.as_raw() as usize);
         crate::twin::list_reset(self);
         self.draw = Default::default();
         self.marks.clear();
@@ -881,6 +887,8 @@ impl HostList for NovaList {
         let done = gpu().map_or(u64::MAX, |g| g.done());
         // The parts: their allocators wait for their submissions with what they name; their lists are kept.
         for mut p in std::mem::take(&mut self.parts) {
+            crate::streamline::discard_pending(p.list.as_raw() as u64);
+            crate::hwrt::list_reset(p.list.as_raw() as usize);
             let mut held = std::mem::take(&mut p.held);
             held.extend(p.states.take_textures());
             if p.last > done {
@@ -1324,6 +1332,9 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
             {
                 *p.last = v;
                 crate::gputime::submitted(v, p.times);
+                crate::streamline::submitted(p.list.as_raw() as u64);
+                crate::streamline::hudless_submitted(p.list.as_raw() as u64);
+                crate::hwrt::list_submitted(p.list.as_raw() as usize);
                 if crate::draw::dred_on() {
                     let mut s = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
                     s.push_back((p.list.as_raw() as usize, p.marks.clone()));
@@ -1376,6 +1387,9 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
                 *p.last = v;
                 readbacks.append(p.readbacks);
                 crate::gputime::submitted(v, p.times);
+                crate::streamline::submitted(p.list.as_raw() as u64);
+                crate::streamline::hudless_submitted(p.list.as_raw() as u64);
+                crate::hwrt::list_submitted(p.list.as_raw() as usize);
                 if crate::draw::dred_on() {
                     let mut s = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
                     s.push_back((p.list.as_raw() as usize, p.marks.clone()));
@@ -1695,13 +1709,22 @@ fn make_presenter(g: &Gpu, width: u32, height: u32, format: DXGI_FORMAT) -> wind
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
         };
-        let swap: IDXGISwapChain3 = g.factory.CreateSwapChainForHwnd(&g.queue, hwnd, &desc, None, None)?.cast()?;
+        let factory2: IDXGIFactory2 = g.factory.cast()?;
+        let swap: IDXGISwapChain3 = if let Some((proxy_factory, proxy_queue)) = crate::streamline::swap_chain_factory(&factory2) {
+            let swap: IDXGISwapChain3 = proxy_factory.CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None)?.cast()?;
+            crate::streamline::swap_chain_made(true, &swap);
+            swap
+        } else {
+            let swap: IDXGISwapChain3 = g.factory.CreateSwapChainForHwnd(&g.queue, hwnd, &desc, None, None)?.cast()?;
+            crate::streamline::swap_chain_made(false, &swap);
+            crate::streamline::present_hooked(swap)
+        };
         let _ = g.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        let allocs: [ID3D12CommandAllocator; BUFFERS as usize] = [
-            g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
-            g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
-            g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
-        ];
+        let mut allocs = Vec::with_capacity(BUFFERS as usize);
+        for _ in 0..BUFFERS {
+            allocs.push(g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?);
+        }
+        let allocs: [ID3D12CommandAllocator; BUFFERS as usize] = allocs.try_into().expect("BUFFERS allocators");
         let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocs[0], None)?;
         list.Close()?;
         tracing::warn!(target: "nova", width, height, format = format.0, adapter = %g.name, "nova: presenting to the title's window");
@@ -2321,7 +2344,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
         let mut states = crate::states::ListStates::default();
         let handle = g.slot(TARGET_VIEWS + i);
         g.device.CreateRenderTargetView(&buffer, None, handle);
-        let mut now = match back.filter(|b| copies_into(b.format, p.format)) {
+        let mut now = match back.as_ref().filter(|b| copies_into(b.format, p.format)) {
             Some(b) => {
                 // (The title's texture from wherever its last list left it: the prelude, states.rs.)
                 states.want(&p.list, &b.texture, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -2336,7 +2359,7 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
             }
         };
         // The interface plane over it, as the console's display does.
-        if let Some(u) = ui
+        if let Some(u) = ui.as_ref()
             && let Some(o) = overlay(g)
             && let Some(pso) = overlay_pso(g, o, p.format)
         {
@@ -2430,9 +2453,22 @@ fn show(g: &Gpu, p: &mut Presenter, back: Option<HostTexture>, ui: Option<HostTe
                 }
             }));
         }
+        let planes = crate::streamline::Planes {
+            base: match &back {
+                Some(b) => (&b.texture, states.current(&b.texture).unwrap_or(D3D12_RESOURCE_STATE_COMMON).0 as u32),
+                None => (&buffer, D3D12_RESOURCE_STATE_PRESENT.0 as u32),
+            },
+            overlay: ui.as_ref().map(|u| {
+                (&u.texture, states.current(&u.texture).unwrap_or(D3D12_RESOURCE_STATE_COMMON).0 as u32)
+            }),
+            size: [p.width, p.height],
+        };
+        let presenting = crate::streamline::present_begins(frame, planes, false);
+        let present_interval = if crate::streamline::framegen_active() { 0 } else { interval };
         let t_pres = std::time::Instant::now();
-        let presented = p.swap.Present(interval, DXGI_PRESENT(0));
+        let presented = p.swap.Present(present_interval, DXGI_PRESENT(0));
         TIMING[4].fetch_add(t_pres.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::streamline::present_ends(presenting);
         presented.ok()?;
     }
     // If the user chose to pre-build pipelines before the menu, keep refreshing the progress bar
@@ -2692,6 +2728,9 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     }
     let mut lock = PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
     if lock.as_ref().is_none_or(|p| p.width != width || p.height != height || p.format != format) {
+        if lock.is_some() {
+            crate::streamline::resizing();
+        }
         // (Its list and buffers may still be on the GPU.)
         g.wait_for(g.submitted());
         *lock = None;

@@ -384,7 +384,12 @@ pub fn run(
         );
         asked.mode = mode;
     }
-    let available = nvrt_hle::streamline::init(&asked);
+    let available = if nvrt_hle::modules::d3d12x::nova_renderer() {
+        nvrt_hle::modules::d3d12x::init_nova_streamline(asked.series_s, full_size_fits)
+            .map_err(anyhow::Error::msg)?
+    } else {
+        nvrt_hle::streamline::init(&asked)
+    };
     let pc_fsr = execute
         && !available.dlss
         && std::env::var("NVRT_PC_FSR").as_deref() == Ok("1")

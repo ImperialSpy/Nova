@@ -12,6 +12,10 @@ use std::sync::{Once, OnceLock};
 #[cfg(windows)]
 pub mod mem;
 #[cfg(windows)]
+pub mod streamline;
+#[cfg(windows)]
+pub mod hwrt;
+#[cfg(windows)]
 mod present;
 #[cfg(windows)]
 mod descriptor;
@@ -508,6 +512,12 @@ fn status() {
                     target_views_refused = present::REFUSED_VIEWS.load(Relaxed),
                     "nova draws"
                 );
+                if let Some(s) = streamline::line() {
+                    tracing::warn!(target: "nova", "{s}");
+                }
+                if let Some(s) = hwrt::report_line() {
+                    tracing::warn!(target: "nova", "nova hwrt: {s}");
+                }
             }
         }
     });
@@ -531,8 +541,13 @@ fn install() {
             if std::env::var_os("NVRT_EARLY_DEPTH").is_none() {
                 std::env::set_var("NVRT_EARLY_DEPTH", "1");
             }
+            #[cfg(windows)]
+            let hwrt_on = hwrt::requested();
+            #[cfg(not(windows))]
+            let hwrt_on = false;
             if std::env::var_os("NVRT_BVH_MISS").is_none()
                 && !std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1")
+                && !hwrt_on
             {
                 std::env::set_var("NVRT_BVH_MISS", "1");
             }
