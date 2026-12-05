@@ -2751,28 +2751,41 @@ fn needs_missing_dsv(l: &NovaList) -> bool {
     l.draw.depth.is_none() && l.draw.pipeline_has_depth
 }
 
-/// NOVA_PSO_WAIT=1: a draw whose host pipeline is still being made waits for it (up to 2 s; one that never came is
-/// not waited for again) instead of being left out. Work done once and kept, like glyphs drawn into a font cache,
-/// is otherwise lost for the session when its pipeline was not ready the one time it ran.
-fn ready_or_wait<'a>(p: This) -> Option<&'a crate::pso::HostPipeline> {
+/// Waits for a pipeline whose host PSO is still compiling on worker threads according to `NOVA_PSO_WAIT`
+/// (default: `graphics` — up to 2000 ms for graphics pipelines so geometry never disappears as black holes;
+/// `0` disables waiting; `1` waits up to 2000 ms for both graphics and compute; `complete` waits until ready).
+/// Never waits on `NOVA_SKIP`, `DeadRtSkipped`, disabled BVH builders, or pipelines that already failed.
+fn ready_or_wait<'a>(p: This, compute: bool) -> Option<&'a crate::pso::HostPipeline> {
     if let Some(hp) = crate::pso::ready(p) {
         return Some(hp);
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("NOVA_PSO_WAIT").is_ok_and(|v| v == "1")) {
+    let policy = crate::pso::wait_policy();
+    if !policy.waits_for(compute) || crate::pso::should_not_wait(p, compute) {
         return None;
     }
     static GAVE_UP: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
-    if GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.contains(&(p as usize))) {
+    if policy.timeout().is_some()
+        && GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.contains(&(p as usize)))
+    {
         return None;
     }
+    crate::pso::wanted(p);
     let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(2) {
+    let timeout = policy.timeout();
+    loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
         if let Some(hp) = crate::pso::ready(p) {
             WAITED[0].fetch_add(1, Relaxed);
             WAITED[1].fetch_add(started.elapsed().as_millis() as u64, Relaxed);
             return Some(hp);
+        }
+        if crate::pso::is_finished(p) {
+            return None;
+        }
+        if let Some(limit) = timeout
+            && started.elapsed() >= limit
+        {
+            break;
         }
     }
     WAITED[2].fetch_add(1, Relaxed);
@@ -2787,7 +2800,7 @@ fn bind(l: &mut NovaList, compute: bool) -> bool {
     if compute && l.draw.pipeline_dead_rt {
         return false;
     }
-    let Some(hp) = ready_or_wait(l.draw.pipeline as This) else {
+    let Some(hp) = ready_or_wait(l.draw.pipeline as This, compute) else {
         COUNTS[if compute { 3 } else { 1 }].fetch_add(1, Relaxed);
         return false;
     };
@@ -2820,7 +2833,7 @@ fn bind(l: &mut NovaList, compute: bool) -> bool {
 }
 
 fn bind_mesh(l: &mut NovaList) -> bool {
-    let Some(hp) = ready_or_wait(l.draw.pipeline as This) else {
+    let Some(hp) = ready_or_wait(l.draw.pipeline as This, false) else {
         COUNTS[1].fetch_add(1, Relaxed);
         return false;
     };
@@ -2862,7 +2875,7 @@ pub static BUILDER_OFF: AtomicU64 = AtomicU64::new(0);
 /// Off by default; read once. Note this is the nova-host switch — the old runtime's
 /// NVRT_BVH_BUILDER is a different variable, read elsewhere (lib.rs install() only
 /// consults NOVA_BVH_BUILDER for the NVRT_BVH_MISS default).
-fn builder_enabled() -> bool {
+pub(crate) fn builder_enabled() -> bool {
     static RUNS: OnceLock<bool> = OnceLock::new();
     *RUNS.get_or_init(|| std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1"))
 }

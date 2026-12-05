@@ -7,7 +7,7 @@
 //! Kept on disk: translations (shader_cache.rs) and host pipelines (library.rs, named by `pipeline_name`); a
 //! pipeline the title used in an earlier run is made as soon as the title makes it (its recipe), before it is bound.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -313,11 +313,144 @@ pub fn ready<'a>(p: This) -> Option<&'a HostPipeline> {
     pipeline(p)?.host.get()?.as_ref()?.downcast_ref::<HostPipeline>()
 }
 
+/// Startup/background prewarm mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrewarmMode {
+    /// Normal mode: prioritize `pipelines.used` and `URGENT` bound pipelines.
+    UsedOnly,
+    /// Startup "Shaders Only": translate shaders to DXIL cache and defer host PSO compilation.
+    ShadersOnly,
+    /// Startup "Full Pre-Compile": translate all shaders and compile every registered pipeline
+    /// (skipping only `NOVA_SKIP`, `DeadRtSkipped`, and disabled BVH builders).
+    All,
+}
+
+impl PrewarmMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ShadersOnly,
+            2 => Self::All,
+            _ => Self::UsedOnly,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::UsedOnly => 0,
+            Self::ShadersOnly => 1,
+            Self::All => 2,
+        }
+    }
+}
+
+/// Wait policy when a draw or dispatch hits a pipeline whose host PSO is still compiling (`NOVA_PSO_WAIT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoWaitPolicy {
+    /// `NOVA_PSO_WAIT=0`: never wait; skip draws/dispatches whose PSO is not ready.
+    Off,
+    /// Default (`NOVA_PSO_WAIT=graphics` or unset): bounded wait (up to 2000 ms) for graphics pipelines only,
+    /// preventing missing/black geometry while keeping compute dispatches non-blocking.
+    GraphicsBounded,
+    /// `NOVA_PSO_WAIT=1`: bounded wait (up to 2000 ms) for both graphics and compute pipelines.
+    AllBounded,
+    /// `NOVA_PSO_WAIT=complete`: unbounded wait until the pipeline finishes compiling (or fails).
+    Complete,
+}
+
+impl PsoWaitPolicy {
+    /// Whether this policy waits for a pipeline of kind `compute`.
+    pub fn waits_for(self, compute: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::GraphicsBounded => !compute,
+            Self::AllBounded | Self::Complete => true,
+        }
+    }
+
+    /// Maximum wait duration, or `None` for unbounded (`Complete`).
+    pub fn timeout(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Off => Some(std::time::Duration::ZERO),
+            Self::GraphicsBounded | Self::AllBounded => Some(std::time::Duration::from_millis(2000)),
+            Self::Complete => None,
+        }
+    }
+}
+
+pub fn pso_wait_policy_from_env(val: Option<&str>) -> PsoWaitPolicy {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false") => PsoWaitPolicy::Off,
+        Some("1" | "all" | "both" | "true") => PsoWaitPolicy::AllBounded,
+        Some("complete" | "unbounded" | "forever") => PsoWaitPolicy::Complete,
+        // Default (unset, empty, or "graphics"): bounded wait for graphics pipelines only.
+        _ => PsoWaitPolicy::GraphicsBounded,
+    }
+}
+
+/// Active `NOVA_PSO_WAIT` policy (read once, defaults to `GraphicsBounded`).
+pub fn wait_policy() -> PsoWaitPolicy {
+    static POLICY: OnceLock<PsoWaitPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = pso_wait_policy_from_env(std::env::var("NOVA_PSO_WAIT").ok().as_deref());
+        tracing::warn!(target: "nova", ?policy, "nova pipelines: NOVA_PSO_WAIT");
+        policy
+    })
+}
+
+/// True when `p` is no longer pending compilation (ready, failed/refused, `DeadRtSkipped`, or invalid).
+pub fn is_finished(p: This) -> bool {
+    pipeline(p).is_none_or(|pp| pp.host.get().is_some())
+}
+
+fn is_builder_pipeline(pp: &Pipeline) -> bool {
+    if pp.kind != Kind::Compute {
+        return false;
+    }
+    pp.shaders.iter().filter(|s| s.stage == "compute").any(|s| {
+        if let Some(opt) = s.host.get() {
+            opt.as_ref().and_then(|b| b.downcast_ref::<Translated>()).is_some_and(|t| t.builder)
+        } else {
+            builder_of(&s.bytes)
+        }
+    })
+}
+
+/// True when `draw::ready_or_wait` must NOT block for `p`: invalid handle, already finished (failed or
+/// `DeadRtSkipped`), workers disabled (`NOVA_PSO=0`), mismatched pipeline kind, `NOVA_SKIP`, `DeadRtSkipped`,
+/// or a disabled BVH builder.
+pub fn should_not_wait(p: This, compute: bool) -> bool {
+    let Some(pp) = pipeline(p) else {
+        return true;
+    };
+    if pp.host.get().is_some() {
+        return true;
+    }
+    if workers().is_none() {
+        return true;
+    }
+    if (pp.kind == Kind::Compute) != compute {
+        return true;
+    }
+    if compute && is_dead_rt_pipeline(pp).is_some() {
+        mark_dead_rt_skipped(pp);
+        return true;
+    }
+    if compute && !crate::draw::builder_enabled() && is_builder_pipeline(pp) {
+        return true;
+    }
+    if crate::draw::is_skipped_shaders(&pp.shaders) {
+        return true;
+    }
+    false
+}
+
 enum Job {
     /// Translate a pipeline's shaders (the title just made it).
     Translate(usize),
     /// Make its host pipeline (the title bound it).
     Make(usize),
+    /// Full startup pre-compile: translate shaders and compile host PSO unless skipped/disabled builder.
+    FullPrecompile(usize),
 }
 
 /// The view heap the host will keep (slots, and where raw twins start, 0: none): what the translator clamps view
@@ -380,21 +513,58 @@ static URGENT: Mutex<std::collections::VecDeque<usize>> = Mutex::new(std::collec
 /// remaining ~80k unused pipelines so the active chapter is ready right after loading, even after translator updates.
 static PREWARM: Mutex<Prewarm> = Mutex::new(Prewarm::new());
 
+/// All non-dead-RT pipelines registered by the title so far, for `PrewarmMode::All` full pre-compile.
+static REGISTERED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 struct Prewarm {
     untranslated: std::collections::VecDeque<usize>,
     translated: std::collections::VecDeque<usize>,
+    full: std::collections::VecDeque<usize>,
+    full_seen: Option<std::collections::HashSet<usize>>,
 }
 
 impl Prewarm {
     const fn new() -> Self {
-        Self { untranslated: std::collections::VecDeque::new(), translated: std::collections::VecDeque::new() }
+        Self {
+            untranslated: std::collections::VecDeque::new(),
+            translated: std::collections::VecDeque::new(),
+            full: std::collections::VecDeque::new(),
+            full_seen: None,
+        }
     }
 
-    fn take(&mut self, shaders_only: bool) -> Option<Job> {
-        if !shaders_only && let Some(p) = self.translated.pop_front() {
+    fn push_full(&mut self, p: usize) -> bool {
+        let seen = self.full_seen.get_or_insert_with(std::collections::HashSet::new);
+        if seen.insert(p) {
+            self.full.push_back(p);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_full_seen(&mut self, p: usize) {
+        self.full_seen.get_or_insert_with(std::collections::HashSet::new).insert(p);
+    }
+
+    fn clear_full(&mut self) {
+        self.full.clear();
+        if let Some(seen) = self.full_seen.as_mut() {
+            seen.clear();
+        }
+    }
+
+    fn take(&mut self, mode: PrewarmMode) -> Option<Job> {
+        if mode != PrewarmMode::ShadersOnly && let Some(p) = self.translated.pop_front() {
             return Some(Job::Make(p));
         }
-        self.untranslated.pop_front().map(Job::Translate)
+        if let Some(p) = self.untranslated.pop_front() {
+            return Some(Job::Translate(p));
+        }
+        if mode == PrewarmMode::All && let Some(p) = self.full.pop_front() {
+            return Some(Job::FullPrecompile(p));
+        }
+        None
     }
 }
 
@@ -406,18 +576,77 @@ fn urgent() -> Option<usize> {
 pub fn pending_count() -> usize {
     let urgent = URGENT.lock().unwrap_or_else(|e| e.into_inner()).len();
     let prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
-    urgent + prewarm.untranslated.len() + prewarm.translated.len()
+    let full = if prewarm_mode() == PrewarmMode::All { prewarm.full.len() } else { 0 };
+    urgent + prewarm.untranslated.len() + prewarm.translated.len() + full
 }
 
 /// Counts for the startup pre-build progress screen:
 /// `[0]` translate jobs queued, `[1]` translate jobs completed, `[2]` pipelines currently compiling on workers.
 static PROGRESS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// When true (startup "Pre-translate Shaders Only" mode), workers translate console shaders to DXIL
-/// without spending time compiling D3D12 host PSOs until the user enters the game.
-static SHADERS_ONLY: AtomicBool = AtomicBool::new(false);
+/// Active prewarm mode (`PrewarmMode::as_u8`).
+static PREWARM_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn prewarm_mode() -> PrewarmMode {
+    PrewarmMode::from_u8(PREWARM_MODE.load(Relaxed))
+}
+
+pub fn set_prewarm_mode(mode: PrewarmMode) {
+    PREWARM_MODE.store(mode.as_u8(), Relaxed);
+    if mode != PrewarmMode::All {
+        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).clear_full();
+    }
+}
 
 pub fn set_shaders_only(on: bool) {
-    SHADERS_ONLY.store(on, Relaxed);
+    set_prewarm_mode(if on { PrewarmMode::ShadersOnly } else { PrewarmMode::UsedOnly });
+}
+
+/// Activates `PrewarmMode::All` and queues every registered uncompiled pipeline so all shaders are translated
+/// and all eligible pipelines are compiled before entering the game.
+pub fn begin_full_precompile() {
+    set_prewarm_mode(PrewarmMode::All);
+    if workers().is_none() {
+        return;
+    }
+    let registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+    let existing: Vec<usize> = prewarm.untranslated.iter().chain(prewarm.translated.iter()).copied().collect();
+    for p in existing {
+        prewarm.mark_full_seen(p);
+    }
+    let mut added = 0u64;
+    for p in registered {
+        if pipeline(p as This).is_some_and(|pp| pp.host.get().is_none()) && prewarm.push_full(p) {
+            added += 1;
+        }
+    }
+    tracing::warn!(target: "nova", added, total_full = prewarm.full.len(), "nova pipelines: full pre-compile queued");
+}
+
+fn precompile_one(p: This) {
+    let Some(pp) = pipeline(p) else {
+        return;
+    };
+    if pp.host.get().is_some() {
+        return;
+    }
+    if is_dead_rt_pipeline(pp).is_some() {
+        mark_dead_rt_skipped(pp);
+        return;
+    }
+    if crate::draw::is_skipped_shaders(&pp.shaders) {
+        return;
+    }
+    if !crate::draw::builder_enabled() && is_builder_pipeline(pp) {
+        return;
+    }
+    for s in &pp.shaders {
+        translated(s);
+    }
+    if !crate::draw::builder_enabled() && is_builder_pipeline(pp) {
+        return;
+    }
+    make(p);
 }
 
 /// Live snapshot of shader translation and pipeline compilation progress for the startup splash screen.
@@ -425,19 +654,26 @@ pub fn set_shaders_only(on: bool) {
 pub struct Progress {
     pub pending_pipelines: u64,
     pub pending_priority_translations: u64,
+    pub pending_full: u64,
     pub translate_queued: u64,
     pub translate_done: u64,
     pub in_flight: u64,
     pub shaders_translated: u64,
     pub pipelines_made: u64,
+    pub registered_pipelines: u64,
 }
 
 impl Progress {
-    /// Total pending items (pipelines waiting in URGENT/PREWARM + pending translate jobs + currently compiling).
+    /// Total pending items for fast pre-warm (pipelines waiting in URGENT/PREWARM + pending translate jobs + in-flight).
     pub fn remaining(&self) -> u64 {
         self.pending_pipelines
             + self.translate_queued.saturating_sub(self.translate_done)
             + self.in_flight
+    }
+
+    /// Total pending items for full pre-compile (`PrewarmMode::All`: priority pipelines + full queue + in-flight).
+    pub fn remaining_all(&self) -> u64 {
+        self.pending_pipelines + self.pending_full + self.in_flight
     }
 
     /// Pending shader-translation jobs (for "Pre-translate Shaders Only" mode).
@@ -449,16 +685,26 @@ impl Progress {
 /// Current snapshot of Nova's shader/pipeline queues and worker activity.
 pub fn progress() -> Progress {
     let urgent = URGENT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).len();
     let prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
     Progress {
         pending_pipelines: (urgent + prewarm.untranslated.len() + prewarm.translated.len()) as u64,
         pending_priority_translations: prewarm.untranslated.len() as u64,
+        pending_full: prewarm.full.len() as u64,
         translate_queued: PROGRESS[0].load(Relaxed),
         translate_done: PROGRESS[1].load(Relaxed),
         in_flight: PROGRESS[2].load(Relaxed),
         shaders_translated: COUNTS[0].load(Relaxed),
         pipelines_made: COUNTS[2].load(Relaxed),
+        registered_pipelines: registered as u64,
     }
+}
+
+/// Pauses background shader/PSO workers while the startup prompt is waiting for user choice so the menu stays responsive.
+static WORKERS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_workers_paused(paused: bool) {
+    WORKERS_PAUSED.store(paused, Relaxed);
 }
 
 fn workers() -> Option<&'static Mutex<Sender<Job>>> {
@@ -476,7 +722,12 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
             let take = take.clone();
             let _ = std::thread::Builder::new().name(format!("nova pipelines {i}")).spawn(move || {
                 loop {
-                    let shaders_only = SHADERS_ONLY.load(Relaxed);
+                    if WORKERS_PAUSED.load(Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    let mode = prewarm_mode();
+                    let shaders_only = mode == PrewarmMode::ShadersOnly;
                     if !shaders_only && let Some(p) = urgent() {
                         PROGRESS[2].fetch_add(1, Relaxed);
                         make(p as This);
@@ -485,7 +736,7 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                     }
                     let priority = {
                         let mut queue = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
-                        let job = queue.take(shaders_only);
+                        let job = queue.take(mode);
                         if job.is_some() {
                             PROGRESS[2].fetch_add(1, Relaxed);
                         }
@@ -498,7 +749,7 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                                     for s in &pp.shaders {
                                         translated(s);
                                     }
-                                    if SHADERS_ONLY.load(Relaxed) {
+                                    if prewarm_mode() == PrewarmMode::ShadersOnly {
                                         PREWARM.lock().unwrap_or_else(|e| e.into_inner()).translated.push_back(p);
                                     } else {
                                         make(p as This);
@@ -506,6 +757,7 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                                 }
                             }
                             Job::Make(p) => make(p as This),
+                            Job::FullPrecompile(p) => precompile_one(p as This),
                         }
                         PROGRESS[2].fetch_sub(1, Relaxed);
                         continue;
@@ -526,9 +778,12 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                                 for s in &pp.shaders {
                                     translated(s);
                                 }
-                                // Used in an earlier run (its recipe is on disk): made now, loaded from the library.
-                                if crate::library::known(&pipeline_name(pp)) {
-                                    if SHADERS_ONLY.load(Relaxed) {
+                                let mode_now = prewarm_mode();
+                                if mode_now == PrewarmMode::All {
+                                    precompile_one(p as This);
+                                } else if crate::library::known(&pipeline_name(pp)) {
+                                    // Used in an earlier run (its recipe is on disk): made now, loaded from the library.
+                                    if mode_now == PrewarmMode::ShadersOnly {
                                         PREWARM.lock().unwrap_or_else(|e| e.into_inner()).translated.push_back(p);
                                     } else {
                                         make(p as This);
@@ -541,6 +796,11 @@ fn workers() -> Option<&'static Mutex<Sender<Job>>> {
                         Ok(Job::Make(p)) => {
                             PROGRESS[2].fetch_add(1, Relaxed);
                             make(p as This);
+                            PROGRESS[2].fetch_sub(1, Relaxed);
+                        }
+                        Ok(Job::FullPrecompile(p)) => {
+                            PROGRESS[2].fetch_add(1, Relaxed);
+                            precompile_one(p as This);
                             PROGRESS[2].fetch_sub(1, Relaxed);
                         }
                         Err(_) => return,
@@ -565,26 +825,87 @@ fn send(job: Job) {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::{Job, Prewarm, Progress};
+    use super::{Job, Prewarm, PrewarmMode, Progress, PsoWaitPolicy, pso_wait_policy_from_env};
+    use std::time::Duration;
 
     #[test]
     fn shaders_only_keeps_priority_translations_and_defers_their_psos() {
         let mut queue = Prewarm::new();
         queue.untranslated.push_back(1);
         queue.translated.push_back(2);
-        assert!(matches!(queue.take(true), Some(Job::Translate(1))));
+        assert!(matches!(queue.take(PrewarmMode::ShadersOnly), Some(Job::Translate(1))));
         queue.translated.push_back(1);
-        assert!(queue.take(true).is_none());
-        assert!(matches!(queue.take(false), Some(Job::Make(2))));
-        assert!(matches!(queue.take(false), Some(Job::Make(1))));
-        assert!(queue.take(false).is_none());
+        assert!(queue.take(PrewarmMode::ShadersOnly).is_none());
+        assert!(matches!(queue.take(PrewarmMode::UsedOnly), Some(Job::Make(2))));
+        assert!(matches!(queue.take(PrewarmMode::UsedOnly), Some(Job::Make(1))));
+        assert!(queue.take(PrewarmMode::UsedOnly).is_none());
+    }
+
+    #[test]
+    fn full_precompile_mode_drains_priority_then_full_queue_deduplicated() {
+        let mut queue = Prewarm::new();
+        queue.untranslated.push_back(10);
+        queue.translated.push_back(20);
+        queue.mark_full_seen(10);
+        queue.mark_full_seen(20);
+        assert!(!queue.push_full(10));
+        assert!(queue.push_full(30));
+        assert!(!queue.push_full(30));
+        assert!(queue.push_full(40));
+
+        // UsedOnly never pulls from the full precompile queue.
+        assert!(matches!(queue.take(PrewarmMode::UsedOnly), Some(Job::Make(20))));
+        assert!(matches!(queue.take(PrewarmMode::UsedOnly), Some(Job::Translate(10))));
+        assert!(queue.take(PrewarmMode::UsedOnly).is_none());
+        assert!(queue.take(PrewarmMode::ShadersOnly).is_none());
+
+        // PrewarmMode::All drains the full queue, and clear_full resets it on cancel.
+        assert!(matches!(queue.take(PrewarmMode::All), Some(Job::FullPrecompile(30))));
+        queue.clear_full();
+        assert!(queue.take(PrewarmMode::All).is_none());
+        assert!(queue.push_full(40));
     }
 
     #[test]
     fn shaders_only_progress_counts_priority_translations_before_they_start() {
-        let progress = Progress { pending_pipelines: 7, pending_priority_translations: 2, ..Progress::default() };
-        assert_eq!(progress.remaining_shaders(), 2);
-        assert_eq!(progress.remaining(), 7);
+        let progress = Progress {
+            pending_pipelines: 7,
+            pending_priority_translations: 2,
+            pending_full: 50,
+            in_flight: 3,
+            ..Progress::default()
+        };
+        assert_eq!(progress.remaining_shaders(), 5);
+        assert_eq!(progress.remaining(), 10);
+        assert_eq!(progress.remaining_all(), 60);
+    }
+
+    #[test]
+    fn pso_wait_policy_defaults_to_bounded_graphics_and_parses_all_modes() {
+        assert_eq!(pso_wait_policy_from_env(None), PsoWaitPolicy::GraphicsBounded);
+        assert_eq!(pso_wait_policy_from_env(Some("")), PsoWaitPolicy::GraphicsBounded);
+        assert_eq!(pso_wait_policy_from_env(Some("graphics")), PsoWaitPolicy::GraphicsBounded);
+        assert_eq!(pso_wait_policy_from_env(Some("0")), PsoWaitPolicy::Off);
+        assert_eq!(pso_wait_policy_from_env(Some("off")), PsoWaitPolicy::Off);
+        assert_eq!(pso_wait_policy_from_env(Some("1")), PsoWaitPolicy::AllBounded);
+        assert_eq!(pso_wait_policy_from_env(Some("all")), PsoWaitPolicy::AllBounded);
+        assert_eq!(pso_wait_policy_from_env(Some("complete")), PsoWaitPolicy::Complete);
+        assert_eq!(pso_wait_policy_from_env(Some("COMPLETE")), PsoWaitPolicy::Complete);
+
+        assert!(!PsoWaitPolicy::Off.waits_for(false));
+        assert!(!PsoWaitPolicy::Off.waits_for(true));
+
+        assert!(PsoWaitPolicy::GraphicsBounded.waits_for(false));
+        assert!(!PsoWaitPolicy::GraphicsBounded.waits_for(true));
+        assert_eq!(PsoWaitPolicy::GraphicsBounded.timeout(), Some(Duration::from_millis(2000)));
+
+        assert!(PsoWaitPolicy::AllBounded.waits_for(false));
+        assert!(PsoWaitPolicy::AllBounded.waits_for(true));
+        assert_eq!(PsoWaitPolicy::AllBounded.timeout(), Some(Duration::from_millis(2000)));
+
+        assert!(PsoWaitPolicy::Complete.waits_for(false));
+        assert!(PsoWaitPolicy::Complete.waits_for(true));
+        assert_eq!(PsoWaitPolicy::Complete.timeout(), None);
     }
 }
 
@@ -597,8 +918,18 @@ pub fn made(p: This) {
         mark_dead_rt_skipped(pp);
         return;
     }
+    REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).push(p as usize);
+    let mode = prewarm_mode();
     if pipeline(p).is_some_and(|pp| crate::library::used(console_key(pp))) && workers().is_some() {
-        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).untranslated.push_back(p as usize);
+        let mut prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+        prewarm.untranslated.push_back(p as usize);
+        if mode == PrewarmMode::All {
+            prewarm.mark_full_seen(p as usize);
+        }
+        return;
+    }
+    if mode == PrewarmMode::All && workers().is_some() {
+        PREWARM.lock().unwrap_or_else(|e| e.into_inner()).push_full(p as usize);
         return;
     }
     send(Job::Translate(p as usize));

@@ -7,13 +7,15 @@
 //!
 //! Env control:
 //! - `NOVA_STARTUP_PREWARM=0`: skip the startup screen completely.
-//! - `NOVA_STARTUP_PREWARM=1`: start pre-building shaders & pipelines automatically.
+//! - `NOVA_STARTUP_PREWARM=all`: full pre-compile of all registered pipelines & shaders automatically.
+//! - `NOVA_STARTUP_PREWARM=1`: fast pre-warm of previously used pipelines (`pipelines.used`) automatically.
 //! - `NOVA_STARTUP_PREWARM=shaders`: start pre-translating shaders only automatically.
-//! - default (unset): show the interactive 3-option choice prompt before the menu.
+//! - default (unset): show the interactive 4-option choice prompt before the menu.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -21,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::present::Gpu;
-use crate::pso::Progress;
+use crate::pso::{PrewarmMode, Progress};
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
@@ -142,6 +144,7 @@ const VK_DOWN: i32 = 0x28;
 const VK_1: i32 = 0x31;
 const VK_2: i32 = 0x32;
 const VK_3: i32 = 0x33;
+const VK_4: i32 = 0x34;
 const VK_W: i32 = 0x57;
 const VK_S: i32 = 0x53;
 const VK_F11: i32 = 0x7A;
@@ -621,8 +624,10 @@ impl GpuSurface {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuildMode {
-    /// Translate all queued shaders and compile all queued/used pipelines.
+    /// Translate all shaders and compile every registered pipeline (zero-skip full pre-compile).
     All,
+    /// Translate queued shaders and compile previously used pipelines (`pipelines.used`).
+    UsedOnly,
     /// Translate console shaders to DXIL cache only (faster; PSOs compile in background).
     ShadersOnly,
 }
@@ -636,6 +641,18 @@ enum Phase {
 }
 
 #[derive(Default)]
+struct KeyEdges {
+    up: bool,
+    down: bool,
+    enter: bool,
+    esc: bool,
+    k1: bool,
+    k2: bool,
+    k3: bool,
+    k4: bool,
+}
+
+#[derive(Default)]
 struct Keys {
     up: bool,
     down: bool,
@@ -644,13 +661,14 @@ struct Keys {
     k1: bool,
     k2: bool,
     k3: bool,
+    k4: bool,
 }
 
 impl Keys {
-    fn poll(&mut self) -> (bool, bool, bool, bool, bool, bool, bool) {
+    fn poll(&mut self) -> KeyEdges {
         if !window_focused() {
             *self = Self::default();
-            return (false, false, false, false, false, false, false);
+            return KeyEdges::default();
         }
         let u = key_down(VK_UP) || key_down(VK_W);
         let d = key_down(VK_DOWN) || key_down(VK_S);
@@ -659,44 +677,67 @@ impl Keys {
         let n1 = key_down(VK_1);
         let n2 = key_down(VK_2);
         let n3 = key_down(VK_3);
-        let edges = (
-            u && !self.up,
-            d && !self.down,
-            e && !self.enter,
-            x && !self.esc,
-            n1 && !self.k1,
-            n2 && !self.k2,
-            n3 && !self.k3,
-        );
-        *self = Self { up: u, down: d, enter: e, esc: x, k1: n1, k2: n2, k3: n3 };
+        let n4 = key_down(VK_4);
+        let edges = KeyEdges {
+            up: u && !self.up,
+            down: d && !self.down,
+            enter: e && !self.enter,
+            esc: x && !self.esc,
+            k1: n1 && !self.k1,
+            k2: n2 && !self.k2,
+            k3: n3 && !self.k3,
+            k4: n4 && !self.k4,
+        };
+        *self = Self { up: u, down: d, enter: e, esc: x, k1: n1, k2: n2, k3: n3, k4: n4 };
         edges
     }
 }
 
 struct SplashState {
     phase: Phase,
-    selected: usize, // 0 = Shaders + Pipelines, 1 = Shaders Only, 2 = Skip
+    selected: usize, // 0 = Full Pre-Compile, 1 = Fast Pre-Warm, 2 = Shaders Only, 3 = Skip
     keys: Keys,
     canvas: Option<Canvas>,
     gpu: Option<GpuSurface>,
     started_build: Option<Instant>,
     completed_at: Option<Instant>,
+    last_library_save: Option<Instant>,
     peak_remaining: u64,
     smooth_eta_secs: Option<f64>,
     idle_ticks: u32,
 }
 
 static STATE: Mutex<Option<SplashState>> = Mutex::new(None);
+static SAVING_LIBRARY: AtomicBool = AtomicBool::new(false);
+
+fn trigger_library_save_async() {
+    if SAVING_LIBRARY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        let _ = std::thread::Builder::new().name("nova-lib-save".into()).spawn(|| {
+            crate::library::save();
+            SAVING_LIBRARY.store(false, Ordering::Release);
+        });
+    }
+}
 
 fn initial_phase() -> Phase {
     match std::env::var("NOVA_STARTUP_PREWARM").as_deref() {
         Ok("0") => Phase::Done,
-        Ok("1") => Phase::Building(BuildMode::All),
-        Ok("shaders") => {
-            crate::pso::set_shaders_only(true);
+        Ok("all" | "ALL" | "full" | "FULL") => {
+            crate::pso::begin_full_precompile();
+            Phase::Building(BuildMode::All)
+        }
+        Ok("1") => {
+            crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
+            Phase::Building(BuildMode::UsedOnly)
+        }
+        Ok("shaders" | "SHADERS") => {
+            crate::pso::set_prewarm_mode(PrewarmMode::ShadersOnly);
             Phase::Building(BuildMode::ShadersOnly)
         }
-        _ => Phase::Prompt,
+        _ => {
+            crate::pso::set_workers_paused(true);
+            Phase::Prompt
+        }
     }
 }
 
@@ -710,6 +751,7 @@ pub fn active() -> bool {
         gpu: None,
         started_build: None,
         completed_at: None,
+        last_library_save: None,
         peak_remaining: 0,
         smooth_eta_secs: None,
         idle_ticks: 0,
@@ -728,7 +770,7 @@ pub(crate) fn dismiss() {
     if let Some(s) = guard.as_mut() {
         s.phase = Phase::Done;
     }
-    crate::pso::set_shaders_only(false);
+    crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
 }
 
 fn format_num(n: u64) -> String {
@@ -793,48 +835,46 @@ fn draw_ui(
 
     c.fill_rect(cx + 64, cy + 150, cw - 128, 2, theme::DIVIDER);
 
-    let rem_all = p.remaining();
+    let rem_fast = p.remaining();
 
     match phase {
         Phase::Prompt => {
-            c.text(c.font_head, cx + 64, cy + 178, "Choose how to prepare shaders and pipelines before the menu:", theme::TEXT);
-            let status = if rem_all > 0 {
-                format!(
-                    "Queued: {} items  ({} pipelines built, {} shaders translated so far)",
-                    format_num(rem_all),
-                    format_num(p.pipelines_made),
-                    format_num(p.shaders_translated)
-                )
-            } else {
-                format!(
-                    "Cache ready or initializing  ({} pipelines built, {} shaders translated)",
-                    format_num(p.pipelines_made),
-                    format_num(p.shaders_translated)
-                )
-            };
-            c.text(c.font_body, cx + 64, cy + 230, &status, theme::LABEL);
+            c.text(c.font_head, cx + 64, cy + 174, "Choose how to prepare shaders and pipelines before the menu:", theme::TEXT);
+            let status = format!(
+                "Registered: {} pipelines  |  Fast queue: {}  |  Built: {}  |  Shaders: {}",
+                format_num(p.registered_pipelines),
+                format_num(rem_fast),
+                format_num(p.pipelines_made),
+                format_num(p.shaders_translated)
+            );
+            c.text(c.font_body, cx + 64, cy + 224, &status, theme::LABEL);
 
-            let options: [(&str, &str, Rgb); 3] = [
+            let options: [(&str, &str, Rgb); 4] = [
                 (
-                    "[1]  PRE-BUILD SHADERS & PIPELINES",
-                    "Translates shaders and compiles queued pipelines before the menu. Best visuals and smoothest start.",
+                    "[1]  FULL PRE-COMPILE  (ALL PIPELINES & SHADERS)",
+                    "Compiles every registered pipeline before the menu (periodic saves; press ESC anytime to keep progress).",
                     theme::MINT,
                 ),
                 (
-                    "[2]  PRE-TRANSLATE SHADERS ONLY",
-                    "Fast CPU-only shader translation to disk cache. Pipelines compile in the background while playing.",
+                    "[2]  FAST PRE-WARM  (USED PIPELINES ONLY)",
+                    "Translates shaders and compiles pipelines from previous runs (pipelines.used). Faster start.",
+                    theme::CYAN,
+                ),
+                (
+                    "[3]  SHADERS ONLY  (CPU TRANSLATION)",
+                    "Fast CPU-only shader translation to disk cache. Host pipelines compile in the background while playing.",
                     theme::PINK,
                 ),
                 (
-                    "[3]  SKIP  -  BUILD IN BACKGROUND",
+                    "[4]  SKIP  -  BUILD IN BACKGROUND",
                     "Enter the game immediately while shaders and pipelines compile asynchronously.",
-                    theme::CYAN,
+                    theme::AMBER,
                 ),
             ];
 
-            let oh = 136;
-            let gap = 20;
-            let base_y = cy + 292;
+            let oh = 114;
+            let gap = 16;
+            let base_y = cy + 276;
             for (idx, (title, desc, accent)) in options.iter().enumerate() {
                 let oy = base_y + idx as i32 * (oh + gap);
                 let active = selected == idx;
@@ -849,11 +889,11 @@ fn draw_ui(
                 c.text(
                     c.font_head,
                     cx + 100,
-                    oy + 22,
+                    oy + 18,
                     &format!("{prefix}{title}"),
                     if active { *accent } else { theme::TEXT },
                 );
-                c.text(c.font_small, cx + 148, oy + 78, desc, theme::LABEL);
+                c.text(c.font_small, cx + 148, oy + 66, desc, theme::LABEL);
             }
 
             // Footer hints.
@@ -862,24 +902,29 @@ fn draw_ui(
                 c.font_mono,
                 cx + 64,
                 cy + ch - 56,
-                "UP/DOWN  SELECT    ENTER  CONFIRM    1  ALL    2  SHADERS    3 / ESC  SKIP    F11  FULLSCREEN",
+                "UP/DOWN SELECT  ENTER CONFIRM  1 FULL  2 FAST  3 SHADERS  4/ESC SKIP  F11 FULLSCREEN",
                 theme::MUTED,
             );
         }
         Phase::Building(mode) | Phase::Complete(mode) => {
             let done_phase = matches!(phase, Phase::Complete(_));
-            let shaders_only = mode == BuildMode::ShadersOnly;
-            let rem = if shaders_only { p.remaining_shaders() } else { p.remaining() };
+            let rem = match mode {
+                BuildMode::All => p.remaining_all(),
+                BuildMode::UsedOnly => p.remaining(),
+                BuildMode::ShadersOnly => p.remaining_shaders(),
+            };
             let total = peak.max(rem).max(1);
             let completed = total.saturating_sub(rem);
             let frac = if done_phase { 1.0 } else { (completed as f32 / total as f32).clamp(0.0, 1.0) };
             let pct = if done_phase { 100 } else { (frac * 100.0).round() as u32 };
 
-            let heading = match (done_phase, shaders_only) {
-                (true, true) => "Shader pre-translation complete!",
-                (true, false) => "Shader & pipeline pre-build complete!",
-                (false, true) => "Pre-translating shaders to DXIL cache...",
-                (false, false) => "Compiling shaders and pipelines...",
+            let heading = match (done_phase, mode) {
+                (true, BuildMode::All) => "Full pipeline & shader pre-compile complete!",
+                (true, BuildMode::UsedOnly) => "Fast pipeline & shader pre-warm complete!",
+                (true, BuildMode::ShadersOnly) => "Shader pre-translation complete!",
+                (false, BuildMode::All) => "Full pre-compile: compiling ALL registered pipelines & shaders...",
+                (false, BuildMode::UsedOnly) => "Fast pre-warm: compiling used pipelines & shaders...",
+                (false, BuildMode::ShadersOnly) => "Pre-translating shaders to DXIL cache...",
             };
             c.text(
                 c.font_head,
@@ -894,10 +939,18 @@ fn draw_ui(
                 cy + 264,
                 if done_phase {
                     "Cache saved to disk. Entering the game..."
-                } else if shaders_only {
-                    "Translating console shaders on CPU threads. Host pipelines will compile in background."
                 } else {
-                    "Compiled pipelines are cached on disk so future launches start much faster."
+                    match mode {
+                        BuildMode::All => {
+                            "Progress is saved periodically to pipelines.bin. Press ESC anytime to keep progress and play."
+                        }
+                        BuildMode::UsedOnly => {
+                            "Compiled pipelines are cached on disk so future launches start much faster."
+                        }
+                        BuildMode::ShadersOnly => {
+                            "Translating console shaders on CPU threads. Host pipelines will compile in background."
+                        }
+                    }
                 },
                 theme::LABEL,
             );
@@ -972,6 +1025,7 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
         gpu: None,
         started_build: None,
         completed_at: None,
+        last_library_save: None,
         peak_remaining: 0,
         smooth_eta_secs: None,
         idle_ticks: 0,
@@ -980,52 +1034,84 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
         return None;
     }
 
-    let p = crate::pso::progress();
-    let (up, down, enter, esc, k1, k2, k3) = s.keys.poll();
+    let mut p = crate::pso::progress();
+    let k = s.keys.poll();
 
     match s.phase {
         Phase::Prompt => {
-            if up {
-                s.selected = (s.selected + 2) % 3;
-            } else if down {
-                s.selected = (s.selected + 1) % 3;
+            if k.up {
+                s.selected = (s.selected + 3) % 4;
+            } else if k.down {
+                s.selected = (s.selected + 1) % 4;
             }
-            if k3 || esc || (enter && s.selected == 2) {
+            if k.k4 || k.esc || (k.enter && s.selected == 3) {
                 tracing::warn!(target: "nova", "nova splash: user skipped startup pre-build");
-                crate::pso::set_shaders_only(false);
+                crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
+                crate::pso::set_workers_paused(false);
                 s.phase = Phase::Done;
                 return None;
             }
-            if k1 || (enter && s.selected == 0) {
-                let rem = p.remaining();
-                tracing::warn!(target: "nova", remaining = rem, "nova splash: starting full shader + pipeline pre-build");
-                crate::pso::set_shaders_only(false);
+            if k.k1 || (k.enter && s.selected == 0) {
+                crate::pso::begin_full_precompile();
+                crate::pso::set_workers_paused(false);
+                p = crate::pso::progress();
+                let rem = p.remaining_all();
+                tracing::warn!(target: "nova", remaining = rem, registered = p.registered_pipelines, "nova splash: starting FULL pipeline + shader pre-compile");
                 s.phase = Phase::Building(BuildMode::All);
                 s.started_build = Some(Instant::now());
+                s.last_library_save = Some(Instant::now());
                 s.peak_remaining = rem;
                 s.smooth_eta_secs = None;
                 s.idle_ticks = 0;
-            } else if k2 || (enter && s.selected == 1) {
+            } else if k.k2 || (k.enter && s.selected == 1) {
+                let rem = p.remaining();
+                tracing::warn!(target: "nova", remaining = rem, "nova splash: starting fast used-only shader + pipeline pre-warm");
+                crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
+                crate::pso::set_workers_paused(false);
+                s.phase = Phase::Building(BuildMode::UsedOnly);
+                s.started_build = Some(Instant::now());
+                s.last_library_save = Some(Instant::now());
+                s.peak_remaining = rem;
+                s.smooth_eta_secs = None;
+                s.idle_ticks = 0;
+            } else if k.k3 || (k.enter && s.selected == 2) {
                 let rem = p.remaining_shaders();
                 tracing::warn!(target: "nova", remaining_shaders = rem, "nova splash: starting shaders-only pre-translation");
-                crate::pso::set_shaders_only(true);
+                crate::pso::set_prewarm_mode(PrewarmMode::ShadersOnly);
+                crate::pso::set_workers_paused(false);
                 s.phase = Phase::Building(BuildMode::ShadersOnly);
                 s.started_build = Some(Instant::now());
+                s.last_library_save = None;
                 s.peak_remaining = rem;
                 s.smooth_eta_secs = None;
                 s.idle_ticks = 0;
             }
         }
         Phase::Building(mode) => {
-            let rem = if mode == BuildMode::ShadersOnly { p.remaining_shaders() } else { p.remaining() };
-            if esc {
-                tracing::warn!(target: "nova", remaining = rem, "nova splash: user cancelled pre-build (continuing in background)");
-                crate::pso::set_shaders_only(false);
+            let rem = match mode {
+                BuildMode::All => p.remaining_all(),
+                BuildMode::UsedOnly => p.remaining(),
+                BuildMode::ShadersOnly => p.remaining_shaders(),
+            };
+            if k.esc {
+                tracing::warn!(target: "nova", remaining = rem, "nova splash: user cancelled pre-build (saving progress and continuing in background)");
+                crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
+                if matches!(mode, BuildMode::All | BuildMode::UsedOnly) {
+                    trigger_library_save_async();
+                }
                 s.phase = Phase::Done;
                 return None;
             }
             if s.started_build.is_none() {
                 s.started_build = Some(Instant::now());
+            }
+            if matches!(mode, BuildMode::All | BuildMode::UsedOnly) {
+                if s.last_library_save.is_none() {
+                    s.last_library_save = Some(Instant::now());
+                } else if s.last_library_save.is_some_and(|t| t.elapsed() >= Duration::from_secs(65)) {
+                    s.last_library_save = Some(Instant::now());
+                    trigger_library_save_async();
+                }
             }
             if rem > s.peak_remaining {
                 s.peak_remaining = rem;
@@ -1043,12 +1129,13 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
             if rem == 0 {
                 s.idle_ticks += 1;
                 if s.idle_ticks >= 3 {
-                    crate::pso::set_shaders_only(false);
-                    if mode == BuildMode::All {
+                    crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
+                    if matches!(mode, BuildMode::All | BuildMode::UsedOnly) {
                         crate::library::save();
                     }
                     tracing::warn!(
                         target: "nova",
+                        full_precompile = mode == BuildMode::All,
                         shaders_only = mode == BuildMode::ShadersOnly,
                         pipelines_made = p.pipelines_made,
                         shaders_translated = p.shaders_translated,
@@ -1063,8 +1150,8 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
             }
         }
         Phase::Complete(_) => {
-            if esc || s.completed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
-                crate::pso::set_shaders_only(false);
+            if k.esc || s.completed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
+                crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
                 s.phase = Phase::Done;
                 return None;
             }
@@ -1080,7 +1167,7 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
     }
     let (Some(canvas), Some(surface)) = (s.canvas.as_mut(), s.gpu.as_ref()) else {
         // A dismissed splash must let priority PSOs compile, including when surface allocation failed.
-        crate::pso::set_shaders_only(false);
+        crate::pso::set_prewarm_mode(PrewarmMode::UsedOnly);
         s.phase = Phase::Done;
         return None;
     };
