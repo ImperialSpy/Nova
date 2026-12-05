@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn exe_names_are_file_names_once_each() {
-        let extra = vec![r"C:\Games\x\Victory.EXE".to_owned(), "scarlett".to_owned(), "NVRT.exe".to_owned(), " ".to_owned()];
+        let extra = vec![r"C:\Games\x\Victory.EXE".to_owned(), "scarlett".to_owned(), "NOVA.exe".to_owned(), " ".to_owned()];
         assert_eq!(exe_names(Some("Nova-test.exe"), &extra), ["nova.exe", "Nova-test.exe", "Victory.EXE", "scarlett.exe"]);
         assert_eq!(exe_names(Some("nova.exe"), &[]), ["nova.exe"]);
     }

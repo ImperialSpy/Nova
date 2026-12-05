@@ -3746,7 +3746,7 @@ mod tests {
     /// #263: a second start from the same Nova folder is refused; another folder runs.
     #[cfg(windows)]
     #[test]
-    fn one_game_runs_per_Nova_folder() {
+    fn one_game_runs_per_nova_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let first = one_at_a_time_in(tmp.path(), false).unwrap();
         assert!(first.is_some());

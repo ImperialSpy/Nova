@@ -18,7 +18,7 @@ fn command(tmp: &Path, local: &Path) -> Command {
     c
 }
 
-fn Nova(tmp: &Path, local: &Path) -> Command {
+fn nova(tmp: &Path, local: &Path) -> Command {
     let input = tmp.join("empty");
     fs::create_dir_all(&input).unwrap();
     let mut c = command(tmp, local);
@@ -61,7 +61,7 @@ fn a_picked_home_gets_the_files_and_the_cache_once() {
     )
     .unwrap();
 
-    let output = Nova(tmp.path(), &local).output().unwrap();
+    let output = nova(tmp.path(), &local).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read_to_string(new.join("data/saves/slot1")).unwrap(), "save");
     assert!(new.join("Nova-settings.txt").is_file());
@@ -73,7 +73,7 @@ fn a_picked_home_gets_the_files_and_the_cache_once() {
     assert!(file.contains(&format!("NVRT_HOME={}", new.display())), "{file}");
 
     // The next start uses the folder and moves nothing again.
-    let output = Nova(tmp.path(), &local).output().unwrap();
+    let output = nova(tmp.path(), &local).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Shader cache:"));
 }
@@ -91,7 +91,7 @@ fn a_folder_set_in_windows_wins_and_nothing_moves() {
     )
     .unwrap();
 
-    let output = Nova(tmp.path(), &local).env("NVRT_HOME", &windows).output().unwrap();
+    let output = nova(tmp.path(), &local).env("NVRT_HOME", &windows).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     // The picked cache is moved to: it is no folder of Windows'.
     assert_eq!(fs::read_to_string(picked.join("shaders/made.bin")).unwrap(), "shader");
@@ -116,7 +116,7 @@ fn a_cache_in_a_home_set_in_windows_waits() {
     )
     .unwrap();
 
-    let output = Nova(tmp.path(), &local).env("NVRT_HOME", &windows).output().unwrap();
+    let output = nova(tmp.path(), &local).env("NVRT_HOME", &windows).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(old.join("cache/shaders/made.bin").is_file());
     assert!(!new.exists() && !windows.join("cache/shaders/made.bin").exists());
@@ -152,7 +152,7 @@ fn a_cache_pick_leaves_saves_in_a_configured_data_folder() {
     )
     .unwrap();
 
-    let output = Nova(tmp.path(), &local).output().unwrap();
+    let output = nova(tmp.path(), &local).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(data.join("saves/slot1").is_file(), "moving the cache took the save");
     assert_eq!(fs::read_to_string(data.join("saves/slot1")).unwrap(), "save");
@@ -173,7 +173,7 @@ fn resetting_a_cache_pick_moves_shaders_back_to_the_toml_cache() {
     fs::write(old.join("shaders/made.bin"), "shader").unwrap();
     fs::write(home.join("folders.txt"), format!("NVRT_CACHE_DIR=\nMOVE_CACHE_FROM={}\n", old.display())).unwrap();
 
-    let output = Nova(tmp.path(), &local).output().unwrap();
+    let output = nova(tmp.path(), &local).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read_to_string(cache.join("shaders/made.bin")).unwrap(), "shader");
     assert!(!old.exists());
@@ -197,7 +197,7 @@ fn a_cache_pick_inside_the_save_folder_leaves_the_old_cache_in_place() {
     )
     .unwrap();
 
-    let output = Nova(tmp.path(), &local).output().unwrap();
+    let output = nova(tmp.path(), &local).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read_to_string(cache.join("shaders/made.bin")).unwrap(), "shader");
     assert!(!picked.join("shaders/made.bin").exists());

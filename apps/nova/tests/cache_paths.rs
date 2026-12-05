@@ -50,7 +50,7 @@ fn a_play_error_before_tracing_is_saved_under_the_configured_home() {
     let mut logs = fs::read_dir(home.join("logs")).unwrap();
     let log = logs.next().unwrap().unwrap().path();
     assert!(logs.next().is_none());
-    assert!(log.file_name().unwrap().to_string_lossy().starts_with("Nova-play-"));
+    assert!(log.file_name().unwrap().to_string_lossy().starts_with("nova-play-"));
     let contents = fs::read_to_string(&log).unwrap();
     assert!(contents.starts_with("# version="));
     assert!(contents.contains(&format!("Error preparing to play: no {}", title.display())));
