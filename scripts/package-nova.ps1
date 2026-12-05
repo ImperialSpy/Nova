@@ -45,8 +45,8 @@ $name
 2. Double click Start-Nova.cmd: the game starts with the measured settings
    (2560x1440, no DLSS, no frame generation, ray tracing off). Double clicking
    nova.exe instead starts it with the F1 menu's settings.
-3. The first start preloads the shaders in a window of its own (a few minutes;
-   Skip or Esc starts the game at once, and what is done is kept).
+3. The first start preloads the shaders in a window of its own (it can take a
+   while; Play now starts the game at once, and what is done is kept).
 
 Windows may say the publisher is unknown (the file is not signed): More info, Run anyway.
 If it says VCRUNTIME140.dll is missing, install Microsoft's Visual C++ Redistributable (x64):
