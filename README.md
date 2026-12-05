@@ -78,7 +78,20 @@ Not yet: artifact-free textures/lighting (world darkening after ~500 gameplay fr
 coverage, GPU-copy texture invalidation, the raytracing structure builder (off, as in Nova), raytracing, GDS. See
 `docs/`.
 
-## Where it stands (2026-12-01, latest â€” `e5dce75`)
+## Where it stands (2026-12-05, latest — Nova architecture)
+
+- **Core stability & rendering fixes:** Fixed depth-stencil twin UAV formats (`R8_UINT`/`R32_FLOAT`), batched barrier flush ordering in `ListStates::want()`, `clear_prepped()` invalidation in `clear_depth`/`clear_target`, read-lock queries in `twin.rs`, post-wait BVH builder guard in `bind()`, and async submit draining before `CardHost::map_tiles`.
+- **CPU submission, mirror & recording cuts:** Eliminated the `execute()` CPU mirror scan stall (`exec_mirror_ms` dropped from 58.7 ms to ~1.4 ms), added lock-free TLS span caching in `mem::gpu_address()`, merged `clamp.rs` budgets into its scratch ring, added per-list root-view/CBV/constant/descriptor caches (`rec_views_ms` cut 5.5x from 19.2 ms to 3.5 ms), and added a 2.5 ms wall-clock budget for background detiles (`NOVA_DETILE_BG_MS`) + 4 Hz font/CPU texture watching.
+- **VRAM governance & telemetry:** Added per-bucket DXGI VRAM telemetry (`NOVA_PROFILE=1`), prevented phantom `HostTexture` allocations on pre-probe (saving ~2.6 GB VRAM), fixed depth-twin descriptor heap leaks, added tiered 8 GB `vram_keep()` eviction, detile staging pool shrinking, pressure-based low-mip (`NOVA_LOW_MIP=1`), and an experimental opt-in 64 KiB paged target pool (`NOVA_PAGED_TARGETS=1`, off by default).
+- **DLSS Super Resolution / Frame Generation & DXR 1.1 Hardware Ray Tracing:**
+  - Ported the Streamline DLSS SR + DLSS-G bridge (`NVRT_DLSS=1`, `NVRT_DLSS_MODE=quality|balanced|performance|dlaa`, `NVRT_FRAMEGEN=2`) and HUDless capture to `nova-host`.
+  - Ported DXR 1.1 Hardware Ray Tracing (`NOVA_HW_RT=1`, `NOVA_HW_RT_BLAS_MB`, with `VSH1`/`VSH2` shader-cache compatibility and automatic 8 GB / 16 GB BLAS budget caps). Measured on RTX 5060 Ti 16 GB: 2,626 live BLAS/TLAS in 58 MB VRAM, `ray queries lifted 7 of 7`, 0 missed BLAS remaps.
+- **Startup pre-compile & in-game OSD:**
+  - Ported the wireframe preload launcher window (`nova preload`) and upgraded the startup pre-build screen with 4 options (`[1]` Full Pre-Compile ALL pipelines & shaders, `[2]` Fast Pre-Warm used only, `[3]` Shaders Only, `[4]`/`ESC` Skip), pausing background workers while the prompt is open so selection stays instant.
+  - Added `NOVA_PSO_WAIT=graphics` (default) to wait briefly for missing graphics PSOs instead of dropping draws, plus zero-cost-when-closed in-game **F3** stats bar and **F1** settings menu (`%LOCALAPPDATA%\Nova\nova-settings.txt`), and native 1:1 mouse/keyboard + PC button prompts (`NVRT_CONTROLS=keyboard`, `NVRT_NATIVE_MOUSE=1`, `NVRT_MENU_MOUSE=1`).
+- **DXIL shader translator optimizations:** Added raw `smem` fast path, reordered `buffer()` stride checks, guarded 16-bit `load_subword` 2nd-dword loads, and stripped dead D16 ops in `nvrt-shader`.
+
+## Earlier (2026-12-01 — `e5dce75`)
 
 - **Runtime & shader rebase (`5fabb46e`, LekaSys):** Bundled `runtime/` rebased onto `Nova 5fabb46e`
   (`nvrt-shader`, `nvrt-formats`, `mimalloc`, fat LTO, 30 s watchdog disabled), plus `ResolveQueryData`, pipeline
