@@ -4,9 +4,11 @@
 //! Tracks the scene's actual HDR brightness via `CS_CacheScreenSpaceRadiance` (`Role::Radiance`) averaged into a
 //! 64x36 cell grid + slow temporal mean, gathers 1st-order directional SH at 160x90 depth-aware points, and lifts
 //! shadowed/indoor pixels in `CS_ScreenProbes_TemporalResolve` (`Role::Resolve`) to match the real HDR exposure
-//! (preserving outdoor sky/sun light via `max()` and scrubbing NaN/Inf/magenta probe garbage). Also caps volumetric
-//! air inscattering (`CS_AccumulateLocalLightInscatteringVolume`, `NOVA_AMBIENT_AIR`, default `1.0`) against the
-//! real room radiance and zeroes NaN/Inf in ray-miss reflections (`CS_RayMiss_<8hex>`, `NOVA_AMBIENT_REFLECT`).
+//! (preserving outdoor sky/sun light via `max()` and scrubbing NaN/Inf/magenta probe garbage, plus configurable
+//! `NOVA_AMBIENT_SHADE`, `NOVA_AMBIENT_HOLD`, and `NOVA_AMBIENT_CHROMA_SCRUB`). Also caps volumetric air inscattering
+//! (`CS_AccumulateLocalLightInscatteringVolume`, `NOVA_AMBIENT_AIR`, default `1.0`) against the real room radiance and
+//! replaces sky-cubemap ray-miss reflections (`CS_RayMiss_<8hex>`, `NOVA_AMBIENT_SPECULAR`, default `0.8,0.1`) with
+//! directional scene radiance along the reflected ray while keeping the `NOVA_AMBIENT_REFLECT` NaN/Inf + luminance guard.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +17,7 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{PCSTR, s};
+use windows::core::{Interface, PCSTR, s};
 
 use crate::present::gpu;
 
@@ -160,8 +162,109 @@ fn once_mode() -> bool {
     *ONCE.get_or_init(|| std::env::var_os("NOVA_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Specular {
+    share: f32,
+    sky: f32,
+}
+
+fn parse_specular(raw: &str) -> Option<Specular> {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed == "0" || trimmed == "off" || trimmed == "false" {
+        return None;
+    }
+    let mut parts = raw.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let share = parts.next().flatten().filter(|v| *v > 0.0)?;
+    let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
+    Some(Specular { share, sky })
+}
+
+/// Directional specular reflection stand-in (`NOVA_AMBIENT_SPECULAR=<share>[,<sky>]`, default `0.8,0.1`, `0` = off).
+fn specular() -> Option<Specular> {
+    static SPEC: OnceLock<Option<Specular>> = OnceLock::new();
+    *SPEC.get_or_init(|| {
+        if level() <= 0.0 {
+            return None;
+        }
+        let s = match std::env::var("NOVA_AMBIENT_SPECULAR") {
+            Ok(raw) => parse_specular(&raw),
+            Err(_) => Some(Specular { share: 0.8, sky: 0.1 }),
+        };
+        tracing::warn!(target: "nova", specular = ?s, "nova ambient: NOVA_AMBIENT_SPECULAR");
+        s
+    })
+}
+
+/// Crease shading strength and radius in metres (`NOVA_AMBIENT_SHADE=<strength>,<radius>`, default `0.7,0.6`).
+fn shade() -> [f32; 2] {
+    static SHADE: OnceLock<[f32; 2]> = OnceLock::new();
+    *SHADE.get_or_init(|| {
+        let mut s = [0.7f32, 0.6f32];
+        if let Ok(raw) = std::env::var("NOVA_AMBIENT_SHADE") {
+            let trimmed = raw.trim().to_lowercase();
+            if trimmed == "0" || trimmed == "off" || trimmed == "false" {
+                s[0] = 0.0;
+            } else {
+                for (to, v) in s.iter_mut().zip(raw.split(',')) {
+                    if let Ok(v) = v.trim().parse::<f32>()
+                        && v.is_finite()
+                        && v >= 0.0
+                    {
+                        *to = v;
+                    }
+                }
+            }
+            tracing::warn!(target: "nova", strength = s[0], radius = s[1], "nova ambient: NOVA_AMBIENT_SHADE");
+        }
+        s
+    })
+}
+
+/// Temporal hold blend weight (`NOVA_AMBIENT_HOLD`, default `0.2`, `0` = off; clamped to `0.0..=1.0`).
+/// Pairs with the 4x slower downward decay in `mean()` so a lamp leaving view does not abruptly darken the room.
+fn hold() -> f32 {
+    static HOLD: OnceLock<f32> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let v = match std::env::var("NOVA_AMBIENT_HOLD") {
+            Ok(s) => {
+                let s = s.trim().to_lowercase();
+                if s == "0" || s == "off" || s == "false" {
+                    0.0
+                } else {
+                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.2).clamp(0.0, 1.0)
+                }
+            }
+            Err(_) => 0.2,
+        };
+        if std::env::var_os("NOVA_AMBIENT_HOLD").is_some() {
+            tracing::warn!(target: "nova", hold = v, "nova ambient: NOVA_AMBIENT_HOLD");
+        }
+        v
+    })
+}
+
+/// Chromatic probe-garbage scrub (`NOVA_AMBIENT_CHROMA_SCRUB=0|1`, default `1`):
+/// drops acid-green (`> 2.5x max(r, b)`) and electric-cyan (`r < 0.35 * min(g, b)`)
+/// spikes left by stale screen probes on thin foliage edges.
+fn chroma_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = match std::env::var("NOVA_AMBIENT_CHROMA_SCRUB") {
+            Ok(s) => {
+                let s = s.trim().to_lowercase();
+                !(s == "0" || s == "off" || s == "false")
+            }
+            Err(_) => true,
+        };
+        if std::env::var_os("NOVA_AMBIENT_CHROMA_SCRUB").is_some() {
+            tracing::warn!(target: "nova", chroma_scrub = v, "nova ambient: NOVA_AMBIENT_CHROMA_SCRUB");
+        }
+        v
+    })
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -173,6 +276,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    float hold;
 };
 Texture2D<float> depth : register(t0);
 #define SHARES (2 * CELLS + 1)
@@ -213,7 +317,8 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float rate = dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
 #endif
 
@@ -280,6 +385,104 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float has = dot(c, LUMA);
     if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
+}
+#endif
+
+#ifdef REFLECT
+RWTexture2D<float4> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 orig = reflected[at.xy];
+    bool bad_rgb = any((asuint(orig.rgb) & 0x7f800000u) == 0x7f800000u);
+    bool bad_a = (asuint(orig.a) & 0x7f800000u) == 0x7f800000u;
+    float safe_a = bad_a ? 0.0 : orig.a;
+    float3 was = bad_rgb ? 0.0 : max(orig.rgb, 0.0);
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    // Nothing is reflected by the sky; still sanitize NaN/Inf and enforce the luminance guard.
+    if (c.z >= 999.0) {
+        if (most > 0.0) {
+            float luma = dot(was, LUMA);
+            if (luma > most && luma > 1e-6) was *= (most / luma);
+        }
+        reflected[at.xy] = float4(was, safe_a);
+        return;
+    }
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = lerp(found, cells[CELLS].rgb, hold) * level;
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    float3 out_rgb = lerp(found, was, constant);
+    if (most > 0.0) {
+        float luma = dot(out_rgb, LUMA);
+        if (luma > most && luma > 1e-6) out_rgb *= (most / luma);
+    }
+    reflected[at.xy] = float4(out_rgb, safe_a);
+}
+#endif
+
+#ifdef BOUND
+RWTexture2D<float4> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 orig = reflected[at.xy];
+    bool bad_rgb = any((asuint(orig.rgb) & 0x7f800000u) == 0x7f800000u);
+    bool bad_a = (asuint(orig.a) & 0x7f800000u) == 0x7f800000u;
+    float safe_a = bad_a ? 0.0 : orig.a;
+    float3 was = bad_rgb ? 0.0 : max(orig.rgb, 0.0);
+    float3 found = cells[CELLS].rgb;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(seen_there, found, hold);
+    }
+    found *= level;
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    float3 out_rgb = lerp(found, was, constant);
+    if (most > 0.0) {
+        float luma = dot(out_rgb, LUMA);
+        if (luma > most && luma > 1e-6) out_rgb *= (most / luma);
+    }
+    reflected[at.xy] = float4(out_rgb, safe_a);
 }
 #endif
 
@@ -351,7 +554,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, hold) * level * open;
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
@@ -401,13 +604,23 @@ void main(uint3 at : SV_DispatchThreadID) {
 }
 "#;
 
-const WORDS: usize = 14;
+const WORDS: usize = 15;
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 const RING_PAIRS: u32 = 128;
 
 static KEPT: AtomicBool = AtomicBool::new(false);
+static GATHERED: AtomicBool = AtomicBool::new(false);
+static GATHER_DIRTY: AtomicBool = AtomicBool::new(true);
+
+#[derive(Clone)]
+struct CachedDepth {
+    res: ID3D12Resource,
+    fmt: DXGI_FORMAT,
+    w: u32,
+    h: u32,
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -417,6 +630,8 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    reflect_light: ID3D12PipelineState,
+    bound_light: ID3D12PipelineState,
     reflect_root: ID3D12RootSignature,
     reflect_pso: ID3D12PipelineState,
     cells: ID3D12Resource,
@@ -426,6 +641,7 @@ struct Pass {
     gpu_start: u64,
     step: u32,
     next: Mutex<u32>,
+    last_depth: Mutex<Option<CachedDepth>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; ring cursor is guarded by `next`.
@@ -513,6 +729,8 @@ fn pass() -> Option<&'static Pass> {
         let b_gather = part("GATHER", s!("gather"))?;
         let b_raise = part("RAISE", s!("raise"))?;
         let b_air = part("AIR", s!("clear_air"))?;
+        let b_reflect = part("REFLECT", s!("reflect_light"))?;
+        let b_bound = part("BOUND", s!("bound_light"))?;
         let b_ref = compile_hlsl(HLSL_REFLECT_CLAMP, s!("main"))?;
 
         // SAFETY: valid device and compiled blobs.
@@ -529,6 +747,8 @@ fn pass() -> Option<&'static Pass> {
         let gather = make_cs(&g.device, &root, &b_gather)?;
         let raise = make_cs(&g.device, &root, &b_raise)?;
         let air = make_cs(&g.device, &root, &b_air)?;
+        let reflect_light = make_cs(&g.device, &root, &b_reflect)?;
+        let bound_light = make_cs(&g.device, &root, &b_bound)?;
         let reflect_pso = make_cs(&g.device, &reflect_root, &b_ref)?;
         let cells = make_uav_buf(&g.device, CELL_BYTES)?;
         let points = make_uav_buf(&g.device, POINT_BYTES)?;
@@ -547,7 +767,7 @@ fn pass() -> Option<&'static Pass> {
             let step = g.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             (h, cs, gs, step)
         };
-        tracing::warn!(target: "nova", "nova ambient: radiance stand-in ready (keep/mean/place/gather/raise/air)");
+        tracing::warn!(target: "nova", "nova ambient: radiance stand-in ready (keep/mean/place/gather/raise/air/reflect/bound)");
         Some(Pass {
             root,
             keep,
@@ -556,6 +776,8 @@ fn pass() -> Option<&'static Pass> {
             gather,
             raise,
             air,
+            reflect_light,
+            bound_light,
             reflect_root,
             reflect_pso,
             cells,
@@ -565,6 +787,7 @@ fn pass() -> Option<&'static Pass> {
             gpu_start,
             step,
             next: Mutex::new(0),
+            last_depth: Mutex::new(None),
         })
     })
     .as_ref()
@@ -597,21 +820,23 @@ unsafe fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 }
 
 fn build_words(level: f32, constant: f32, w: u32, h: u32) -> [u32; WORDS] {
+    let [strength, radius] = shade();
     let mut words = [0u32; WORDS];
     words[0] = level.to_bits();
     words[1] = constant.to_bits();
-    words[2] = 0.7f32.to_bits();  // crease strength
-    words[3] = 0.6f32.to_bits();  // crease radius (m)
-    words[4] = 0.1f32.to_bits();  // near plane
-    words[5] = 0.45f32.to_bits(); // tan_y
+    words[2] = strength.to_bits(); // crease strength
+    words[3] = radius.to_bits();   // crease radius (m)
+    words[4] = 0.1f32.to_bits();   // near plane
+    words[5] = 0.45f32.to_bits();  // tan_y
     words[6] = w;
     words[7] = h;
-    words[8] = 0.04f32.to_bits(); // temporal follow
-    words[9] = 4.0f32.to_bits();  // most (upper bound multiplier)
+    words[8] = 0.04f32.to_bits();  // temporal follow
+    words[9] = 4.0f32.to_bits();   // most (upper bound multiplier)
     words[10] = air_mult().to_bits();
     words[11] = if once_mode() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = 1; // chroma_scrub ON
-    words[13] = 1.0f32.to_bits(); // least (floor multiplier)
+    words[12] = u32::from(chroma_scrub());
+    words[13] = 1.0f32.to_bits();  // least (floor multiplier)
+    words[14] = hold().to_bits();  // temporal hold blend weight
     words
 }
 
@@ -678,6 +903,7 @@ pub fn run_radiance(
         uav_barrier(list);
     }
     KEPT.store(true, Relaxed);
+    GATHER_DIRTY.store(true, Relaxed);
     true
 }
 
@@ -741,8 +967,13 @@ pub fn run(
         },
     };
     states.want(list, light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if let Some((d, _, _, _)) = depth_srv {
+    if let Some((d, fmt, dw, dh)) = depth_srv {
         states.want(list, d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let mut slot = p.last_depth.lock().unwrap_or_else(|e| e.into_inner());
+        let same = slot.as_ref().is_some_and(|c| c.res.as_raw() == d.as_raw() && c.w == dw && c.h == dh && c.fmt == fmt);
+        if !same {
+            *slot = Some(CachedDepth { res: d.clone(), fmt, w: dw, h: dh });
+        }
     }
     let w = ld.Width as u32;
     let h = ld.Height;
@@ -767,6 +998,8 @@ pub fn run(
             list.SetPipelineState(&p.gather);
             list.Dispatch(20, 45, 1);
             uav_barrier(list);
+            GATHERED.store(true, Relaxed);
+            GATHER_DIRTY.store(false, Relaxed);
         }
         list.SetPipelineState(&p.raise);
         list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
@@ -839,10 +1072,12 @@ pub fn run_air(list: &ID3D12GraphicsCommandList, states: &mut crate::states::Lis
     true
 }
 
-/// Zeroes NaN/Inf and caps the 2D ray-miss reflection image (`CS_RayMiss_<8hex>`).
+/// Replaces sky-cubemap ray-miss reflections (`CS_RayMiss_<8hex>`) with directional scene radiance
+/// (`NOVA_AMBIENT_SPECULAR`) while keeping the NaN/Inf + luminance cap guard (`NOVA_AMBIENT_REFLECT`).
 pub fn run_reflect(list: &ID3D12GraphicsCommandList, states: &mut crate::states::ListStates, img: &ID3D12Resource) -> bool {
+    let spec = specular();
     let mult = reflect_mult();
-    if mult <= 0.0 {
+    if spec.is_none() && mult <= 0.0 {
         return false;
     }
     let (Some(g), Some(p)) = (gpu(), pass()) else {
@@ -863,16 +1098,94 @@ pub fn run_reflect(list: &ID3D12GraphicsCommandList, states: &mut crate::states:
         DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
         _ => return false,
     };
-    let (_, uav_cpu, _, uav_gpu) = alloc_pair(p);
+    let w = id.Width as u32;
+    let h = id.Height;
+    let cap = if mult > 0.0 { (mult * 6.0).max(0.5) } else { 0.0 };
     let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: uav_fmt,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
+
+    if let Some(Specular { share, sky }) = spec
+        && KEPT.load(Relaxed)
+    {
+        let cached_depth = p.last_depth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (srv_cpu, uav_cpu, srv_gpu, uav_gpu) = alloc_pair(p);
+        states.want(list, img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if let Some(cd) = cached_depth.filter(|cd| cd.w >= w && cd.h >= h) {
+            states.want(list, &cd.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: cd.fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            let mut words = build_words(share, sky, cd.w, cd.h);
+            words[9] = cap.to_bits();
+            let regather = GATHER_DIRTY.swap(false, Relaxed) || !GATHERED.load(Relaxed);
+            // SAFETY: live device, list, heap, PSOs, root signature, and resources.
+            unsafe {
+                g.device.CreateShaderResourceView(&cd.res, Some(&raw const srv_desc), srv_cpu);
+                g.device.CreateUnorderedAccessView(img, None::<&ID3D12Resource>, Some(&raw const uav_desc), uav_cpu);
+                uav_barrier(list);
+                list.SetDescriptorHeaps(&[Some(p.heap.clone())]);
+                list.SetComputeRootSignature(&p.root);
+                list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, srv_gpu);
+                list.SetComputeRootDescriptorTable(2, uav_gpu);
+                list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
+                if regather {
+                    list.SetPipelineState(&p.place);
+                    list.Dispatch(8, 9, 1);
+                    uav_barrier(list);
+                    list.SetPipelineState(&p.gather);
+                    list.Dispatch(20, 45, 1);
+                    uav_barrier(list);
+                    GATHERED.store(true, Relaxed);
+                }
+                list.SetPipelineState(&p.reflect_light);
+                list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                uav_barrier(list);
+            }
+            return true;
+        }
+        let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        let mut words = build_words(share, sky, w, h);
+        words[2] = (if GATHERED.load(Relaxed) { 1.0f32 } else { 0.0 }).to_bits();
+        words[9] = cap.to_bits();
+        // SAFETY: live device, list, heap, PSO, root signature, and resources.
+        unsafe {
+            g.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const null_srv), srv_cpu);
+            g.device.CreateUnorderedAccessView(img, None::<&ID3D12Resource>, Some(&raw const uav_desc), uav_cpu);
+            uav_barrier(list);
+            list.SetDescriptorHeaps(&[Some(p.heap.clone())]);
+            list.SetComputeRootSignature(&p.root);
+            list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, srv_gpu);
+            list.SetComputeRootDescriptorTable(2, uav_gpu);
+            list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
+            list.SetPipelineState(&p.bound_light);
+            list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            uav_barrier(list);
+        }
+        return true;
+    }
+
+    if mult <= 0.0 {
+        return false;
+    }
+    let (_, uav_cpu, _, uav_gpu) = alloc_pair(p);
     states.want(list, img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    let w = id.Width as u32;
-    let h = id.Height;
-    let cap = (mult * 6.0).max(0.5);
     let constants: [u32; 4] = [cap.to_bits(), w, h, 0];
     // SAFETY: live device, list, heap, PSO, root signature, and resources.
     unsafe {
