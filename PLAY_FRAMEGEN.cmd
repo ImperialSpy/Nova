@@ -1,10 +1,10 @@
 @echo off
-rem One-click play on Nova (DLSS + frame generation). ASCII only.
+rem One-click start on Nova (DLSS + frame generation). ASCII only.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..6     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 setlocal
-set "PS1=%~dp0scripts\play-framegen.ps1"
+set "PS1=%~dp0scripts\play-nvidia-framegen.ps1"
 set "PSH=powershell"
 where pwsh >nul 2>nul && set "PSH=pwsh"
 if not exist "%PS1%" (

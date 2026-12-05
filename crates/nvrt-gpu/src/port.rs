@@ -1,5 +1,5 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
-//! memory (`NVRT_PORT_CONSTANTS`, off by default).
+//! memory (`NVRT_PORT_CONSTANTS`; unset, nothing is placed: see `parse_mode`).
 //!
 //! What the title does (the title's executable, the routine at image
 //! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::inplace::{Placed, cover, native_stretch};
+use crate::inplace::{Placed, PlacementBacking, cover, native_stretch};
 
 const K64: u64 = 64 << 10;
 
@@ -71,8 +71,10 @@ const MOST: u64 = 512 << 20;
 
 /// `NVRT_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// memory that is one stretch of a section, used in place); `0` turns it
+/// off; unset or anything else leaves the choice to `resolve_port_mode`
+/// (on, except on Ampere cards). xmem takes unset as off and does not
+/// arrange the heap, so unset this side is on and finds nothing to place.
 fn parse_mode(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on") => Some(true),
@@ -137,20 +139,22 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: regions opened, their bytes; title buffers and windows
 /// placed; refused because the memory is not one stretch of a section,
 /// not committed, refused by the host; regions forgotten because the title
-/// mapped other pages there. Then, since the last line: fills read out of
+/// mapped other pages there, and twin placements refused. Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const TWIN_REFUSED: usize = 8;
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or in the graphics heap's twin (`crate::heap_twin`, whether or not
+/// the port is on).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || len > 0 && crate::twin::contains(at, len)
+    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || len > 0 && crate::heap_twin::contains(at, len)
 }
 
-/// Title memory `[start, start + len)` in place, if [`wanted`] and the
-/// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
+/// A buffer for `[start, start + len)` placed in the graphics heap's twin,
+/// or over one stretch of a title section. `None` leaves the caller to make
+/// a regular copy.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
@@ -159,27 +163,37 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
-            let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            static TWIN_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+            let (count, message) = match placed.backing {
+                PlacementBacking::TitleMemory => (&STATS[2], "renderer port 1: title memory in place, read and written by the card where the title has it"),
+                PlacementBacking::HeapTwin => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the GPU_UPLOAD graphics heap twin, updated by CPU copies"),
+            };
+            let n = count.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
                     start = format_args!("{start:#x}"),
                     len,
                     window,
-                    "renderer port 1: title memory in place, read and written by the card where the title has it"
+                    "{message}"
                 );
             }
             Some(placed)
         }
         Err((at, why)) => {
-            let reason = match at {
-                3 | 4 => crate::residency::NoDirect::NotOpenable,
-                5 | 6 => crate::residency::NoDirect::HostRefused,
-                _ => crate::residency::NoDirect::HostUnavailable,
+            let message = if at == TWIN_REFUSED {
+                "renderer port 1: GPU_UPLOAD graphics heap twin refused a buffer, a regular copy instead"
+            } else {
+                let reason = match at {
+                    3 | 4 => crate::residency::NoDirect::NotOpenable,
+                    5 | 6 => crate::residency::NoDirect::HostRefused,
+                    _ => crate::residency::NoDirect::HostUnavailable,
+                };
+                crate::residency::direct_refused(len, reason);
+                "renderer port 1: title memory not in place, a copy as before"
             };
-            crate::residency::direct_refused(len, reason);
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "{message}");
             }
             None
         }
@@ -192,10 +206,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
-    // In a twin of ours in the card's memory (`crate::twin`): placed there,
-    // whether or not the port is on.
-    if crate::twin::contains(at, end - at) {
-        return crate::twin::place(device, at, end, start).map_err(|e| (6, format!("no buffer placed in the twin: {e}")));
+    // In the graphics heap's twin in the card's memory (`crate::heap_twin`):
+    // placed there.
+    if crate::heap_twin::contains(at, end - at) {
+        return crate::heap_twin::place(device, at, end, start).map_err(|e| (TWIN_REFUSED, e.to_string()));
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
@@ -215,7 +229,10 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: Some(region.view.clone()) })
+    Ok(Placed {
+        buffer, heap: region.heap.clone(), backing: PlacementBacking::TitleMemory,
+        gpu, bias: start - at, keep: Some(region.view.clone()),
+    })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -332,14 +349,14 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
-    crate::twin::log(frames);
+    crate::heap_twin::log(frames);
     if !on() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "renderer port 1 (NVRT_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "renderer port 1 (NVRT_PORT_CONSTANTS): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
          forgotten (other pages mapped there)",
@@ -361,7 +378,7 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory as mem;
+    use crate::memcalls::sys as mem;
 
     /// Only the title's 32-bit memory is asked for.
     #[test]

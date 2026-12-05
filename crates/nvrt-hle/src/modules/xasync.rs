@@ -1057,11 +1057,16 @@ impl Call {
         Some(hr)
     }
 
-    /// The provider's cleanup, now or when the operation under way returns.
-    /// Once only: `release` takes the call out of `CALLS` first.
+    /// The provider's cleanup, now or when the operation under way returns;
+    /// once only. A failed call is cleaned up while it is still in `CALLS`
+    /// (`complete_call`), and a title told it is over may reuse its block:
+    /// `XAsyncBegin` then releases it again, which cleaned it up twice.
     fn cleanup(&self, block: *mut AsyncBlock) {
         let now = {
             let mut busy = lock(&self.busy);
+            if busy.1 {
+                return;
+            }
             busy.1 = true;
             busy.0 == 0
         };
@@ -1244,10 +1249,6 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if result == E_PENDING {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
-    // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let publish = || {
         let (status, size) = words(block);
         size.store(required_size, Ordering::Release);
@@ -1259,6 +1260,11 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if done.is_some() {
         return;
     }
+    // Read before publishing: once the status is set, the title may free
+    // the block. (Not before the check above: a late completion, after a
+    // cancel completed the call, may find the block freed.)
+    // SAFETY: a block in flight is valid.
+    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     if result < 0 || required_size == 0 {
         // Record the result before cleanup, so a second completion is
         // refused and waiters get the result while cleanup still runs.
@@ -1269,9 +1275,14 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         drop(done);
         // Now, or when a `DoWork` or `Cancel` under way returns (44dfab53).
         call.cleanup(block);
+        // Unless the title, told by a waiter it was over, already began
+        // another call on the block: the block's words and its place in
+        // `CALLS` are that call's now.
         let mut calls = lock(&CALLS);
-        publish();
-        calls.remove(&(block as usize));
+        if calls.get(&(block as usize)).is_some_and(|c| std::ptr::eq(&**c, call)) {
+            publish();
+            calls.remove(&(block as usize));
+        }
     } else {
         publish();
         *done = Some(result);
@@ -2543,6 +2554,54 @@ mod tests {
         });
         assert_eq!(poll, E_PENDING);
         assert_eq!(waited, E_ABORT);
+    }
+
+    /// A waiter told a failed call is over may reuse its block while the
+    /// call's cleanup still runs: the old call is cleaned up once, and its
+    /// end touches neither the new call's words nor its place.
+    #[test]
+    fn a_block_reused_during_cleanup_keeps_its_new_call() {
+        use std::sync::Barrier;
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "system" fn first(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP && CLEANUPS.fetch_add(1, Ordering::SeqCst) == 0 {
+                // SAFETY: the test keeps the barrier alive until this thread joins.
+                let gate = unsafe { &*(*data).context.cast::<Barrier>() };
+                gate.wait(); // Cleanup has started.
+                gate.wait(); // It may finish.
+            }
+            S_OK
+        }
+        extern "system" fn second(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let gate = Arc::new(Barrier::new(2));
+        let context = Arc::as_ptr(&gate).cast_mut().cast();
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&raw mut block, context, first), S_OK);
+        let address = (&raw mut block) as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0));
+            gate.wait();
+            assert_eq!(XAsyncGetStatus(address as *mut AsyncBlock, true), E_ABORT);
+            // The title zeroes the block for its next call, as every new one must be.
+            // SAFETY: the test's own block; the other thread waits in cleanup.
+            unsafe { (*(address as *mut AsyncBlock)).internal = [0; 4] };
+            assert_eq!(begin(address as *mut AsyncBlock, std::ptr::null_mut(), second), S_OK);
+            gate.wait();
+        });
+        assert_eq!(CLEANUPS.load(Ordering::SeqCst), 1, "the first call is cleaned up once");
+        assert_eq!(XAsyncGetStatus(&raw mut block, false), E_PENDING, "the new call is still in flight");
+        assert!(call(&raw mut block).is_some(), "and still filed");
+        XAsyncComplete(&raw mut block, E_ABORT, 0);
+        assert!(call(&raw mut block).is_none());
     }
 
     #[test]

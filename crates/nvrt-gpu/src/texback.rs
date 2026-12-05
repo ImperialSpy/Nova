@@ -1,4 +1,4 @@
-//! Textures shaders write that the title's own code then reads on the CPU,
+//! Textures the card writes that the title's own code then reads on the CPU,
 //! and the persistently mapped pool of `D3D12_HEAP_TYPE_READBACK` buffers
 //! shared with `NVRT_READ_BACK`.
 //!
@@ -10,9 +10,18 @@
 //! nothing had written (run rw1, `NVRT_READ_WATCH=1`: about 30 places in
 //! the title read those two kinds), and boats sank.
 //!
+//! Inland water is the same, through a render target as well (#4533): a
+//! 256x256 R8_UNORM target around the player (128 where the water is calm),
+//! read about ten times a second, and, when the player enters a river,
+//! twelve lookup tables compute passes write (2048x128 and 4096x64 R8_UINT,
+//! 4096x64 R16_UINT). Without them rivers and pools pushed the player and
+//! vehicles out like a strong current. 64x64 R8G8_UINT was read once.
+//!
 //! For textures of the kinds in `NVRT_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
+//! `<width>x<height>f<format>`; unset or `1`: the four ocean formats found by
+//! the upstream trace and the five above; `0`: none), a list that writes one
+//! (unordered access, a draw into it as a target, or a clear;
+//! `NVRT_TEXTURE_BACK_TARGETS=0`: not targets) copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -206,6 +215,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
         return Some(ReadBack(Some(raw)));
     }
     let buffer = host.read_back_buffer(capacity)?;
+    crate::cardledger::shared_use(&buffer, crate::cardledger::Use::TexBack);
     let mut data = std::ptr::null_mut();
     // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer of `capacity` bytes,
     // mapped once for its lifetime.
@@ -272,7 +282,8 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        const DEFAULT: &str =
+            "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
         let list = match std::env::var("NVRT_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
@@ -388,7 +399,35 @@ impl Target {
     }
 }
 
-type FootprintKey = (u64, u32, u16, u16, i32);
+/// What `GetCopyableFootprints` was asked for: the dimension and the sample
+/// count belong here because `DepthOrArraySize` is a depth for a
+/// `TEXTURE3D` and an array size for a `TEXTURE2D`, so a 64x64x64 volume and
+/// a 64-layer 64x64 array of the same format and mip count would otherwise
+/// share one footprint list and one read-back buffer size.
+type FootprintKey = (u64, u64, u32, u16, u16, i32, u32);
+
+fn footprint_key(desc: &D3D12_RESOURCE_DESC) -> FootprintKey {
+    (
+        desc.Dimension.0 as u64,
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.Format.0,
+        desc.SampleDesc.Count,
+    )
+}
+
+/// The subresources `GetCopyableFootprints` is asked about: one per mip for a
+/// 3D texture, one per mip per (array) slice otherwise.
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let mips = u32::from(desc.MipLevels.max(1));
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips
+    } else {
+        mips * u32::from(desc.DepthOrArraySize.max(1))
+    }
+}
 
 struct Footprints {
     subresources: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
@@ -402,16 +441,12 @@ fn footprints_cache() -> &'static RwLock<HashMap<FootprintKey, Arc<Footprints>>>
 }
 
 fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Arc<Footprints>> {
-    let key: FootprintKey = (desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0);
+    let key = footprint_key(desc);
     if let Some(found) = footprints_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(found.clone());
     }
     let mips = u32::from(desc.MipLevels.max(1));
-    let count = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        mips
-    } else {
-        mips * u32::from(desc.DepthOrArraySize.max(1))
-    };
+    let count = subresource_count(desc);
     let n = count as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
@@ -511,7 +546,7 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        { let _m = crate::marks::copy(&*list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
+        { let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     Some(Back { buffer, footprints, layout, ticket })
 }
@@ -600,7 +635,11 @@ static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
+    // Only the texture's own range: with `NVRT_RANGE_LOCK=1` the title's
+    // mapping calls elsewhere (streaming maps hundreds of milliseconds a
+    // second of them) no longer hold up the thread that lands flights here.
+    let (at, end) = back.range();
+    let _mapping = crate::watch::title_memory_reading_of(at, end - at);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -609,7 +648,6 @@ pub(crate) fn land(back: &Back) {
         }
         return;
     }
-    let (at, end) = back.range();
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
@@ -659,6 +697,11 @@ pub(crate) fn land(back: &Back) {
         }
         true
     });
+    // (Written through the title's addresses: the write watch sees it at the
+    // next asking; an asking made ahead in the line asks it again.)
+    if crate::watch::epochs_on() {
+        crate::watch::record_write_epoch(at, size);
+    }
     if !landed {
         return;
     }
@@ -751,7 +794,7 @@ mod tests {
 
     #[test]
     fn a_complete_readback_probes_each_native_page_and_refuses_holes() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
 
@@ -858,6 +901,44 @@ mod tests {
         trim_read_backs();
     }
 
+    /// A 3D texture's `DepthOrArraySize` is its depth and a 2D texture's is its
+    /// array size, so the same five fields describe both a 64x64x64 volume and
+    /// a 64-layer 64x64 array. With the dimension left out of the key they
+    /// shared one footprint list and one read-back buffer size: a texture got
+    /// the other's subresource count, and `record_texture` and `land` both
+    /// trusted it. The key is pure, so this needs no adapter.
+    #[test]
+    fn the_footprint_cache_tells_apart_textures_that_differ_in_dimension() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+
+        let array = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 64,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..array };
+
+        assert_eq!(subresource_count(&volume), 1, "a 3D texture has one subresource per mip");
+        assert_eq!(subresource_count(&array), 64, "a 64-layer array has one subresource per layer per mip");
+        assert_ne!(
+            footprint_key(&volume),
+            footprint_key(&array),
+            "a 64x64x64 volume and a 64-layer 64x64 array do not have the same footprints"
+        );
+
+        // `GetCopyableFootprints` is asked for the sample count too, so it belongs in the key.
+        let multisampled = D3D12_RESOURCE_DESC {
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+            ..array
+        };
+        assert_ne!(footprint_key(&array), footprint_key(&multisampled), "the sample count changes the footprints");
+    }
+
     /// End-to-end GPU verification and 50-iteration A/B benchmark (`NVRT_READBACK_POOL=0`
     /// vs `NVRT_READBACK_POOL=1`) for both `texback` (`256x256` `R32G32_FLOAT` 512 KiB
     /// ocean displacement texture) and `read_backs` (`5x1` `R32G32B32A32_FLOAT` exposure
@@ -868,7 +949,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
         };
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
         let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {

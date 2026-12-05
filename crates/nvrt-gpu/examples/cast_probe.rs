@@ -1,10 +1,12 @@
 //! Can one texture be written as R32_UINT (unordered access) and read as
 //! R9G9B9E5_SHAREDEXP (shader resource), as the title does with the memory of
-//! its HDR lighting textures? Today `texture::alias` keeps two host textures
-//! and copies the bits across (2.0 ms of card time a frame, 2026-12-01); one
-//! texture with both formats castable needs no copy.
+//! its HDR lighting textures? Without `NVRT_ALIAS_SHARE=1`,
+//! `texture::alias` keeps two host textures and copies the bits across
+//! (2.0 ms of card time a frame, measured by the change's author on an RTX
+//! 5080); one texture with both formats castable needs no copy
+//! (`resource::alias_share`).
 //!
-//!     cargo run --release -p nvrt-gpu --example cast_probe
+//!     cargo run -p nvrt-gpu --example cast_probe
 //!
 //! For each way of making the texture (`R32_UINT` with `R9G9B9E5_SHAREDEXP`
 //! castable, `R32_TYPELESS` with it castable, `R9G9B9E5_SHAREDEXP` with
@@ -12,7 +14,11 @@
 //! words written through the R32_UINT view read back through the
 //! R9G9B9E5_SHAREDEXP view as their exact values (`Load`) and filter
 //! between neighbours (`SampleLevel`). `DEBUG=1`: the D3D12 debug layer's
-//! messages too (with the Graphics Tools installed).
+//! messages too (with the Graphics Tools installed). The adapter is the
+//! first whose name holds `NVRT_ADAPTER` (default: "NVIDIA").
+//!
+//! The change's author ran it under the debug layer on an RTX 5080 (driver
+//! 621.40): the texture, both views and legacy barriers on it were valid.
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -150,16 +156,17 @@ fn main() -> windows::core::Result<()> {
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut device: Option<ID3D12Device> = None;
+        let wanted = std::env::var("NVRT_ADAPTER").unwrap_or_else(|_| "NVIDIA".to_owned());
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
             let name = String::from_utf16_lossy(&adapter.GetDesc1()?.Description);
-            if name.contains("NVIDIA") {
+            if name.contains(wanted.as_str()) {
                 println!("adapter {}", name.trim_end_matches('\0'));
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
                 break;
             }
         }
-        let device = device.expect("an NVIDIA adapter");
+        let device = device.expect("an adapter whose name holds NVRT_ADAPTER");
         let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
         let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)?;

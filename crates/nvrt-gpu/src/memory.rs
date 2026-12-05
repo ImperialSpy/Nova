@@ -369,20 +369,6 @@ mod timing {
     }
 }
 
-/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
-/// free at once.
-#[allow(dead_code)]
-fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
-    match MEMORY.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _waited = timing::Timed::new(&timing::WAIT);
-            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
-        }
-    }
-}
-
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -607,7 +593,7 @@ impl Memory {
             crate::watch::disown(at);
             // SAFETY: the reservation just made, which nothing else knows of.
             unsafe {
-                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+                crate::memcalls::sys::VirtualFree(at as *mut _, 0, crate::memcalls::sys::MEM_RELEASE)
             };
             return false;
         };

@@ -74,7 +74,11 @@ const BUTTONS: &[(&str, u32)] = &[
     ("DpadLeft", LEFT),
     ("DpadRight", RIGHT),
 ];
-const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
+/// The triggers, the left stick's four ways and the right stick's (look). The look keys
+/// let `NVRT_BINDINGS_ONLY=1` push the right stick from keys, beside the mouse (car jack
+/// and fishing need it pushed and held).
+const AXES: [&str; 10] =
+    ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -161,7 +165,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
+    axes: [Vec<u8>; 10],
     sensitivity: f32,
 }
 
@@ -282,19 +286,29 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
         (RIGHT, PadControl::Right),
     ];
     // In `AXES`' order.
-    const AXIS_CONTROLS: [PadControl; 6] = [
+    const AXIS_CONTROLS: [PadControl; 10] = [
         PadControl::LeftTrigger,
         PadControl::RightTrigger,
         PadControl::LeftStickLeft,
         PadControl::LeftStickRight,
         PadControl::LeftStickDown,
         PadControl::LeftStickUp,
+        PadControl::RightStickLeft,
+        PadControl::RightStickRight,
+        PadControl::RightStickDown,
+        PadControl::RightStickUp,
     ];
     let buttons = BUTTON_CONTROLS.iter().map(|&(bit, control)| {
         let keys = b.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(key, _)| key);
         (control, keys.collect())
     });
-    let axes = AXIS_CONTROLS.iter().zip(&b.axes).map(|(&control, keys)| (control, keys.clone()));
+    // A look way with no key stays the mouse's in the prompts, as before the look keys.
+    let axes = AXIS_CONTROLS
+        .iter()
+        .zip(&b.axes)
+        .enumerate()
+        .filter(|(i, (_, keys))| *i < 6 || !keys.is_empty())
+        .map(|(_, (&control, keys))| (control, keys.clone()));
     buttons.chain(axes).collect()
 }
 
@@ -333,6 +347,13 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 /// and the Y key the Y button (user report, v2026.11.30.01).
 pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
     config().map(|b| b.buttons.clone())
+}
+
+/// The keys `bindings.ini` binds to the triggers and the left stick, in `AXES`' order (LT, RT,
+/// MoveLeft, MoveRight, MoveDown, MoveUp), for the native mouse path with
+/// `NVRT_BINDINGS_ONLY=1`; `None` while mouse and keyboard is off.
+pub(crate) fn bound_axes() -> Option<[Vec<u8>; 10]> {
+    config().map(|b| b.axes.clone())
 }
 
 pub(crate) fn enabled() -> bool {
@@ -479,9 +500,20 @@ pub(super) fn sample() -> Option<PadState> {
     // title's thread and sees every down and up, so a press the 8 ms poll
     // races with is not lost and two triggers can be held at once.
     // Keyboard bindings keep the single read they had.
+    // The letters the stand-in pad reads by their place (`nvrt_core::pad::LETTER_POSITIONS`)
+    // count by their place here too, in the game window's layout: with the letter as the
+    // layout prints it, forward on AZERTY was the key marked W, in the bottom row.
+    let layout = {
+        let thread = unsafe { wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(thread) }
+    };
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
         _ => {
+            let vk = nvrt_core::pad::letter_in_layout(vk, |scan| unsafe {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+                MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout)
+            });
             let down = (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
             if is_mouse_button(vk) { down || latched(vk) } else { down }
         }
@@ -500,9 +532,16 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
+        // The look keys over the mouse while one is held.
+        right_x: look(axes[7] - axes[6], m.stick[0]),
+        right_y: look(axes[9] - axes[8], m.stick[1]),
     })
+}
+
+/// The right stick from the look keys (`keys`, -1 to 1) and the mouse: the keys while one is
+/// held, the mouse otherwise.
+fn look(keys: f32, mouse: f32) -> f32 {
+    if keys != 0.0 { keys } else { mouse }
 }
 
 #[cfg(test)]
@@ -518,6 +557,10 @@ mod tests {
         assert_eq!(of(PadControl::LeftStickUp), Some(vec![b'W']));
         assert_eq!(of(PadControl::B), Some(vec![]));
         assert_eq!(of(PadControl::RightStickUp), None, "the mouse");
+        let b = parse("LookUp = I").unwrap();
+        let keys = bound_controls(&b);
+        assert_eq!(keys.iter().find(|(c, _)| *c == PadControl::RightStickUp).map(|(_, k)| k.clone()), Some(vec![b'I']));
+        assert_eq!(b.axes[9], [b'I']);
     }
     #[test]
     fn continuous_motion_and_release() {

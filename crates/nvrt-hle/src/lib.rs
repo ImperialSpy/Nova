@@ -57,12 +57,29 @@ pub use nvrt_gpu::dxr;
 /// DLSS and frame generation (`NVRT_DLSS`, `NVRT_FRAMEGEN`).
 #[cfg(windows)]
 pub use nvrt_gpu::streamline;
+#[cfg(windows)]
+pub use nvrt_gpu::pipeline::running_calls_at_crash;
+/// The PC's card, memory and monitor, and the F1 settings picked from them (`Nova rig`).
+#[cfg(windows)]
+pub use nvrt_gpu::rig;
+/// The F1 menu's rows, presets and settings file, for a launcher.
+#[cfg(windows)]
+pub use nvrt_gpu::settings;
 pub use nvrt_gpu::save_share;
+/// The logs for a report in one zip (`Nova zip-logs`).
+pub use nvrt_gpu::log_zip;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use nvrt_gpu::start_notice;
 #[cfg(windows)]
 pub use nvrt_gpu::reserve_upload_space;
+/// The build's graphics heap for `NVRT_HEAP_TWIN` (experimental, off by
+/// default; `xmem` and `nvrt-gpu`'s `heap_twin`).
+#[cfg(windows)]
+pub use nvrt_gpu::heap_twin_layout;
+/// `NVRT_CBV_ALIGN`'s level (0 without `NVRT_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub use nvrt_gpu::cbv_align_level;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use nvrt_gpu::replay;
 

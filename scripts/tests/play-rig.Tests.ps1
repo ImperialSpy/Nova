@@ -42,7 +42,7 @@ public static class Program {
             child.WaitForExit();
         }
         int pid = Process.GetCurrentProcess().Id;
-        string log = Path.Combine(home, "logs", "nova-play-20261128-000000-" + pid + ".log");
+        string log = Path.Combine(home, "logs", "Nova-play-20261128-000000-" + pid + ".log");
         using (StreamWriter w = new StreamWriter(log)) {
             w.WriteLine("# console=series-x build=release switches: NVRT_MENU_CONSOLE=series-x NVRT_MENU_RES=1440 NVRT_MENU_DLSS=quality NVRT_MENU_FRAMEGEN=2");
             DateTime t = new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc);
@@ -63,9 +63,9 @@ function Invoke-Launcher([string[]]$more) {
     return ($out -join "`n")
 }
 
-function New-Log([string]$name, [double[]]$ms, [string[]]$extra) {
+function New-Log([string]$name, [double[]]$ms, [string[]]$extra, [string]$switches = '') {
     $t = [datetime]'2026-11-28T12:00:00'
-    $lines = @('# console=series-x build=release switches: NVRT_MENU_CONSOLE=series-x NVRT_MENU_RES=1440 NVRT_MENU_DLSS=quality NVRT_MENU_FRAMEGEN=0')
+    $lines = @("# console=series-x build=release switches: NVRT_MENU_CONSOLE=series-x NVRT_MENU_RES=1440 NVRT_MENU_DLSS=quality NVRT_MENU_FRAMEGEN=0 $switches")
     for ($i = 0; $i -lt $ms.Count; $i++) {
         $lines += ('{0:yyyy-MM-ddTHH:mm:ss}.000000Z  INFO nvrt_gpu::frame_times: frame times: 30 frames, median {1} ms, p95 40.0, p99 45.0, longest 50.0' -f $t.AddSeconds($i), $ms[$i].ToString([Globalization.CultureInfo]::InvariantCulture))
     }
@@ -98,9 +98,28 @@ try {
         }
     }
 
+    Describe 'the card' {
+        It 'has its generation read from its name as the layer reads it (streamline::rtx_generation)' {
+            $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)
+            $rule = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-RtxGeneration' }, $true)
+            . ([scriptblock]::Create($rule.Extent.Text))
+            $cards = [ordered]@{
+                'NVIDIA GeForce RTX 2080 Ti' = 20; 'NVIDIA GeForce RTX 3070 Laptop GPU' = 30; 'NVIDIA GeForce RTX 4070 Ti' = 40
+                'NVIDIA GeForce RTX 5090 Laptop GPU' = 50; 'NVIDIA GeForce RTX(TM) 5080' = 50; "NVIDIA GeForce RTX$([char]0x2122) 3080" = 30
+                'Quadro RTX 3000' = 20; 'NVIDIA Quadro RTX 6000' = 20; 'NVIDIA RTX A2000 12GB' = 30; 'NVIDIA RTX A4500' = 30
+                'NVIDIA RTX 500 Ada Generation Laptop GPU' = 40; 'NVIDIA RTX 2000 Ada Generation' = 40; 'NVIDIA RTX 6000 Ada Generation' = 40
+                'NVIDIA RTX PRO 4000 Blackwell SFF Edition' = 50; 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition' = 50
+                'NVIDIA GeForce GTX 1080' = 0; 'AMD Radeon RX 9070 XT' = 0; '' = 0
+            }
+            $read = $cards.Keys | ForEach-Object { "$_ = $(Get-RtxGeneration $_)" }
+            $want = $cards.Keys | ForEach-Object { "$_ = $($cards[$_])" }
+            ($read -join '; ') | Should Be ($want -join '; ')
+        }
+    }
+
     Describe '-Summary' {
         It 'calls a run with out-of-memory errors and a crash record a crash' {
-            $log = New-Log 'nova-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN nvrt_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
+            $log = New-Log 'Nova-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN nvrt_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
             Set-Content (Join-Path $home_ 'data\7952987A\crashes.log') @('unix time 1795886387, process 4196', 'Nova: host GPU failure: out of memory') -Encoding ASCII
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it crashed'
@@ -109,11 +128,19 @@ try {
             $out | Should Match '1 s under 10 fps'
         }
         It 'leaves menus out and calls a run with its closing line closed' {
-            $log = New-Log 'nova-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO nvrt_hle::modules::lifecycle: title suspended; ending the title')
+            $log = New-Log 'Nova-play-20261128-120000-77.log' @(2.0, 2.0, 33.3, 33.3, 33.3) @('2026-11-28T12:00:09.0Z  INFO nvrt_hle::modules::lifecycle: title suspended; ending the title')
             $out = Invoke-Launcher @('-Summary', '-Log', $log)
             $out | Should Match 'it was closed'
             $out | Should Match 'of it 3 s in the game'
             $out | Should Match 'median 30\.0 fps'
+        }
+        It 'leaves out menus drawn at a frame cap (8.33 ms at 120 fps)' {
+            $log = New-Log 'Nova-play-20261128-120000-78.log' @(8.3, 8.4, 33.3, 33.3, 33.3) @() 'NVRT_FRAME_INTERVAL_US=8333'
+            (Invoke-Launcher @('-Summary', '-Log', $log)) | Should Match 'of it 3 s in the game'
+        }
+        It 'finds the newest run log without -Log' {
+            [void](New-Log 'Nova-play-20261128-120000-79.log' @(33.3, 33.3))
+            (Invoke-Launcher @('-Summary')) | Should Match 'Run: Nova-play-20261128-120000-79\.log'
         }
     }
 
@@ -129,6 +156,15 @@ try {
             New-Runs @((Row 'room=80' 30), (Row 'room=80' 30), (Row 'room=80' 30), (Row 'room=84' 30.5), (Row 'room=84' 30.5), (Row 'room=84' 30.5))
             (Invoke-Launcher @('-Compare')) | Should Match 'no clear winner'
         }
+        It 'reads numbers written with decimal commas (Windows set to a comma locale)' {
+            $rows = foreach ($v in 'cores=layer', 'cores=pcores') { foreach ($i in 1..3) {
+                $r = Row $v 0; $r.FpsMedian = $(if ($v -eq 'cores=layer') { '30,0' } else { '33,0' }); $r.FpsLow = '27,5'
+                $r.CommitStartGB = '33,5'; $r.MinCommitFreeGB = '12,5'; $r } }
+            New-Runs $rows
+            $out = Invoke-Launcher @('-Compare')
+            $out | Should Match 'cores=pcores vs cores=layer: \+10[.,]0 % median fps'
+            $out | Should Match 'took up to 21[.,]0 GB of commit'
+        }
         It 'asks for more runs below three a side' {
             New-Runs @((Row 'cores=layer' 30), (Row 'cores=pcores' 33))
             (Invoke-Launcher @('-Compare')) | Should Match 'not enough runs yet'
@@ -141,9 +177,9 @@ try {
             $out | Should Match '--set NVRT_LEAVE_OUT=aa,bb --set NVRT_AMBIENT=0'
         }
         It 'starts nothing' {
-            $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'nova-play-*.log').Count
+            $before = @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'Nova-play-*.log').Count
             [void](Invoke-Launcher @('-Check'))
-            @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'nova-play-*.log').Count | Should Be $before
+            @(Get-ChildItem (Join-Path $home_ 'logs') -Filter 'Nova-play-*.log').Count | Should Be $before
         }
     }
 
@@ -199,10 +235,21 @@ try {
         It 'records the run with its memory columns, keeping older rows' {
             New-Runs @((Row '' 29))
             $env:FAKE_PLAY_SECONDS = '12'
-            [void](Invoke-Launcher @('-Preload', 'no', '-Try', 'cores'))
+            $out = Invoke-Launcher @('-Preload', 'no', '-Try', 'cores')
             $rows = @(Import-Csv (Join-Path $home_ 'rig-runs.csv'))
             $rows.Count | Should Be 2
-            $rows[1].Variant | Should Match '^cores=(layer|pcores)$'
+            $hybrid = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ fast cores \(\d+ threads\) \+ \d+ slow cores \(\d+ threads\)\s*$'
+            $uniform = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ threads, all alike\s*$'
+            ($hybrid -xor $uniform) | Should Be $true
+            if ($hybrid) {
+                $rows[1].Variant | Should Be 'cores=layer'
+                $out | Should Match 'A/B test cores=layer this start'
+                $out | Should Not Match '-Try cores: this CPU has one kind of core'
+            } else {
+                $rows[1].Variant | Should Be ''
+                $out | Should Match '-Try cores: this CPU has one kind of core; nothing to compare'
+                $out | Should Not Match 'A/B test cores='
+            }
             $rows[1].GameSeconds | Should Be '90'
             $rows[1].CommitStartGB | Should Not BeNullOrEmpty
             $rows[1].PeakGameGB | Should Not BeNullOrEmpty

@@ -10,6 +10,8 @@
 //! - **Refinement B (Lane-Private Addresses)**: every writing/RMW cluster resolves to exclusive
 //!   per-thread slots across all active group dimensions (`base + linear(tid) + off`) with
 //!   proper alignment and non-overlapping footprints across clusters.
+//! - An isolated, non-returning integer LDS add in a branch with a whole-group join. The
+//!   additions commute, and the join publishes the sum to all lanes.
 //!   Pure write-only regions also require Refinement A or B by default; the legacy write-only
 //!   shortcut stays behind the opt-in 32-lane `NVRT_LDS_WRITE_ONLY_OK=1` switch.
 
@@ -221,7 +223,20 @@ pub(super) fn meetings(
     cs: ComputeIo,
     all: &[bool],
 ) -> Option<Vec<(bool, bool)>> {
-    analyze(p, st, io, res, cs, all, &HashSet::new()).ok()
+    analyze(p, st, io, res, cs, all, Scheduling::for_test(&HashSet::new())).ok()
+}
+
+pub(super) struct Scheduling<'a> {
+    pub unordered: &'a HashSet<(usize, usize)>,
+    /// The emitter keeps the original control-flow blocks and models the full console wave.
+    pub allow_isolated_add: bool,
+}
+
+#[cfg(test)]
+impl<'a> Scheduling<'a> {
+    fn for_test(unordered: &'a HashSet<(usize, usize)>) -> Self {
+        Self { unordered, allow_isolated_add: true }
+    }
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -234,7 +249,7 @@ pub(super) fn analyze(
     res: &Resources,
     cs: ComputeIo,
     all: &[bool],
-    unordered: &HashSet<(usize, usize)>,
+    schedule: Scheduling<'_>,
 ) -> Result<Vec<(bool, bool)>, Refusal> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -314,7 +329,7 @@ pub(super) fn analyze(
             if !matches!(inst.fields, Fields::Ds { .. }) {
                 continue;
             }
-            if unordered.contains(&(b, k)) {
+            if schedule.unordered.contains(&(b, k)) {
                 continue; // (no meeting: [`super::lower::LdsOrder`])
             }
             ctx.use_lanes
@@ -417,7 +432,9 @@ pub(super) fn analyze(
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
             let safe = disjoint_ok
                 || region_lane_private(&region_accesses[r], cs.threads)
-                || region_strided_private(&region_accesses[r], cs.threads);
+                || region_strided_private(&region_accesses[r], cs.threads)
+                || (schedule.allow_isolated_add && !has_plain_read[r]
+                    && isolated_atomic_add(p, st, cs, all, r, &region_accesses[r]));
             if !safe {
                 if !has_plain_read[r]
                     && (write_only_ok || known_retry && !has_provable_shared_waw(&region_accesses[r]))
@@ -472,6 +489,61 @@ pub(super) fn analyze(
         }
     }
     Ok(meet)
+}
+
+/// A single conditional add to an aligned LDS counter in one console wave. Its return value
+/// cannot affect any lane, and adding modulo 2^32 gives the same sum in either host-wave order.
+/// The uniform entry and join let `analyze` place a whole-group meeting on each side.
+fn isolated_atomic_add(
+    p: &Program,
+    st: &Structured,
+    cs: ComputeIo,
+    all: &[bool],
+    block: usize,
+    accesses: &[Access],
+) -> bool {
+    if super::lower::host_max_wave() != 32 || super::group_sync() == 0
+        || cs.threads.iter().try_fold(1u32, |size, &axis| size.checked_mul(axis)) != Some(64)
+    {
+        return false;
+    }
+    let [access] = accesses else { return false };
+    let Some(addr) = &access.expr else { return false };
+    if access.kind != Kind::Rmw || access.width != 4 || !addr.uniforms.is_empty()
+        || addr.tid != [0; 3] || addr.console_lane != 0 || !addr.off.is_multiple_of(4)
+        || addr.off + access.width > u64::from(cs.lds_bytes())
+    {
+        return false;
+    }
+    // Include LDS operations omitted by the ordinary hazard scan. The add must be the only
+    // LDS access in this branch, even if another access has its own ordering proof.
+    let mut lds = p.blocks[block].insts.iter().filter(|inst| match inst.fields {
+        Fields::Ds { .. } => !matches!(classify_ds(inst), DsClass::Skip),
+        Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => lds,
+        _ => false,
+    });
+    let Some(add) = lds.next() else { return false };
+    if add.name() != "ds_add_u32"
+        || !matches!(add.fields, Fields::Ds { dst: None, gds: false, .. })
+        || lds.next().is_some()
+    {
+        return false;
+    }
+    let LaneExit::Jump(join) = st.exits[block] else { return false };
+    if !all[join] {
+        return false;
+    }
+    let mut incoming = st.exits.iter().enumerate().filter(|(_, exit)| match exit {
+        LaneExit::Jump(target) => *target == block,
+        LaneExit::Branch { taken, not_taken, .. } => *taken == block || *not_taken == block,
+        _ => false,
+    });
+    let Some((entry, LaneExit::Branch { taken, not_taken, .. })) = incoming.next() else {
+        return false;
+    };
+    all[entry] && incoming.next().is_none()
+        && ((*taken == block && *not_taken == join) || (*not_taken == block && *taken == join))
+        && !super::lower::may_return_at_loop_limit(p, st)
 }
 
 fn record_kind(
@@ -2531,7 +2603,7 @@ mod tests {
         let StageIo::Cs(cs) = native.io else {
             unreachable!();
         };
-        super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new())
+        super::analyze(&p, &st, &io, &res, cs, &all, super::Scheduling::for_test(&HashSet::new()))
     }
 
     fn with_write_only_ok<T>(host_wave: u32, enabled: bool, f: impl FnOnce() -> T) -> T {
@@ -2556,7 +2628,7 @@ mod tests {
         let group = cs.threads.iter().product::<u32>();
         let refusal = all
             .as_ref()
-            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a, &HashSet::new()).err());
+            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a, super::Scheduling::for_test(&HashSet::new())).err());
         lower::wave64_why_reasons(&p, &st, group, cs.lds_bytes() > 0, all.is_none(), refusal)
     }
 
@@ -2829,8 +2901,22 @@ mod tests {
         // Non-returning atomic ds_add_u32 + ds_write_b32 at shared address -> RMW -> MUST refuse.
         let mut shared_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
         shared_add.extend(ds_add_u32(2, 3, 0));
+        shared_add.extend(ds_write_b32(2, 3, 0));
         shared_add.extend(store_uav(3));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&shared_add), [64, 1, 1], 1), 64);
+
+        // A shared add still needs an aligned dword inside the declared LDS allocation.
+        for offset in [1, 512] {
+            let mut add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+            add.extend(ds_add_u32(2, 3, offset));
+            let body = if_v0_lt_s0(&add);
+            with_write_only_ok(32, false, || {
+                assert_eq!(
+                    run_analyze(&body, [64, 1, 1], 1),
+                    Err(super::Refusal::AtomicWithoutPlainRead)
+                );
+            });
+        }
 
         // ds_cmpst_rtn_b32 at shared address 0 -> MUST refuse.
         let mut shared_cmp = vec![v_mov_k(2, 0), v_mov_k(3, 1), v_mov_k(4, 2)];
@@ -2843,6 +2929,54 @@ mod tests {
         priv_rtn.extend(ds_add_rtn_u32(4, 2, 3, 0));
         priv_rtn.extend(store_uav(4));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&priv_rtn), [64, 1, 1], 1), 32);
+    }
+
+    #[test]
+    fn shared_atomic_add_stays_wave64_when_the_other_path_reads_lds() {
+        let mut add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        add.extend(ds_add_u32(2, 3, 0));
+        let mut sibling = vec![0xBEFE_040C, v_mov_k(2, 0)]; // restore EXEC on this path
+        sibling.extend(ds_read_b32(4, 2, 0));
+        sibling.extend(store_uav(4));
+
+        let mut body = vec![
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0000 | (add.len() as u32 + 1), // s_cbranch_execz to the reader
+        ];
+        body.extend(add);
+        body.push(0xBF82_0000 | sibling.len() as u32); // s_branch past the reader
+        body.extend(sibling);
+        body.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+
+        with_write_only_ok(32, false, || {
+            assert_eq!(run_analyze(&body, [64, 1, 1], 1), Err(super::Refusal::AtomicWithoutPlainRead));
+            assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 64);
+        });
+    }
+
+    #[test]
+    fn shared_atomic_add_stays_wave64_after_a_loop_that_can_return() {
+        let mut body = vec![
+            0x7E0C_0300, // v_mov_b32 v6, v0
+            0x7D88_0C01, // v_cmp_gt_u32 vcc, s1, v6
+            0xBF86_0002, // s_cbranch_vccz past the loop
+            v_add_nc_sv(6, 129, 6),
+            0xBF82_FFFC, // s_branch back to the cmp, can return at the loop cap
+        ];
+        let mut add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        add.extend(ds_add_u32(2, 3, 0));
+        add.extend(store_uav(6));
+        body.extend(if_v0_lt_s0(&add));
+        let native = make_cs(&body, [64, 1, 1], 1, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        assert!(lower::may_return_at_loop_limit(&p, &st));
+
+        with_write_only_ok(32, false, || {
+            assert_eq!(run_analyze(&body, [64, 1, 1], 1), Err(super::Refusal::AtomicWithoutPlainRead));
+            assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 64);
+        });
     }
 
     #[test]
@@ -3335,10 +3469,9 @@ mod tests {
 
     #[test]
     fn write_only_ok_flag_handles_atomics_without_plain_read_and_four_kernels() {
-        // 1. Shared-address LDS atomic with NO plain ds_read* in the `!all` region:
-        //    default refuses (64); opt-in NVRT_LDS_WRITE_ONLY_OK=1 on 32-lane host accepts (32);
-        //    non-32-lane host keeps refusing even with the opt-in flag set.
-        let mut shared_add = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        // 1. A shared LDS atomic with an unknown address or an observable return value
+        //    still needs the opt-in before it can lower on a 32-lane host.
+        let mut shared_add = vec![v_mov_s(2, 1), v_mov_k(3, 1)]; // s1 is an unknown byte address
         shared_add.extend(ds_add_u32(2, 3, 0));
         shared_add.extend(store_uav(3));
         let shared_add = if_v0_lt_s0(&shared_add);
@@ -3507,8 +3640,8 @@ mod tests {
 
         // (b) Shared atomic with no plain ds_read* -> atomic-without-plain-read, NOT read+write.
         let mut shared_atomic = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
-        shared_atomic.extend(ds_add_u32(2, 3, 0));
-        shared_atomic.extend(store_uav(3));
+        shared_atomic.extend(ds_add_rtn_u32(4, 2, 3, 0));
+        shared_atomic.extend(store_uav(4));
         let atomic_why = wave_why_reasons(&if_v0_lt_s0(&shared_atomic), [64, 1, 1], 1);
         assert!(atomic_why.contains(&"an LDS atomic with no plain LDS read in one lane-branch region"));
         assert!(!atomic_why.contains(&"an LDS read and write in one lane-branch region"));
@@ -3681,7 +3814,7 @@ mod tests {
         let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
 
         assert_eq!(
-            super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new()),
+            super::analyze(&p, &st, &io, &res, cs, &all, super::Scheduling::for_test(&HashSet::new())),
             Err(super::Refusal::ReadWriteOverlap)
         );
 
@@ -3696,7 +3829,7 @@ mod tests {
                 }
             }
         }
-        let meet = super::analyze(&p, &st, &io, &res, cs, &all, &unordered)
+        let meet = super::analyze(&p, &st, &io, &res, cs, &all, super::Scheduling::for_test(&unordered))
             .expect("unordered accesses should not refuse or force meetings");
         assert!(meet.iter().all(|&(a, b)| !a && !b));
     }

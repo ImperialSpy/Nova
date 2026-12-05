@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod noneutral;
 #[cfg(any(windows, test))]
 mod slots;
 
@@ -20,6 +22,32 @@ thread_local! {
     /// (`crate::draw::State::heap_textures`): its waits for the locks below
     /// are counted apart from other threads' ([`LOCK_WAITS`]).
     pub(crate) static IN_TEXTURE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while this thread makes a host descriptor of a slot
+    /// ([`Describing`]): a host copy asked for then is no use of it.
+    static DESCRIBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread asks for host copies to make slots, not to use them:
+/// the texture pass, or the making of a host descriptor. Texture residency
+/// mode 2 (`NVRT_TEX_RESIDENCY=2`) counts a host copy as asked for by a
+/// list only when it is not ([`crate::resource`]'s `Hosted::asked`).
+pub(crate) fn describing() -> bool {
+    IN_TEXTURE_PASS.get() || DESCRIBING.get()
+}
+
+/// [`describing`] for as long as it lives.
+pub(crate) struct Describing(bool);
+
+impl Describing {
+    pub(crate) fn enter() -> Describing {
+        Describing(DESCRIBING.replace(true))
+    }
+}
+
+impl Drop for Describing {
+    fn drop(&mut self) {
+        DESCRIBING.set(self.0);
+    }
 }
 
 /// Nanoseconds threads waited for a lock another thread held, since the
@@ -690,13 +718,8 @@ pub(crate) fn sync_heaps() {
             let began = std::time::Instant::now();
             let taken = written.take(start as usize, end as usize);
             spent[0] += since(began);
-            for (range_from, range_end) in taken {
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                    page += crate::watch::PAGE;
-                }
-            }
+            // Whole records, each in one part only (foxhound #504).
+            parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         }
         // The hooks' runs are short: more of them a job.
         let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
@@ -718,10 +741,18 @@ pub(crate) fn sync_heaps() {
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
+                if slots.is_empty() {
+                    continue;
+                }
+                // The parts are whole records (`sync_record_parts`, the hooks'
+                // runs): the first record starts the part, and a record across
+                // a watch-page boundary is a part of its own. (Before, a record
+                // that straddled a page's start was left to the page holding its
+                // first byte, which was skipped when only the second page was
+                // written: foxhound #504.)
+                let first = slots.start;
+                let lead = from;
+                let to = (start + slots.end * step) as usize;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
@@ -969,6 +1000,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::heap_hooks::line(frames);
+    host::viewstart::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -1026,6 +1058,38 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// failed read of one page cannot hide the records of its neighbour.
+/// Ported from foxhound #504 (GPL-3.0).
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet: written ranges may overlap.
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -1232,6 +1296,13 @@ impl Drop for Heap {
             heaps.retain(|&(_, _, h)| h != at);
         }
         crate::heap_hooks::let_go(self.start);
+        // The page map: a placed heap's memory is the title's again.
+        if self.memory.is_none()
+            && crate::pagemap::on()
+            && let Some(step) = increment(self.desc.kind)
+        {
+            crate::pagemap::undeclare(self.start, u64::from(step) * u64::from(self.desc.count.max(1)));
+        }
         if let Some(Some(host)) = self.host.get() {
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
         }
@@ -2079,6 +2150,7 @@ fn wait_for(resource: usize, handle: u64) {
     }
     if many || now {
         // Makes it, and notes it made.
+        let _describing = Describing::enter();
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
@@ -2217,6 +2289,312 @@ pub(crate) fn evictable_slots(
         blocked.len() as u64,
         cold,
     )
+}
+
+/// How the slots of one host texture were used, for demotion
+/// (`crate::resource`'s `demote`, `NVRT_DEMOTE=1`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct SlotUse {
+    /// Slots that show it.
+    pub(crate) slots: u32,
+    /// A draw's table showed one of them after the cutoff, or a shader
+    /// marked one picked by index (`crate::sampled`).
+    pub(crate) used: bool,
+    /// One of them is picked by index and no marks say whether a shader
+    /// read it, or is no title slot (a dynamic one, a sampler heap's):
+    /// whether it was used is not known.
+    pub(crate) unknown: bool,
+}
+
+#[cfg(windows)]
+impl SlotUse {
+    /// What one slot's look adds: whether a table showed it after the
+    /// cutoff (`lately`), whether it is a title slot a draw's table shows
+    /// (`tabled`) or one shaders pick by index (`indexed`), and for such
+    /// one what the marks say (`sampled`: `None` without them).
+    pub(crate) fn add(&mut self, lately: bool, tabled: bool, indexed: bool, sampled: Option<bool>) {
+        self.slots += 1;
+        self.used |= lately;
+        if tabled {
+            return;
+        }
+        match (indexed, sampled) {
+            (true, Some(true)) => self.used = true,
+            (true, Some(false)) => {}
+            _ => self.unknown = true,
+        }
+    }
+
+    /// Shown by slots, none of them used since the cutoff, as far as is known.
+    pub(crate) fn idle(&self) -> bool {
+        self.slots > 0 && !self.used && !self.unknown
+    }
+}
+
+/// For demotion (`crate::resource`, `NVRT_DEMOTE=1`): how the slots that
+/// show the host textures `raws` (raw pointers) were used after frame
+/// `cutoff`, by raw pointer. A texture no slot shows is not in it. Only
+/// looks: nothing is changed, and the slots keep what they show.
+#[cfg(windows)]
+pub(crate) fn slot_use(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, SlotUse> {
+    let mut out: std::collections::HashMap<usize, SlotUse> = std::collections::HashMap::new();
+    if raws.is_empty() {
+        return out;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (index, raw, _, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
+            let sampled = if indexed { crate::sampled::sampled_since(index, cutoff) } else { None };
+            out.entry(raw).or_default().add(lately, ok, indexed, sampled);
+        }
+    }
+    out
+}
+
+/// A slot that shows a host texture, as texture residency remembers it
+/// (`crate::resource`'s `texres`, `NVRT_TEX_RESIDENCY=1`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchSlot {
+    pub(crate) heap: usize,
+    pub(crate) heap_id: u64,
+    pub(crate) index: u32,
+}
+
+/// When the slots that show one host texture were last used, for texture
+/// residency. A slot counts as used in a frame only when a draw's table
+/// showed it then (the table binds it directly) or a shader marked it then
+/// (`crate::sampled`: it sampled the texture through it); a slot that only
+/// points at the texture does not.
+#[cfg(windows)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastUse {
+    /// Slots that show it.
+    pub(crate) slots: u32,
+    /// One of them is no title slot of a view heap (a list's dynamic slot,
+    /// a sampler heap's), or the marks cannot say for it: its use is not
+    /// known, and the texture is never evicted.
+    pub(crate) unknown: bool,
+    /// The last frame in which one of them was used (0: none known), as
+    /// mode 1 counts use: marked, or shown by a table read or not.
+    pub(crate) last: u64,
+    /// The title slots, to look at again cheaply while it is evicted.
+    pub(crate) watch: Vec<WatchSlot>,
+    /// Apart, for mode 2 (`NVRT_TEX_RESIDENCY=2`) and the report: the
+    /// last frame a shader marked one of them, a draw read one through its
+    /// table (the shader names the entry), and a table merely spanned one
+    /// (0: never).
+    pub(crate) marked: u64,
+    pub(crate) table_read: u64,
+    pub(crate) table_spanned: u64,
+}
+
+#[cfg(windows)]
+impl LastUse {
+    /// What one slot adds: whether it is a title slot of a view heap, the
+    /// frame a draw's table last showed it (`None`: never), and what the
+    /// marks say (`None`: they cannot say; `Some(None)`: never marked).
+    #[cfg(test)]
+    pub(crate) fn add(&mut self, title: bool, tabled: Option<u64>, marked: Option<Option<u64>>) {
+        self.add_read(title, tabled, None, marked);
+    }
+
+    /// [`LastUse::add`], with the frame a draw last read the slot through
+    /// its table (`table_read`, `None`: never or not kept) apart from the
+    /// frame a table last showed it at all (`tabled`).
+    pub(crate) fn add_read(&mut self, title: bool, tabled: Option<u64>, table_read: Option<u64>, marked: Option<Option<u64>>) {
+        self.slots += 1;
+        if !title {
+            self.unknown = true;
+            return;
+        }
+        if let Some(frame) = tabled {
+            self.last = self.last.max(frame);
+            self.table_spanned = self.table_spanned.max(frame);
+        }
+        if let Some(frame) = table_read {
+            self.table_read = self.table_read.max(frame);
+        }
+        match marked {
+            None => self.unknown = true,
+            Some(Some(frame)) => {
+                self.last = self.last.max(frame);
+                self.marked = self.marked.max(frame);
+            }
+            Some(None) => {}
+        }
+    }
+
+    /// The last use as mode 2 counts it: a shader marked a slot, or a draw
+    /// read one through its table; a table that only spans it is no use.
+    pub(crate) fn sampled(&self) -> u64 {
+        self.marked.max(self.table_read)
+    }
+}
+
+/// The frame a table stamp ([`host::HostHeap::slots_stamped`]: the frame
+/// plus one in 31 bits; 0 never) is of, seen from frame `frame`.
+#[cfg(windows)]
+pub(crate) fn tabled_frame(stamp: u32, frame: u64) -> Option<u64> {
+    const MASK: u32 = 0x7fff_ffff;
+    let stamp = stamp & MASK;
+    if stamp == 0 {
+        return None;
+    }
+    let now = (frame as u32).wrapping_add(1) & MASK;
+    let age = now.wrapping_sub(stamp) & MASK;
+    Some(frame.saturating_sub(u64::from(age)))
+}
+
+/// For texture residency: when the slots that show the host textures `raws`
+/// were last used ([`LastUse`]), by raw pointer, seen from frame `frame`.
+/// The marks speak for a slot only once a readback of them completed in
+/// frame `marks_from` or later. A texture no slot shows is not in it. Only
+/// looks.
+#[cfg(windows)]
+pub(crate) fn last_use(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    marks_from: u64,
+) -> std::collections::HashMap<usize, LastUse> {
+    let mut out: std::collections::HashMap<usize, LastUse> = std::collections::HashMap::new();
+    if raws.is_empty() {
+        return out;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        let heap_id = host.id();
+        for (index, raw, title, stamp, read) in host.slots_stamped(raws) {
+            let marked = crate::sampled::last_marked(index, marks_from);
+            let entry = out.entry(raw).or_default();
+            entry.add_read(title, tabled_frame(stamp, frame), tabled_frame(read, frame), marked);
+            if title {
+                entry.watch.push(WatchSlot { heap: at, heap_id, index });
+            }
+        }
+    }
+    out
+}
+
+/// For texture residency: of the slots `watch`, those that still show one
+/// of the host textures `raws`: the latest frame after `since` in which
+/// one of them was used (as [`LastUse`] counts use), with the raw pointer
+/// that slot showed then; `None`: none used since.
+#[cfg(windows)]
+pub(crate) fn watched_use(watch: &[WatchSlot], raws: &[usize], since: u64, frame: u64) -> Option<(u64, usize)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: Option<(u64, usize)> = None;
+    for slot in watch {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.id() != slot.heap_id {
+            continue;
+        }
+        let (Some(raw), stamp, read) = host.slot_stamped(slot.index) else {
+            continue;
+        };
+        if !raws.contains(&raw) {
+            continue;
+        }
+        // (Mode 2: a table that only spans the slot is no use of it.)
+        let stamp = if crate::resource::tex_residency_two() { read } else { stamp };
+        let tabled = tabled_frame(stamp, frame).unwrap_or(0);
+        let marked = crate::sampled::last_marked(slot.index, 0).flatten().unwrap_or(0);
+        let used = tabled.max(marked);
+        if used > since && best.is_none_or(|(f, _)| used > f) {
+            best = Some((used, raw));
+        }
+    }
+    best
+}
+
+/// For texture residency mode 3: whether one of the slots `watch` shows the
+/// host texture `raw` now (a texture back from its tiny copy is whole on
+/// screen once a slot of it shows its whole copy). Only looks.
+#[cfg(windows)]
+pub(crate) fn watched_shows(watch: &[WatchSlot], raw: usize) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    watch.iter().any(|slot| {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            return false;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = (unsafe { &*(slot.heap as *const Heap) }).host.get() else {
+            return false;
+        };
+        host.id() == slot.heap_id && host.slot_stamped(slot.index).0 == Some(raw)
+    })
+}
+
+/// For texture residency mode 2: whether a slot within `radius` of one of
+/// `watch` (in the same heap, not one of them) was used after frame `since`:
+/// marked by a shader, or read by a draw through its table. The title lays
+/// a material's textures, and a table's, side by side in its heap: one of
+/// them sampled says the others are about to be. Only looks.
+#[cfg(windows)]
+pub(crate) fn neighbours_used(watch: &[WatchSlot], radius: u32, since: u64, frame: u64) -> bool {
+    if watch.is_empty() || radius == 0 {
+        return false;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for slot in watch {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.id() != slot.heap_id {
+            continue;
+        }
+        let from = slot.index.saturating_sub(radius);
+        let to = slot.index.saturating_add(radius).min(host.count().saturating_sub(1));
+        for index in from..=to {
+            if index == slot.index || watch.iter().any(|w| w.heap == slot.heap && w.index == index) {
+                continue;
+            }
+            let marked = crate::sampled::last_marked(index, 0).flatten().unwrap_or(0);
+            let read = tabled_frame(host.table_read_stamp(index), frame).unwrap_or(0);
+            if marked.max(read) > since {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// For texture residency: every view heap runs a texture pass before the
+/// next draw that picks from it ([`host::HostHeap::hurry_residency`]).
+#[cfg(windows)]
+pub(crate) fn hurry_residency() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.hurry_residency();
+        }
+    }
 }
 
 /// For slot eviction aside (`crate::resource`, `NVRT_SLOT_EVICT_ASIDE`):
@@ -3027,12 +3405,12 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         written: (placed && visible)
             .then(|| {
-                // The pool (part 3, in the heap's twin, `crate::twin`):
-                // rewritten every frame, its tables read by the draws that
-                // bind them; the heap's records are its parts 1-2, the
-                // persistent views.
+                // Its part in the graphics heap's twin (`crate::heap_twin`),
+                // the pool rewritten every frame, is brought up to date by
+                // the twin: the heap's records are of the part before it
+                // (all of it without the twin).
                 let end = start + size;
-                let lo = crate::twin::start_of(end - 1).map_or(end, |twin| twin.max(start));
+                let lo = crate::heap_twin::start_of(end - 1).map_or(end, |twin| twin.max(start));
                 crate::watch::track(start as usize, (lo - start) as usize, true)
             })
             .flatten(),
@@ -3050,6 +3428,10 @@ pub(crate) extern "system" fn create_heap(
     }
     #[cfg(not(windows))]
     let _ = visible;
+    // The page map: the title's own memory the heap's descriptors are in.
+    if placed && crate::pagemap::on() {
+        crate::pagemap::declare(placement.address, size, crate::pagemap::HEAP);
+    }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
@@ -3294,6 +3676,47 @@ mod tests {
         );
     }
 
+    /// Written ranges become parts of whole records, each record touched in
+    /// exactly one part, none across a watch page unless it is one record
+    /// (foxhound #504).
+    #[cfg(windows)]
+    #[test]
+    fn dirty_parts_cover_only_touched_records_once() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            for offset in [0usize, 1, 8, step - 1] {
+                let start = page - offset;
+                let count = page / step + 3;
+                let end = start + count * step;
+                let dirty = vec![
+                    (end - 1, end + 1),
+                    (start + 1, start + 2),
+                    (start + 5, start + 8),
+                    (2 * page - 1, 2 * page + 1),
+                ];
+                let expected: Vec<_> = (0..count)
+                    .filter(|i| dirty.iter().any(|&(a, b)| a < start + (i + 1) * step && start + i * step < b))
+                    .collect();
+                let mut seen = Vec::new();
+                for (a, b) in sync_record_parts(dirty, start, step as u64, count as u32) {
+                    assert_eq!(((a - start) % step, (b - start) % step), (0, 0));
+                    assert!(a / page == (b - 1) / page || b - a == step);
+                    seen.extend((a - start) / step..(b - start) / step);
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+        // A write limited to the first byte of the second page: only the
+        // record that crosses into it, once.
+        for step in [16usize, 32] {
+            let start = page - 8;
+            assert_eq!(
+                sync_record_parts(vec![(page, page + 1)], start, step as u64, 4),
+                vec![(start, start + step)]
+            );
+        }
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
@@ -3325,7 +3748,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn records_copied_as_bytes_are_made_at_the_next_sync() {
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -3366,6 +3789,49 @@ mod tests {
             assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A sampler written as bytes across a watch-page boundary (eight bytes
+    /// each side) is mirrored at the next sync, and its neighbour is not
+    /// (foxhound #504: before, the record was left to the unwritten first
+    /// page and never made). It needs a host GPU; without one it says it was
+    /// skipped.
+    #[cfg(windows)]
+    #[test]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two pages just allocated.
+        let at = unsafe { memory.cast::<u8>().add(page - 8) };
+        let desc = HeapDesc { kind: SAMPLERS, count: 2, flags: SHADER_VISIBLE, nodes: 1 };
+        let placement = Placement { address: at as u64, size: 32 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut source = [0u64; 2];
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+            // SAFETY: the heap's slot 0 and the source both hold 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+            assert!(!host.made(0));
+            sync_heaps();
+            assert_eq!((host.made(0), host.made(1)), (true, false));
+        } else {
+            // Without a host GPU the heap has no host side to mirror into, and the test has
+            // checked nothing (shown with `-- --nocapture`).
+            eprintln!("skipped: no hardware heap here");
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

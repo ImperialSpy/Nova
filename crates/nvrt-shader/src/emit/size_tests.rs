@@ -195,7 +195,9 @@ fn guest_address_from_a_computed_heap_slot() {
     assert!(build(&two_offsets(4), (4, 0)).is_err());
     let one_term = build(&program(5, 0xffff, &[]), (4, 0)).expect("address read translates");
     let two_terms = build(&two_offsets(5), (4, 0)).expect("two aligned offsets translate");
-    assert_eq!(one_term.root_srvs, [super::SLOT_VIEW_ADDRESSES]);
+    let address_views: Vec<_> = one_term.root_srvs.iter().copied()
+        .filter(|&slot| slot != super::SLOT_TABLE_STRIDES).collect();
+    assert_eq!(address_views, [super::SLOT_VIEW_ADDRESSES]);
     assert_eq!(two_terms.root_srvs, one_term.root_srvs);
     let addresses = [0x0000_0123_8910_ab00u64, 0x0000_0034_abcd_ef00, 0x0000_0056_7812_3400];
     let table: Vec<u32> = [3, addresses[0], addresses[1], addresses[2], 0]

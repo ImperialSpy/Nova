@@ -1,21 +1,23 @@
-//! The title's constant buffers in its transient pool at 256 bytes
-//! (`NVRT_CBV_ALIGN=1`, off by default; build b99f876b only).
+//! The title's constant buffers placed at 256 bytes (`NVRT_CBV_ALIGN`,
+//! experimental, off by default; only with `NVRT_HEAP_TWIN=1`).
 //!
-//! The console places constant buffers at 16 bytes
-//! (`D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT` is 16 in the GDK's
-//! `d3d12_xs.h`, 256 on the PC), and the title asks its pool for 16: each
-//! of its routines that put a draw's constants in the pool and bind them to
-//! a slot (FUN_1400378c0 copies them, FUN_14248d6d0 has a callback write
-//! them, FUN_144d9f510 copies them) calls the pool's allocator
-//! (FUN_144d9f3e0 -> FUN_144d9d9a0, a bump down a 128 KiB page, aligned to
-//! what it is asked from the pool's base, which is 64 KiB aligned) after
-//! `mov r8d, 10h`. A view of a constant buffer at 16 bytes cannot be a host
-//! view of the same memory, so every draw's table that holds one is made
-//! afresh with the constants copied to aligned upload memory (2026-11-30
-//! census: 12,749 of 13,525 tables made afresh a frame held one, 17,589
-//! fills). Here the three `mov r8d, 10h` become `mov r8d, 100h`: the same
-//! instruction, so nothing else of the title's code moves. A buffer then
-//! takes up to 240 bytes more of its page.
+//! The console places constant buffers at 16 bytes, the PC at 256. A view of
+//! a constant buffer at 16 bytes cannot be a host view of the same memory, so
+//! every draw's table that holds one is made afresh with its constants copied
+//! to aligned upload memory: by the change's author's count (RTX 5080 /
+//! i9-13900K), 12,749 of 13,525 tables made afresh a frame held one. Here the
+//! places in the title's code that give its allocators their alignment are
+//! changed before any of its code runs, so that its constant buffers start on
+//! 256 bytes, and `nvrt-gpu` binds those in the graphics heap's twin where
+//! the title wrote them (`heap_twin`). A buffer then takes up to 240 bytes
+//! more of its pool.
+//!
+//! The places, the bytes expected there and what they become are the known
+//! build's (`nvrt-game`'s `CbvAlign`): this module only checks and writes.
+//! Level 1 changes the pool's places one by one (each where its bytes are as
+//! expected); level 2 also the per-view constant block, and the material
+//! constant heap's unit (three shift counts in place and two round-ups that
+//! go through code of ours, all or none).
 
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
@@ -23,64 +25,76 @@ use windows_sys::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
-const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
-/// Where the alignment is given (image RVAs): `mov r8d, 10h`. The graphics
-/// contexts' three routines, then the compute contexts' twins, which put
-/// their constants in the compute pool (FUN_144e32420): FUN_14004c100
-/// (copied), FUN_14248d780 (callback), FUN_144eeccb0.
-const SITES: [usize; 6] = [0x378dd, 0x248d6ed, 0x4d9f530, 0x4c11d, 0x248d79d, 0x4eeccd0];
-const EXPECT: [u8; 6] = [0x41, 0xb8, 0x10, 0, 0, 0];
-
-/// `NVRT_CBV_ALIGN`: 0 nothing; 1 the pool's constant buffers; 2 (the
-/// default since 2026-12-01, with the heap's twin) those and the materials'
-/// constant heap.
-pub fn level() -> u32 {
-    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("NVRT_CBV_ALIGN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+/// At `rva`, the bytes `expect` become `write` (as long).
+#[derive(Clone, Copy, Debug)]
+pub struct Swap<'a> {
+    pub name: &'a str,
+    pub rva: usize,
+    pub expect: &'a [u8],
+    pub write: &'a [u8],
 }
 
-/// Whether the title's constant buffers are placed at 256 bytes (any level).
-pub fn on() -> bool {
-    level() > 0
+/// At `rva`, the bytes `expect` (5 or more) become a jump to `body` in code
+/// of ours, which jumps back after them.
+#[derive(Clone, Copy, Debug)]
+pub struct Detour<'a> {
+    pub name: &'a str,
+    pub rva: usize,
+    pub expect: &'a [u8],
+    pub body: &'a [u8],
 }
 
-/// The materials' constant heap (`NVRT_CBV_ALIGN=2`): the title keeps
-/// the constant buffers of its materials in a heap of its own (18 MB in part
-/// 4 of its graphics heap, after the per-frame arenas): a bitmap of 16-byte
-/// units, one bit each (FUN_145acf100 sets it up, FUN_1400f9f00 takes a run
-/// next-fit, FUN_144fb0330 gives one back; 4,733 views a frame, 265 bytes
-/// each on average, 28 % of it in use at the start of the game). Made
-/// units of 256 bytes: the heap's units counted with `>> 8`, a unit's address
-/// `<< 8`, and a size rounded up to 256 where it was to 16. Five places:
-/// three shifts whose count changes in place, and two `add r, 0Fh; shr r, 4`
-/// (8 bytes; 0xFF does not fit the add's signed byte) that jump to code of
-/// ours doing `add r, 0FFh; shr r, 8` and back.
-mod heap {
-    /// (RVA, the instruction, the same with a count of 8).
-    pub(super) const SHIFTS: [(usize, [u8; 4], [u8; 4]); 3] = [
-        // FUN_145acf100: shr rdx, 4 (the units, from the bytes)
-        (0x5acf120, [0x48, 0xc1, 0xea, 0x04], [0x48, 0xc1, 0xea, 0x08]),
-        // FUN_1400f9f00: shl rax, 4 (a unit's address)
-        (0xfa08f, [0x48, 0xc1, 0xe0, 0x04], [0x48, 0xc1, 0xe0, 0x08]),
-        // FUN_144fb0330: shr rax, 4 (the first unit given back)
-        (0x4fb0356, [0x48, 0xc1, 0xe8, 0x04], [0x48, 0xc1, 0xe8, 0x08]),
-    ];
-    /// (RVA, `add r, 0Fh; shr r, 4`, its replacement in our code).
-    pub(super) const ROUNDS: [(usize, [u8; 8], [u8; 11]); 2] = [
-        // FUN_1400f9f00: the units asked for (rdx)
-        (
-            0xf9f11,
-            [0x48, 0x83, 0xc2, 0x0f, 0x48, 0xc1, 0xea, 0x04],
-            [0x48, 0x81, 0xc2, 0xff, 0, 0, 0, 0x48, 0xc1, 0xea, 0x08],
-        ),
-        // FUN_144fb0330: the units given back (r8)
-        (
-            0x4fb033b,
-            [0x49, 0x83, 0xc0, 0x0f, 0x49, 0xc1, 0xe8, 0x04],
-            [0x49, 0x81, 0xc0, 0xff, 0, 0, 0, 0x49, 0xc1, 0xe8, 0x08],
-        ),
-    ];
+/// What a level writes.
+#[derive(Clone, Debug, Default)]
+pub struct Plan<'a> {
+    pub pool: Vec<Swap<'a>>,
+    pub view_block: Option<Swap<'a>>,
+    pub heap_shifts: Vec<Swap<'a>>,
+    pub heap_rounds: Vec<Detour<'a>>,
+}
+
+/// What was written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub pool: usize,
+    pub view_block: bool,
+    pub heap: bool,
+}
+
+/// Whether `len` bytes at `rva` lie in an image of `size` bytes.
+fn fits(size: usize, rva: usize, len: usize) -> bool {
+    rva.checked_add(len).is_some_and(|end| end <= size)
+}
+
+/// Whether the image (read through `read(rva, len)`) has `expect` at `rva`.
+fn there(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, rva: usize, expect: &[u8]) -> bool {
+    read(rva, expect.len()).is_some_and(|b| b == expect)
+}
+
+/// Whether the material heap's places are all as expected (all or none),
+/// and each detour's bytes are long enough for a jump.
+fn heap_there(read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, plan: &Plan) -> bool {
+    !plan.heap_shifts.is_empty()
+        && plan.heap_shifts.iter().all(|s| s.expect.len() == s.write.len() && there(read, s.rva, s.expect))
+        && plan.heap_rounds.iter().all(|d| d.expect.len() >= 5 && there(read, d.rva, d.expect))
+}
+
+/// The code of ours for a detour: `body`, then a jump from where it ends at
+/// `stub` back to `back`.
+fn stub_code(body: &[u8], stub: usize, back: usize) -> Option<Vec<u8>> {
+    let mut code = body.to_vec();
+    code.extend(crate::console_insn::jump(stub + body.len(), back)?);
+    Some(code)
+}
+
+/// What replaces `len` bytes at `at`: a jump to `stub`, the rest no-ops.
+fn entry_code(at: usize, stub: usize, len: usize) -> Option<Vec<u8>> {
+    let mut code = crate::console_insn::jump(at, stub)?.to_vec();
+    if code.len() > len {
+        return None;
+    }
+    code.resize(len, 0x90);
+    Some(code)
 }
 
 /// Writes `bytes` over the title's code at `at`.
@@ -102,89 +116,180 @@ unsafe fn put(at: usize, bytes: &[u8]) -> bool {
     true
 }
 
-/// [`heap`]: whether all five places were changed (all or none).
-fn install_heap(base: usize) -> bool {
-    // SAFETY (all reads): inside the exact build's mapped image, before its code runs.
-    let shifts_there = heap::SHIFTS.iter().all(|(rva, from, _)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 4) } == from);
-    let rounds_there = heap::ROUNDS.iter().all(|(rva, from, _)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 8) } == from);
-    if !shifts_there || !rounds_there {
-        tracing::warn!("constant buffer alignment: the material constant heap's code differs, left as it is");
+/// The material heap's places: our code first (nothing jumps there yet),
+/// then the title's. False, with nothing of the title's written, if one is
+/// not as expected or no code of ours can be placed within reach.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_heap(base: usize, read: &dyn Fn(usize, usize) -> Option<Vec<u8>>, plan: &Plan) -> bool {
+    if !heap_there(read, plan) {
         return false;
     }
-    let Some(stubs) = crate::console_insn::near(base + heap::ROUNDS[0].0) else {
+    let Some(first) = plan.heap_rounds.first() else {
         return false;
     };
-    // Our code first (nothing jumps there yet), then the title's.
-    let mut plans = Vec::new();
-    for (k, (rva, _, body)) in heap::ROUNDS.iter().enumerate() {
-        let at = base + rva;
-        let stub = stubs + k * 32;
-        let (Some(back), Some(go)) = (crate::console_insn::jump(stub + body.len(), at + 8), crate::console_insn::jump(at, stub)) else {
+    let Some(stubs) = crate::console_insn::near(base + first.rva) else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    for (k, d) in plan.heap_rounds.iter().enumerate() {
+        let at = base + d.rva;
+        let stub = stubs + k * 64;
+        let (Some(code), Some(entry)) = (stub_code(d.body, stub, at + d.expect.len()), entry_code(at, stub, d.expect.len())) else {
             return false;
         };
-        let mut code = body.to_vec();
-        code.extend(back);
+        if code.len() > 64 {
+            return false;
+        }
         // SAFETY: the fresh memory `near` made for code, which nothing runs yet.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len()) };
-        let mut patch = go.to_vec();
-        patch.extend([0x90, 0x90, 0x90]);
-        plans.push((at, patch));
+        entries.push((at, entry));
     }
-    // SAFETY: the verified places, before any title code runs.
+    // SAFETY: the checked places, before any title code runs.
     unsafe {
-        FlushInstructionCache(GetCurrentProcess(), stubs as *const _, 64);
-        for (rva, _, to) in heap::SHIFTS {
-            put(base + rva, &to);
+        FlushInstructionCache(GetCurrentProcess(), stubs as *const _, 64 * plan.heap_rounds.len());
+        for s in &plan.heap_shifts {
+            put(base + s.rva, s.write);
         }
-        for (at, patch) in plans {
-            put(at, &patch);
+        for (at, entry) in entries {
+            put(at, &entry);
         }
     }
     true
 }
 
-/// Runs before the title's code, on the private image mapping.
-pub(super) fn install(base: usize, hash: &blake3::Hash) {
-    if !on() || hash.to_hex().as_str() != BUILD {
-        return;
+/// Changes the title's code for `level` (0: nothing; 1: the pool; 2: also
+/// the per-view block and the material heap), in the image mapped at `base`
+/// with `size` bytes. Each place is checked against its expected bytes
+/// first, and left as it is if they differ.
+///
+/// # Safety
+/// The image stays mapped, it is the build `plan` was made for, and no
+/// thread runs its code yet.
+pub unsafe fn install(base: usize, size: usize, level: u32, plan: &Plan) -> Installed {
+    let mut done = Installed::default();
+    if level == 0 {
+        return done;
     }
-    if level() >= 2 {
-        let done = install_heap(base);
-        tracing::info!(done, "the title's material constant heap in units of 256 bytes (NVRT_CBV_ALIGN=2)");
-        // The per-view constant block: FUN_142bd26f0 copies a view's first
-        // 0x50 bytes into arena 1 every frame (FUN_144e333d0(0x50, 1, 1, 1),
-        // the third the alignment the arena's class one is multiplied up to)
-        // and FUN_144e3dcc0 binds it as a constant buffer to the graphics and
-        // the compute contexts of every pass of the view (575 views a frame,
-        // in most draws' tables). `mov r8d, 1` -> `mov r8d, 100h`.
-        const VIEW_BLOCK: usize = 0x2bd271a;
-        let at = base + VIEW_BLOCK;
-        // SAFETY: inside the exact build's mapped image, before its code runs.
-        let there = unsafe { std::slice::from_raw_parts(at as *const u8, 6) } == [0x41, 0xb8, 0x01, 0, 0, 0];
-        // SAFETY: the verified instruction, before any title code runs.
-        let done = there && unsafe { put(at, &[0x41, 0xb8, 0x00, 0x01, 0, 0]) };
-        tracing::info!(done, "the title's per-view constant blocks at 256 bytes (NVRT_CBV_ALIGN=2)");
+    // SAFETY: inside the mapped image (checked by `fits`), by the caller.
+    let read = |rva: usize, len: usize| fits(size, rva, len).then(|| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec());
+    if level >= 2 {
+        // SAFETY: by the caller.
+        done.heap = unsafe { install_heap(base, &read, plan) };
+        if !done.heap {
+            tracing::warn!("constant buffer alignment: the material constant heap's code differs or no room for ours, left as it is");
+        }
+        if let Some(v) = plan.view_block.filter(|v| v.expect.len() == v.write.len() && there(&read, v.rva, v.expect)) {
+            // SAFETY: the checked place, before any title code runs.
+            done.view_block = unsafe { put(base + v.rva, v.write) };
+        }
     }
-    let mut done = 0;
-    for rva in SITES {
-        let at = base + rva;
-        // SAFETY: inside the exact build's mapped image, before its code runs.
-        if unsafe { std::slice::from_raw_parts(at as *const u8, EXPECT.len()) } != EXPECT {
-            tracing::warn!(rva = format_args!("{rva:#x}"), "constant buffer alignment: bytes differ, left as they are");
+    for s in &plan.pool {
+        if s.expect.len() != s.write.len() || !there(&read, s.rva, s.expect) {
+            tracing::warn!(place = s.name, rva = format_args!("{:#x}", s.rva), "constant buffer alignment: bytes differ, left as they are");
             continue;
         }
-        let mut old = 0;
-        // SAFETY: the verified instruction's 32-bit immediate, before any title code runs.
-        unsafe {
-            if VirtualProtect(at as *const _, EXPECT.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                continue;
-            }
-            ((at + 2) as *mut u32).write_unaligned(0x100);
-            let mut ignored = 0;
-            VirtualProtect(at as *const _, EXPECT.len(), old, &mut ignored);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, EXPECT.len());
+        // SAFETY: the checked place, before any title code runs.
+        if unsafe { put(base + s.rva, s.write) } {
+            done.pool += 1;
         }
-        done += 1;
     }
-    tracing::info!(sites = done, "the title's pool constant buffers at 256 bytes (NVRT_CBV_ALIGN)");
+    tracing::info!(level, pool = done.pool, view_block = done.view_block, heap = done.heap, "the title's constant buffers at 256 bytes (NVRT_CBV_ALIGN)");
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A synthetic image: zeroes, with `put` bytes at their offsets.
+    fn image(size: usize, put: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut image = vec![0u8; size];
+        for &(at, bytes) in put {
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        image
+    }
+
+    fn reader(image: &[u8]) -> impl Fn(usize, usize) -> Option<Vec<u8>> + '_ {
+        |rva, len| fits(image.len(), rva, len).then(|| image[rva..rva + len].to_vec())
+    }
+
+    const MOV16: &[u8] = &[0x41, 0xb8, 0x10, 0, 0, 0];
+    const MOV256: &[u8] = &[0x41, 0xb8, 0, 1, 0, 0];
+
+    #[test]
+    fn places_in_bounds_only() {
+        assert!(fits(100, 94, 6));
+        assert!(!fits(100, 95, 6));
+        assert!(!fits(100, usize::MAX, 2));
+        let im = image(100, &[(10, MOV16)]);
+        let read = reader(&im);
+        assert!(there(&read, 10, MOV16));
+        assert!(!there(&read, 11, MOV16));
+        assert!(!there(&read, 97, MOV16));
+    }
+
+    #[test]
+    fn the_heap_is_all_or_none() {
+        let shift = (0x40, &[0x48u8, 0xc1, 0xea, 0x04][..]);
+        let round = (0x80, &[0x48u8, 0x83, 0xc2, 0x0f, 0x48, 0xc1, 0xea, 0x04][..]);
+        let plan = Plan {
+            heap_shifts: vec![Swap { name: "s", rva: shift.0, expect: shift.1, write: &[0x48, 0xc1, 0xea, 0x08] }],
+            heap_rounds: vec![Detour { name: "r", rva: round.0, expect: round.1, body: &[0x48, 0x81, 0xc2, 0xff, 0, 0, 0, 0x48, 0xc1, 0xea, 0x08] }],
+            ..Plan::default()
+        };
+        let both = image(0x100, &[shift, round]);
+        assert!(heap_there(&reader(&both), &plan));
+        let one = image(0x100, &[shift]);
+        assert!(!heap_there(&reader(&one), &plan));
+        // No shifts: nothing to do, not "all there".
+        assert!(!heap_there(&reader(&both), &Plan::default()));
+    }
+
+    #[test]
+    fn detour_code_jumps_there_and_back() {
+        let at = 0x1_4000_1000usize;
+        let stub = 0x1_4100_0000usize;
+        let body = [0x48, 0x81, 0xc2, 0xff, 0, 0, 0, 0x48, 0xc1, 0xea, 0x08];
+        let code = stub_code(&body, stub, at + 8).unwrap();
+        assert_eq!(&code[..body.len()], &body);
+        // A `jmp rel32` from the end of the body back to the 9th byte.
+        assert_eq!(code[body.len()], 0xe9);
+        let rel = i32::from_le_bytes(code[body.len() + 1..].try_into().unwrap());
+        assert_eq!((stub + body.len() + 5) as i64 + i64::from(rel), (at + 8) as i64);
+        let entry = entry_code(at, stub, 8).unwrap();
+        assert_eq!(entry.len(), 8);
+        assert_eq!(entry[0], 0xe9);
+        assert_eq!(&entry[5..], &[0x90, 0x90, 0x90]);
+        let rel = i32::from_le_bytes(entry[1..5].try_into().unwrap());
+        assert_eq!((at + 5) as i64 + i64::from(rel), stub as i64);
+        // Too short for a jump, or out of reach.
+        assert!(entry_code(at, stub, 4).is_none());
+        assert!(entry_code(at, at + (4usize << 30), 8).is_none());
+    }
+
+    #[test]
+    fn the_pool_places_change_one_by_one() {
+        // In code of a test's own, writable: two places as expected, one not.
+        let mut im = image(0x100, &[(0x10, MOV16), (0x30, MOV16), (0x50, &[0x41, 0xb8, 0x20, 0, 0, 0])]);
+        let plan = Plan {
+            pool: [0x10, 0x30, 0x50].iter().map(|&rva| Swap { name: "p", rva, expect: MOV16, write: MOV256 }).collect(),
+            ..Plan::default()
+        };
+        let base = im.as_mut_ptr() as usize;
+        // SAFETY: our own buffer, which nothing runs.
+        let done = unsafe { install(base, im.len(), 1, &plan) };
+        assert_eq!(done, Installed { pool: 2, view_block: false, heap: false });
+        assert_eq!(&im[0x10..0x16], MOV256);
+        assert_eq!(&im[0x30..0x36], MOV256);
+        assert_eq!(&im[0x50..0x56], &[0x41, 0xb8, 0x20, 0, 0, 0]);
+        // Level 0: nothing.
+        let mut im = image(0x100, &[(0x10, MOV16)]);
+        let base = im.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { install(base, im.len(), 0, &plan) }, Installed::default());
+        assert_eq!(&im[0x10..0x16], MOV16);
+    }
 }

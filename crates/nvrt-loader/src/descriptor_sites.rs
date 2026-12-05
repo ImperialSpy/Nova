@@ -44,8 +44,8 @@ pub struct Site {
     pub tls: &'static [Tls],
 }
 
-/// The six record stores of the table fillers (the title's
-/// executable, image offsets).
+/// The six record stores of the table fillers (the title's executable
+/// 1.0.2.1, image offsets).
 #[rustfmt::skip]
 pub const SITES: [Site; 6] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]

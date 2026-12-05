@@ -13,6 +13,10 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+// Root parameter numbers for stride buffers in the offline D3D12 harness.
+const STRIDE_PARAMS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x56f071ad_4993_4875_bbf7_6daaa5372d43);
+
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -75,6 +79,23 @@ fn err(e: windows::core::Error) -> String {
 /// the game's device and DLSS take the same card, so the driver's saved
 /// pipelines are the card's that plays.
 /// None: no hardware adapter (the default device is made then).
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`), which
+/// has no WARP adapter and does not check a DXIL container's hash.
+#[cfg(test)]
+pub(crate) fn on_wine() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is always loaded; both names are NUL-terminated.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
+    }
+}
+
 pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -92,6 +113,18 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
         }
         pick_adapter(all, std::env::var("NVRT_ADAPTER").ok().as_deref())
     }
+}
+
+/// The driver version of the card `hardware_adapter` takes, as the system counts it
+/// (as `Host::driver` in nvrt-gpu gives it, which the warm marks in `pipeline/known.rs` hash;
+/// the runtime itself refuses a stored library from another driver); 0: no adapter or not known.
+/// Used to key the preload's "done" mark by content (`NVRT_WARM_SHARED=1`). Both take
+/// `hardware_adapter()`; they differ only if the host's `D3D12CreateDevice` on it fails and it
+/// falls back to the default adapter.
+pub fn adapter_driver() -> i64 {
+    let Some((adapter, _, _)) = hardware_adapter() else { return 0 };
+    // SAFETY: a plain query on a live adapter.
+    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0)
 }
 
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
@@ -185,23 +218,57 @@ mod adapter_tests {
     }
 }
 
-impl Host {
-    /// The card `hardware_adapter` takes (else the default adapter), or WARP
-    /// with `warp` (or `NVRT_WARP=1`).
-    pub fn new(warp: bool) -> Result<Self, String> {
-        let warp = warp || std::env::var("NVRT_WARP").is_ok_and(|v| v == "1");
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            // `NVRT_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("NVRT_D3D12_DEBUG").is_some() {
-                let mut debug: Option<ID3D12Debug> = None;
+/// The last device made of each kind (card, WARP), kept for the life of the
+/// process.
+///
+/// D3D12 gives one device per adapter while one is alive, and vkd3d-proton
+/// does the same. Without one kept, every test case that makes a host makes
+/// a device again. Under vkd3d-proton on an RTX 4080 that took 256 ms each,
+/// 56 times in one test, most of it in the driver. Sixteen tests at once
+/// then waited on each other there and ran no faster than one at a time.
+struct Kept(Option<ID3D12Device>);
+// SAFETY: a D3D12 device may be used from any thread.
+unsafe impl Send for Kept {}
+static KEPT: [std::sync::Mutex<Kept>; 2] = [const { std::sync::Mutex::new(Kept(None)) }; 2];
+
+/// Enable the debug layer before either adapter path creates a device.
+fn enable_debug_layer() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("NVRT_D3D12_DEBUG").is_some_and(|v| v != "0") {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: the interface output is valid, and this runs before device creation.
+            unsafe {
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
                 {
                     debug.EnableDebugLayer();
                 }
             }
+        }
+    });
+}
+
+impl Host {
+    /// The card `hardware_adapter` takes (else the default adapter), or WARP
+    /// with `warp` (or `NVRT_WARP=1`).
+    pub fn new(warp: bool) -> Result<Self, String> {
+        let warp = warp || std::env::var("NVRT_WARP").is_ok_and(|v| v == "1");
+        let mut kept = KEPT[usize::from(warp)].lock().unwrap_or_else(|e| e.into_inner());
+        // (A removed device would be given again: it goes first.)
+        // SAFETY: a call on a live device.
+        if kept.0.as_ref().is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err()) {
+            kept.0 = None;
+        }
+        let host = Self::make(warp)?;
+        kept.0 = Some(host.device.clone());
+        Ok(host)
+    }
+
+    fn make(warp: bool) -> Result<Self, String> {
+        enable_debug_layer();
+        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+        unsafe {
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -283,6 +350,7 @@ impl Host {
     /// Every SM 6.6 hardware adapter and WARP, with its name.
     #[cfg(test)]
     pub fn adapters() -> Vec<(String, Self)> {
+        enable_debug_layer();
         let mut out = Vec::new();
         if std::env::var("NVRT_WARP").is_ok_and(|v| v == "1") {
             if let Ok(h) = Self::new(true) {
@@ -373,7 +441,12 @@ impl Host {
             .collect();
         views.sort_unstable();
         views.dedup();
+        views.sort_by_key(|&(slot, kind)| (slot == super::SLOT_TABLE_STRIDES && kind == 1, slot, kind));
+        let mut stride_params = Vec::new();
         for (slot, kind) in views {
+            if kind == 1 && matches!(slot, super::SLOT_TABLE_STRIDES | super::SLOT_STRIDES) {
+                stride_params.push(params.len() as u32);
+            }
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -448,7 +521,57 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            if !stride_params.is_empty() {
+                root.SetPrivateData(
+                    &STRIDE_PARAMS,
+                    (stride_params.len() * size_of::<u32>()) as u32,
+                    Some(stride_params.as_ptr().cast()),
+                ).map_err(err)?;
+            }
+            Ok(root)
+        }
+    }
+
+    /// Harness bindings with no explicit metadata describe ordinary views.
+    #[cfg(test)]
+    fn default_strides(
+        &self, root: &ID3D12RootSignature, args: &[(u32, Root)], count: usize,
+    ) -> Result<Option<(ID3D12Resource, Vec<u32>)>, String> {
+        let mut slots = [0u32; 2];
+        let mut size = size_of_val(&slots) as u32;
+        // SAFETY: capacity is supplied in bytes, and the signature is live.
+        if unsafe { root.GetPrivateData(&STRIDE_PARAMS, &mut size, Some(slots.as_mut_ptr().cast())) }.is_err() {
+            return Ok(None);
+        }
+        let missing: Vec<_> = slots[..size as usize / size_of::<u32>()].iter()
+            .copied().filter(|slot| !args.iter().any(|(bound, _)| bound == slot)).collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: (count.max(1) * size_of::<u32>()) as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a live device and description; the upload buffer is initialised before use.
+        unsafe {
+            self.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer,
+            ).map_err(err)?;
+            let buffer = buffer.ok_or("no stride buffer")?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            ptr.cast::<u8>().write_bytes(0, desc.Width as usize);
+            buffer.Unmap(0, None);
+            Ok(Some((buffer, missing)))
         }
     }
 
@@ -1058,6 +1181,12 @@ impl Host {
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
             list.SetGraphicsRootSignature(root);
+            let metadata = self.default_strides(root, &d.roots, d.textures.len())?;
+            if let Some((buffer, params)) = &metadata {
+                for &param in params {
+                    list.SetGraphicsRootShaderResourceView(param, buffer.GetGPUVirtualAddress());
+                }
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => {
@@ -1234,6 +1363,8 @@ pub enum View<'a> {
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
+    /// A raw view over a dword range of a prefilled test buffer.
+    RawRange { data: &'a [u32], first: u32, count: u32, uav: bool },
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1569,6 +1700,57 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
+                    View::RawRange { data, first, count, uav } => {
+                        let up = upload(data)?;
+                        if uav {
+                            let n = data.len() as u32;
+                            let bytes = u64::from(n) * 4;
+                            let b = make(
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )?;
+                            list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                            list.ResourceBarrier(&[transition(
+                                &b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_UAV {
+                                        FirstElement: u64::from(first),
+                                        NumElements: count,
+                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                            let rb = make(
+                                D3D12_HEAP_TYPE_READBACK,
+                                &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )?;
+                            uavs.push((b, None, n, rb));
+                        } else {
+                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_TYPELESS,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV {
+                                        FirstElement: u64::from(first),
+                                        NumElements: count,
+                                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            dev.CreateShaderResourceView(&up, Some(&desc), at);
+                        }
+                        keep.push(up);
+                    }
                     View::TypedUav {
                         data,
                         format,
@@ -1708,6 +1890,12 @@ impl Host {
             }
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
+            let metadata = self.default_strides(root, &d.roots, d.views.len())?;
+            if let Some((buffer, params)) = &metadata {
+                for &param in params {
+                    list.SetComputeRootShaderResourceView(param, buffer.GetGPUVirtualAddress());
+                }
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => {

@@ -121,7 +121,7 @@ fn no_hit() -> bool {
 #[derive(Clone, Copy)]
 enum NodeAt {
     /// At this byte of a raw buffer of the host.
-    Buffer { handle: V, byte: V },
+    Buffer { handle: V, byte: V, bounds: Option<(V, V)> },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
@@ -140,7 +140,7 @@ struct Ray {
 /// `NVRT_BVH_MISS=1`: the node test misses every node. While the title's
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
-/// plants). Ported from rorodev6's Nova-megafork. Lowered as
+/// plants). Ported from rorodev6's Nova-nvidia-megafork. Lowered as
 /// [`no_hit`] is: a box returns no child, anything else the triangle miss,
 /// and nothing is read, so a walk ends at its first node.
 /// Part of the translation: the shader cache keys on it
@@ -303,7 +303,8 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                let bounds = self.view_bounds(handle, src);
+                NodeAt::Buffer { handle, byte, bounds }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -434,10 +435,10 @@ impl<'a> Lower<'a> {
     /// test and a second view picked by index, with every step of every ray.
     fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
-            NodeAt::Buffer { handle, byte } => {
+            NodeAt::Buffer { handle, byte, bounds } => {
                 let size = self.s.m.i32(64);
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
+                (self.bvh_node_words(NodeAt::Buffer { handle, byte, bounds }, None, 0, 12), None)
             }
             NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
                 // (As it was: `NVRT_MEMORY_NEAR=0`.)
@@ -501,8 +502,9 @@ impl<'a> Lower<'a> {
     /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let (handle, start_byte) = match at {
-            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+        let (handle, start_byte, bounds) = match at {
+            NodeAt::Buffer { handle, byte, bounds } => (handle, byte, bounds),
+            NodeAt::Memory { handle, byte, .. } => (handle, byte, None),
         };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
@@ -513,8 +515,7 @@ impl<'a> Lower<'a> {
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
             }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            let byte = self.view_byte(bounds, byte, node_byte, n * 4);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,

@@ -2,7 +2,7 @@
 //! code raises STATUS_ILLEGAL_INSTRUCTION on them (the title zeroes memory with a `clzero` loop at
 //! its first frames), and the vectored handler steps over them here.
 //!
-//! Ported from alt-layer (github.com/ivall/alt-layer, GPL-2.0-only): `insn.rs` (decoder, as
+//! Ported from XCL (github.com/ivall/xcl, GPL-2.0-only): `insn.rs` (decoder, as
 //! `console_insn_decode.rs`, unchanged) and `eh.rs` `emulate_console_only`.
 //!
 //! A second thread can fault before the first replaces an instruction, but reach the handler
@@ -661,8 +661,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             if writable(line, 64) {
                 // SAFETY: the 64-byte line is committed and writable.
                 unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
-            } else if !unsafe { zero_through_fault(line) } {
-                return 0; // free memory: the real instruction faults there too
+            } else {
+                // SAFETY: the line the instruction zeroes.
+                if !unsafe { zero_through_fault(line) } {
+                    return 0; // free memory: the real instruction faults there too
+                }
             }
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {

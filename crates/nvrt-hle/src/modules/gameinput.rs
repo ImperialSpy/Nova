@@ -32,11 +32,16 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+#[cfg(any(windows, test))]
+mod ps5_trigger;
+// The PS5 build's haptics on a DualSense's actuators (NVRT_DS_HAPTICS=1), from lobomfz/Nova-xmem#273.
+#[cfg(any(windows, test))]
+mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
 
-/// `nova pads`: the pads XInput lists, then what each generic HID pad
+/// `Nova pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `NVRT_PAD_BUTTONS`).
 #[cfg(windows)]
 pub fn monitor_pads(seconds: u64) {
@@ -66,6 +71,20 @@ mod stadia;
 
 #[cfg(any(windows, test))]
 mod menu_pad;
+
+/// Whether a PlayStation pad is connected now (DualSense, DualSense Edge or
+/// DualShock 4, on USB or Bluetooth), for the runner's prompt choice
+/// (unless `NVRT_PROMPTS` names a family). False with `NVRT_DUALSENSE=0`.
+pub fn playstation_pad_present() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -151,32 +170,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (0xA3, RIGHT_STICK), // RCtrl
 ];
 
-/// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
-/// and the letter a US layout prints there.
-const LETTER_POSITIONS: [(u32, u8); 17] = [
-    (0x10, b'Q'),
-    (0x11, b'W'),
-    (0x12, b'E'),
-    (0x13, b'R'),
-    (0x15, b'Y'),
-    (0x17, b'I'),
-    (0x1E, b'A'),
-    (0x1F, b'S'),
-    (0x20, b'D'),
-    (0x21, b'F'),
-    (0x23, b'H'),
-    (0x24, b'J'),
-    (0x25, b'K'),
-    (0x26, b'L'),
-    (0x2C, b'Z'),
-    (0x2D, b'X'),
-    (0x2E, b'C'),
-];
-
-/// The scan code of the stand-in pad's letter `vk` on a US layout.
-fn letter_position(vk: u8) -> Option<u32> {
-    LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
-}
+use nvrt_core::pad::{LETTER_POSITIONS, letter_in_layout, letter_position};
 
 /// Which of the stand-in pad's keys `key` is. A letter key counts by where
 /// it is, not by what the layout prints on it: with the virtual key, an
@@ -202,6 +196,48 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+/// `NVRT_SKIP_START=1` (off unless set): the title's start screen, where it
+/// waits for A (Enter on the keyboard) before it loads anything, is answered
+/// for the player. A is held for [`start_press::HELD`] once every
+/// [`start_press::EVERY`] on the pad the title sees, from the first poll
+/// until the world is first shown (`nvrt_gpu::world_since`), and not while
+/// the F1 menu is open. Presses the title is not waiting for (logos, the
+/// loading screen) do what the player's own would there. For starts nobody
+/// sits at (test runs, benches), and for players who would rather not wait
+/// at that screen.
+mod start_press {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// One press in every period of this length.
+    pub(super) const EVERY: Duration = Duration::from_secs(2);
+    /// How long each press is held: the end of each period, so the first
+    /// poll is never a button already down.
+    pub(super) const HELD: Duration = Duration::from_millis(200);
+
+    fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("NVRT_SKIP_START").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("the start screen is answered for the player: A every 2 s until the world is shown (NVRT_SKIP_START=1)");
+            }
+            on
+        })
+    }
+
+    /// Whether A is down `since` the first poll. Pure, for testing.
+    pub(super) fn down(since: Duration, world_shown: bool, menu_open: bool) -> bool {
+        !world_shown && !menu_open && since.as_millis() % EVERY.as_millis() >= (EVERY - HELD).as_millis()
+    }
+
+    /// Whether this poll presses A.
+    pub(super) fn now(menu_open: bool) -> bool {
+        static START: OnceLock<Instant> = OnceLock::new();
+        asked() && down(START.get_or_init(Instant::now).elapsed(), nvrt_gpu::world_since().is_some(), menu_open)
+    }
 }
 
 /// The pads' readings written to a file, and played back from one, for test
@@ -333,6 +369,49 @@ mod padtape {
     }
 }
 
+/// The pads an outside tool sets through the remote block
+/// (`NVRT_REMOTE`, `nvrt_gpu::remote`), over what the host and a
+/// replayed tape gave. Runs in [`Hub::poll`], on the layer's poll thread
+/// every [`POLL`], and once on the thread that starts the hub (`Hub::start`
+/// polls before it spawns the loop; that first call may open the block): a
+/// record reaches the title within one poll, not at a fixed point of its
+/// frame. Nothing without the switch.
+///
+/// True while any slot is scripted (mode 1): [`State::poll`] then keeps
+/// the captured mouse out of the stand-in pad's look, so a real mouse
+/// cannot replace a scripted stick or trigger. The look is the one source
+/// a pads-only run did not merge before upstream moved the mouse filter;
+/// the keys' stand-in pad and the overlay are still merged in one-pad mode,
+/// as they always were (see `remote`'s Pads paragraph).
+#[cfg(windows)]
+fn remote_pads(pads: &mut [Option<PadState>; PADS]) -> bool {
+    use nvrt_gpu::remote::{self, Slot};
+    const _: () = assert!(remote::PADS == PADS);
+    let Some(slots) = remote::poll_pads() else {
+        return false;
+    };
+    let mut scripted = false;
+    for (pad, slot) in pads.iter_mut().zip(slots) {
+        match slot {
+            Slot::Real => {}
+            Slot::Empty => *pad = None,
+            Slot::Scripted(r) => {
+                scripted = true;
+                *pad = Some(PadState {
+                    buttons: r.buttons,
+                    left_trigger: r.left_trigger,
+                    right_trigger: r.right_trigger,
+                    left_x: r.left_x,
+                    left_y: r.left_y,
+                    right_x: r.right_x,
+                    right_y: r.right_y,
+                })
+            }
+        }
+    }
+    scripted
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -419,12 +498,85 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// `NVRT_KEY_STICK_MENU` (0.1..1.0, unset/invalid = 0.5; 1 = the full push, as before; F1 MAP KEY SPEED, live):
+/// while a menu, the map or the pause screen is up (`in_menu`), the sticks that KEYS push
+/// (WASD, the Look keys) are multiplied by `factor`, so the map selection moves slower; on
+/// foot they stay full. `scale_right`: the right stick comes from keys too (false for the
+/// legacy sampler, where it is the mouse). Triggers, buttons and real gamepads are not touched.
+fn scale_key_sticks(mut pad: PadState, factor: f32, in_menu: bool, scale_right: bool) -> PadState {
+    if !in_menu {
+        return pad;
+    }
+    let f = if factor.is_finite() { factor.clamp(0.1, 1.0) } else { 1.0 };
+    pad.left_x *= f;
+    pad.left_y *= f;
+    if scale_right {
+        pad.right_x *= f;
+        pad.right_y *= f;
+    }
+    pad
+}
+
+fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
+    let factor = nvrt_gpu::key_stick_menu();
+    if factor >= 1.0 {
+        return pad;
+    }
+    scale_key_sticks(pad, factor, crate::mousehook::is_menu_or_paused(), scale_right)
+}
+
+
+/// Whether a held key `held` is the key a binding names (`bound`): the same key, or the
+/// left or right one of a binding to plain Shift, Ctrl or Alt. The keyboard is read by its
+/// left and right keys only, so `A = Shift` in `bindings.ini` matched nothing, and the
+/// table's own button for Left Ctrl (the right stick's click, look behind) fired with it
+/// (#57).
+fn same_key(bound: u8, held: u8) -> bool {
+    bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
+}
+
+/// Whether `bindings.ini` replaces the stand-in pad's own keys instead of adding to them
+/// (`NVRT_BINDINGS_ONLY=1`; off by default: players used to the table's extra keys keep them).
+fn bindings_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_BINDINGS_ONLY").is_some_and(|v| v == "1"))
+}
+
+/// The stand-in pad from `bindings.ini` alone: `bound` its buttons, `axes` its trigger and
+/// stick keys in `mnk::AXES`' order (LT, RT, MoveLeft, MoveRight, MoveDown, MoveUp, LookLeft,
+/// LookRight, LookDown, LookUp; the mouse's look is merged in after). Driving,
+/// MoveUp and MoveDown also press the right and left triggers, as the table's W and S do.
+fn bound_only_pad(keys: &[KeyState], bound: &[(u8, u32)], axes: &[Vec<u8>; 10], driving: bool) -> PadState {
+    // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys by
+    // their virtual key.
+    let held = |vk: u8| keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key));
+    let axis = |i: usize| -> f32 { if axes[i].iter().any(|&vk| held(vk)) { 1.0 } else { 0.0 } };
+    let buttons = bound.iter().fold(0, |all, &(vk, bit)| if held(vk) { all | bit } else { all });
+    let (lt, rt, left_x, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
+    let (left_trigger, right_trigger, left_y) = if driving { (lt.max(down), rt.max(up), 0.0) } else { (lt, rt, up - down) };
+    let (right_x, right_y) = (axis(7) - axis(6), axis(9) - axis(8));
+    PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y }
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
-        return state;
+        return scale_key_sticks_live(state, false);
     }
+    #[cfg(windows)]
+    let bound = mnk::bound_buttons();
+    #[cfg(not(windows))]
+    let bound: Option<Vec<(u8, u32)>> = None;
+    stand_in_pad(keys, seat, bound.as_deref())
+}
+
+/// The keys' stand-in pad. With mouse and keyboard on, `bindings.ini`'s buttons (`bound`)
+/// count, and a key it binds to a button drives only that, not also what the table has
+/// on it: a button (F was the left stick's click in the table and the Y button, get in a
+/// vehicle, in the file), a trigger or a stick (C is the right trigger in the table:
+/// bound to the B button, it pressed both).
+fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]>) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -432,26 +584,29 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             0.0
         }
     };
-    let on = |control| on_key(fallback_key(control));
+    let rebound = |vk: u8| bound.is_some_and(|b| b.iter().any(|&(key, _)| same_key(key, vk)));
+    let on = |control| {
+        let vk = fallback_key(control);
+        if rebound(vk) { 0.0 } else { on_key(vk) }
+    };
     let driving = seat == VehicleSeat::Driver;
-    // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
-    // drives only what it binds there, not also the table's button (F was the left
-    // stick's click in the table and the Y button, get in a vehicle, in the file).
+    // `NVRT_BINDINGS_ONLY=1`: the file's keys replace the table's, buttons, triggers and the
+    // left stick alike, and the table's look keys (I/J/K/L) are off (the mouse looks); a key the
+    // file does not list does nothing (#312: View = M still fired on Tab).
     #[cfg(windows)]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
+    if bindings_only() && let (Some(bound), Some(axes)) = (bound, mnk::bound_axes()) {
+        return scale_key_sticks_live(bound_only_pad(keys, bound, &axes, driving), true);
+    }
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+    let buttons = bound.into_iter().flatten().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+        if keys.iter().any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key)) { all | bit } else { all }
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
@@ -466,15 +621,18 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
         )
     };
-    PadState {
-        buttons,
-        left_trigger,
-        right_trigger,
-        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
-        left_y,
-        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
-        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
-    }
+    scale_key_sticks_live(
+        PadState {
+            buttons,
+            left_trigger,
+            right_trigger,
+            left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+            left_y,
+            right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+            right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+        },
+        true,
+    )
 }
 
 /// Mouse look for a title that reads only the gamepad: the captured mouse's
@@ -670,18 +828,31 @@ pub(crate) fn a_device_id() -> [u8; 32] {
     Device::new(0).info.id
 }
 
+/// `GameInputRumbleMotor`: low and high frequency, left and right trigger.
+/// The title only builds and sends trigger effects when the device claims
+/// the trigger motors, so `NVRT_DS_TRIGGERS` has to report them too.
+fn rumble_motors(index: usize) -> u32 {
+    if index > FALLBACK {
+        return 0;
+    }
+    #[cfg(any(windows, test))]
+    if playstation::enabled() {
+        return 0xF;
+    }
+    0x3
+}
+
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..4].copy_from_slice(b"Nova");
+        id[..6].copy_from_slice(b"Nova");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            rumble_motors: rumble_motors(index),
             ..Default::default()
         };
         Device {
@@ -898,19 +1069,39 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, overlay) = {
+        let (pads, keys, mouse, overlay, scripted) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
+            // An outside tool's pads (`NVRT_REMOTE`), on this poll thread.
+            #[cfg(windows)]
+            let scripted = remote_pads(&mut pads);
+            #[cfg(not(windows))]
+            let scripted = false;
+            // `NVRT_TRAINER=1`: the pads' buttons are published to a menu inside the title,
+            // and the ones driving it are held back while it is open ([`menu_share`]).
+            let held = menu_share::exchange(pads.iter().flatten().fold(0, |all, p| all | p.buttons));
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !held;
+            }
             let keys = source.keys();
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);
-            (pads, keys, mouse, overlay)
+            (pads, keys, mouse, overlay, scripted)
         };
         let routing = InputRouting {
             one_pad: self.one_pad,
             pads_only: pads_only(),
             menu_open: nvrt_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+            scripted,
+        };
+        // `NVRT_SKIP_START=1`: A at the start screen, on the overlay, which
+        // reaches the title's pad whichever device that is (the one pad, the
+        // first host pad that has shown input, or the keyboard's stand-in).
+        let overlay = if start_press::now(routing.menu_open) {
+            PadOverlay { pad: merged(overlay.pad, PadState { buttons: A, ..Default::default() }), ..overlay }
+        } else {
+            overlay
         };
         let events = self
             .state()
@@ -957,6 +1148,8 @@ struct InputRouting {
     one_pad: bool,
     pads_only: bool,
     menu_open: bool,
+    /// A `NVRT_REMOTE` pad record is the pad in some slot (mode 1).
+    scripted: bool,
 }
 
 impl State {
@@ -972,8 +1165,9 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // Captured mouse motion can drive the stand-in gamepad while GameInput exposes only
-        // controller devices. A missing capture or an open menu resets the look.
-        let look = self.look.pad(mouse.filter(|_| !routing.menu_open), &LOOK);
+        // controller devices. A missing capture, an open menu or a scripted
+        // remote pad resets the look.
+        let look = self.look.pad(mouse.filter(|_| !routing.menu_open && !routing.scripted), &LOOK);
         let visible_mouse = mouse.filter(|_| !routing.pads_only);
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
@@ -1167,6 +1361,23 @@ pub fn prompt_keys() -> Option<Vec<(nvrt_core::pad::PadControl, Vec<u8>)>> {
 #[cfg(not(windows))]
 pub fn prompt_keys() -> Option<Vec<(nvrt_core::pad::PadControl, Vec<u8>)>> {
     None
+}
+
+/// For the keyboard prompts: the letter the player's keyboard layout prints where the US
+/// layout has each of A to Z, for the letters read by their place ([`letter_in_layout`]; Z
+/// for W on AZERTY), the letter itself for the others. Read from this thread's layout: at
+/// the start, the player's own one (F1's ENGLISH KEYBOARD switches only the game window's
+/// thread, and the keys still print what they print).
+#[cfg(windows)]
+pub fn printed_letters() -> [u8; 26] {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+    // SAFETY: plain queries of the calling thread's layout; no pointers.
+    let layout = unsafe { GetKeyboardLayout(0) };
+    std::array::from_fn(|i| letter_in_layout(b'A' + i as u8, |scan| unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout) }))
+}
+#[cfg(not(windows))]
+pub fn printed_letters() -> [u8; 26] {
+    std::array::from_fn(|i| b'A' + i as u8)
 }
 
 #[cfg(windows)]
@@ -1598,10 +1809,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+// The title sends the two motor levels and the two trigger levels in slot
+// 0x50; XInput has no triggers, so only the HID DualSense gets them (as an
+// adaptive-trigger vibration effect, behind `NVRT_DS_TRIGGERS`).
 /// `GameInputBatteryState`: four rates and capacities, then the status.
 #[repr(C)]
 struct BatteryState {
@@ -1647,12 +1857,18 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
-        // SAFETY: checked non-null; four motor levels.
+        // SAFETY: checked non-null; four levels.
         unsafe { *params }
     };
+    #[cfg(windows)]
+    if playstation::enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
+    #[cfg(not(windows))]
+    let _ = (left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -1860,6 +2076,10 @@ static READING: Table<33> = Table([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    playstation::install_hook();
+    #[cfg(windows)]
+    haptics::install();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
@@ -2577,6 +2797,26 @@ fn map_drag_stick_fallback(dx: i32, dy: i32, sens: f32, invert: bool) -> (f32, f
         (-(dx as f32) * sign * scale).clamp(-1.0, 1.0),
         ((dy as f32) * sign * scale).clamp(-1.0, 1.0),
     )
+}
+
+/// `NVRT_WHEEL_HOLD=1` (off by default, read once): in the driver seat, right mouse held
+/// across the radial wheel opening keeps the left shoulder pressed, so the wheel stays open
+/// until the button is let go. Without it the left shoulder drops once the wheel is active
+/// (`overlay_mouse_mapping`), and the wheel opens and closes in a loop while right mouse is held.
+fn wheel_hold() -> bool {
+    nvrt_gpu::asked_for!("NVRT_WHEEL_HOLD")
+}
+static WHEEL_HOLD_LATCH: AtomicBool = AtomicBool::new(false);
+
+/// One step of [`wheel_hold`]: whether the left shoulder is still to be held. `latch` is set
+/// once the wheel is open with right mouse down and cleared when the button comes up.
+fn wheel_hold_step(latch: &mut bool, rmb: bool, wheel_active: bool) -> bool {
+    if !rmb {
+        *latch = false;
+    } else if wheel_active {
+        *latch = true;
+    }
+    *latch
 }
 
 pub fn native_mouse_enabled() -> bool {
@@ -3613,6 +3853,7 @@ mod host {
             scripted_keys: impl FnOnce() -> Vec<u8>,
         ) -> Option<PadState> {
             if pads.iter().flatten().copied().any(pad_active) {
+                nvrt_gpu::frame::note_input_activity();
                 let now = clock();
                 if self
                     .last_reset
@@ -3726,13 +3967,26 @@ mod host {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
             }
             let map_active = crate::mousehook::is_map_active();
-            let in_menu = crate::mousehook::is_menu_or_paused();
+            let menu_cause = crate::mousehook::menu_or_paused_cause();
+            let in_menu = menu_cause.is_some();
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                 focused.is_some(),
                 in_menu,
             );
+            if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
+                // Why the capture changes (#189: released at random until a click, no reason logged).
+                tracing::info!(
+                    want,
+                    window_focused = focused.is_some(),
+                    in_menu,
+                    menu_cause = menu_cause.unwrap_or("none"),
+                    map_active,
+                    user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
+                    "native mouse capture changes"
+                );
+            }
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
             let wheel_active = crate::mousehook::is_radial_wheel_active();
@@ -3837,8 +4091,19 @@ mod host {
                     let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                     let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
                     let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
-                    let (buttons, left_trigger, right_trigger) =
+                    let (mut buttons, left_trigger, right_trigger) =
                         super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                    // `NVRT_WHEEL_HOLD=1` (off by default): right mouse held across the
+                    // radial wheel opening in the driver seat keeps the left shoulder pressed.
+                    if super::wheel_hold() && seat == crate::mousehook::VehicleSeat::Driver {
+                        let mut latch = super::WHEEL_HOLD_LATCH.load(Ordering::Relaxed);
+                        if super::wheel_hold_step(&mut latch, rmb, wheel_active) {
+                            buttons |= super::LEFT_SHOULDER;
+                        }
+                        super::WHEEL_HOLD_LATCH.store(latch, Ordering::Relaxed);
+                    } else {
+                        super::WHEEL_HOLD_LATCH.store(false, Ordering::Relaxed);
+                    }
 
                     let wheel = {
                         let mut ws = super::lock(&super::WHEEL_STATE);
@@ -4067,6 +4332,28 @@ mod host {
         if from_world { world } else { Some(start) }
     }
 
+    /// `NVRT_KEYS_UNTIL=world`: `NVRT_KEYS` presses nothing from the
+    /// world's first frame on (`nvrt_gpu::world_since`). For keys that only
+    /// pass the start screens: the profile run of `build-Nova.ps1 -Build
+    /// fullrelease` presses Enter (A) every few seconds to get to the world
+    /// unattended, and A kept pressed in the world skips cutscenes and talks
+    /// to people (2026-12-04). `NVRT_KEYS_FILE` is not stopped.
+    fn until_world() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("NVRT_KEYS_UNTIL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("world"));
+            if on {
+                tracing::info!("scripted keys stop at the world's first frame (NVRT_KEYS_UNTIL=world)");
+            }
+            on
+        })
+    }
+
+    /// Whether [`until_world`] has ended the `NVRT_KEYS` list.
+    fn script_ended(world: Option<Instant>, until_world: bool) -> bool {
+        until_world && world.is_some()
+    }
+
     /// Debugging aid: `NVRT_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time; with `NVRT_KEYS_FROM=world`, after the world's first frame),
@@ -4089,7 +4376,9 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
-        let mut down: Vec<u8> = match script_base(*start, nvrt_gpu::world_since(), from_world()) {
+        let world = nvrt_gpu::world_since();
+        let base = if script_ended(world, until_world()) { None } else { script_base(*start, world, from_world()) };
+        let mut down: Vec<u8> = match base {
             Some(base) => {
                 let now = base.elapsed();
                 keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect()
@@ -4205,6 +4494,17 @@ mod host {
         assert_eq!(script_base(t, Some(world), false), Some(t));
         assert_eq!(script_base(t, None, true), None);
         assert_eq!(script_base(t, Some(world), true), Some(world));
+    }
+
+    #[test]
+    fn keys_until_the_world() {
+        let world = Instant::now();
+        // NVRT_KEYS_UNTIL=world: the list runs until the world's first frame, and not after.
+        assert!(!script_ended(None, true));
+        assert!(script_ended(Some(world), true));
+        // Not set: the world changes nothing.
+        assert!(!script_ended(None, false));
+        assert!(!script_ended(Some(world), false));
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -4360,6 +4660,65 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    fn keys_pad() -> PadState {
+        PadState { buttons: 7, left_trigger: 1.0, right_trigger: 1.0, left_x: 1.0, left_y: -1.0, right_x: 1.0, right_y: 1.0 }
+    }
+
+    /// `NVRT_SKIP_START`: one press at the end of every period, a button
+    /// up at the first poll, and none once the world shows or while the F1
+    /// menu is open.
+    #[test]
+    fn the_start_screen_press_is_a_pulse_until_the_world() {
+        use start_press::{EVERY, HELD, down};
+        let ms = Duration::from_millis;
+        assert!(!down(ms(0), false, false));
+        assert!(!down(EVERY - HELD - ms(1), false, false));
+        assert!(down(EVERY - HELD, false, false));
+        assert!(down(EVERY - ms(1), false, false));
+        // Up again between presses: the title sees each one go down.
+        assert!(!down(EVERY, false, false));
+        assert!(down(EVERY * 5 - ms(1), false, false));
+        // Every poll (8 ms apart) of one period: down for HELD, in one piece.
+        let polls: Vec<bool> = (0..EVERY.as_millis() as u64).step_by(8).map(|t| down(ms(t), false, false)).collect();
+        assert_eq!(polls.iter().filter(|&&d| d).count(), (HELD.as_millis() / 8) as usize);
+        assert_eq!(polls.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+        assert!(!down(EVERY - ms(1), true, false));
+        assert!(!down(EVERY - ms(1), false, true));
+    }
+
+    /// The press reaches the title's pad as the overlay does: the one pad,
+    /// and without it the keyboard's stand-in while no host pad has shown input.
+    #[test]
+    fn a_press_on_the_overlay_reaches_the_pad_the_title_sees() {
+        for one_pad in [true, false] {
+            let (hub, host) = fake_with(one_pad);
+            host.lock().unwrap().overlay = PadState { buttons: A, ..Default::default() };
+            hub.poll();
+            let state = hub.state();
+            let Value::Pad(pad) = &state.slots[FALLBACK].history.back().unwrap().value else { unreachable!() };
+            assert_eq!(pad.buttons, A, "one_pad {one_pad}");
+        }
+    }
+
+    #[test]
+    fn key_stick_scale_identity_halves_clamps_and_spares_the_rest() {
+        let p = keys_pad();
+        assert_eq!(scale_key_sticks(p, 1.0, true, true), p);
+        assert_eq!(scale_key_sticks(p, 0.5, false, true), p, "not in a menu");
+        let h = scale_key_sticks(p, 0.5, true, true);
+        assert_eq!((h.left_x, h.left_y, h.right_x, h.right_y), (0.5, -0.5, 0.5, 0.5));
+        assert_eq!((h.buttons, h.left_trigger, h.right_trigger), (7, 1.0, 1.0));
+        assert_eq!(scale_key_sticks(p, 0.0, true, true).left_x, 0.1);
+        assert_eq!(scale_key_sticks(p, 5.0, true, true).left_x, 1.0);
+        assert_eq!(scale_key_sticks(p, f32::NAN, true, true), p);
+        // legacy sampler: the right stick is the mouse and stays
+        let l = scale_key_sticks(p, 0.5, true, false);
+        assert_eq!((l.left_x, l.right_x, l.right_y), (0.5, 1.0, 1.0));
+        // a half-pushed gamepad-like value scales by the same factor (a pad is never passed in)
+        let g = PadState { left_x: 0.4, ..PadState::default() };
+        assert_eq!(scale_key_sticks(g, 0.5, true, true).left_x, 0.2);
+    }
     use crate::HleResolver;
     use crate::HostPolicy;
     use nvrt_loader::Provenance;
@@ -4453,6 +4812,18 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// With bindings only, the file's look keys push the right stick (car jack, fishing).
+    #[test]
+    fn bound_look_keys_push_the_right_stick() {
+        let mut axes: [Vec<u8>; 10] = Default::default();
+        axes[6] = vec![0x25];
+        axes[9] = vec![0x26];
+        let pad = bound_only_pad(&[key(0x25), key(0x26)], &[], &axes, false);
+        assert_eq!((pad.right_x, pad.right_y, pad.left_x), (-1.0, 1.0, 0.0));
+        let pad = bound_only_pad(&[], &[], &axes, false);
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
     }
 
     fn key(virtual_key: u8) -> KeyState {
@@ -4771,7 +5142,7 @@ mod tests {
         let (hub, _) = fake_with(true);
         let mut raw_mouse = MouseState::default();
         let poll = |sample, menu_open, pads, one_pad| {
-            let routing = InputRouting { one_pad, pads_only: true, menu_open };
+            let routing = InputRouting { one_pad, pads_only: true, menu_open, scripted: false };
             hub.state().poll(&hub.devices, routing, pads, vec![key(b'W')], sample, PadOverlay::default());
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
             assert_eq!(current(hub, KEYBOARD_KIND, KEYBOARD), Err(DEVICE_DISCONNECTED));
@@ -5314,6 +5685,27 @@ mod tests {
     }
 
     #[test]
+    fn a_key_bound_to_a_button_does_not_also_drive_its_trigger_or_stick() {
+        let keys = vec![key(b'C'), key(b'Z'), key(b'W'), key(b'I')];
+        let stock = stand_in_pad(&keys, VehicleSeat::None, None);
+        assert_eq!((stock.left_trigger, stock.right_trigger), (1.0, 1.0));
+        assert_eq!((stock.left_y, stock.right_y), (1.0, 1.0));
+        // C and I bound to buttons: their trigger and stick are let go, Z and W stay.
+        let bound = [(b'C', B), (b'I', X)];
+        for seat in [VehicleSeat::None, VehicleSeat::Passenger] {
+            let pad = stand_in_pad(&keys, seat, Some(&bound));
+            assert_eq!(pad.buttons & (B | X), B | X);
+            assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+            assert_eq!((pad.left_y, pad.right_y), (1.0, 0.0));
+        }
+        // At the wheel W is the gas, whatever C is bound to.
+        let pad = stand_in_pad(&[key(b'C'), key(b'W')], VehicleSeat::Driver, Some(&bound));
+        assert_eq!(pad.right_trigger, 1.0);
+        let pad = stand_in_pad(&[key(b'C')], VehicleSeat::Driver, Some(&bound));
+        assert_eq!((pad.right_trigger, pad.buttons), (0.0, B));
+    }
+
+    #[test]
     fn driver_vs_passenger_seat_remaps_throttle_pitch_and_mouse_buttons() {
         let keys = vec![key(b'W'), key(b'F'), key(0x20), key(0xA0), key(0xA2)];
         // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3.
@@ -5351,6 +5743,23 @@ mod tests {
             overlay_mouse_mapping(VehicleSeat::Driver, true, true, true, false),
             (0, 0.0, 0.0)
         );
+        // NVRT_WHEEL_HOLD: right mouse held while the wheel goes closed -> open -> stays held
+        // until right mouse comes up; the wheel opening with right mouse up sets nothing.
+        let mut latch = false;
+        let seq = [
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+            (false, false),
+            (false, true),
+        ];
+        let out: Vec<bool> = seq
+            .iter()
+            .map(|&(rmb, active)| wheel_hold_step(&mut latch, rmb, active))
+            .collect();
+        assert_eq!(out, [false, true, true, true, false, false]);
+
         // Passenger / None / AircraftPilot keep RMB -> LT, LMB -> RT.
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::Passenger, false, true, true, false),
@@ -5375,6 +5784,15 @@ mod tests {
         assert_eq!(pilot_pitch_down.left_y, -1.0);
         assert_eq!(pilot_pitch_down.left_trigger, 1.0);
         assert_eq!(pilot_pitch_down.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn wheel_hold_is_asked_for_with_exactly_one() {
+        // `asked_for!`: on only when `NVRT_WHEEL_HOLD` is exactly `1`, and the same answer
+        // on every call (read once).
+        let asked = std::env::var_os("NVRT_WHEEL_HOLD").is_some_and(|v| v == "1");
+        assert_eq!(wheel_hold(), asked);
+        assert_eq!(wheel_hold(), asked);
     }
 
     #[test]
@@ -5707,5 +6125,81 @@ mod raw {
         assert!(!raw_report(std::ptr::null(), &mut report));
         assert!(report.is_null());
         assert!(!raw_report(std::ptr::null(), std::ptr::null_mut()));
+    }
+}
+
+/// `NVRT_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
+/// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
+/// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
+/// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
+/// ends the hold within a second. Without the switch no page is mapped and nothing changes.
+///
+/// From Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0, ported to this fork.
+mod menu_share {
+    use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// "ZROX" in the address, 64 KiB aligned; the menu looks for the page here.
+    pub const ADDRESS: usize = 0x5A52_4F58_0000;
+    const MAGIC: u32 = 0x5A52_4F58;
+    const MENU_BUTTONS: u32 = UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
+
+    #[repr(C)]
+    struct Page {
+        magic: AtomicU32,
+        version: AtomicU32,
+        /// The host pads' buttons (GameInput bits), before any hold.
+        buttons: AtomicU32,
+        /// Written by the menu: 1 while it is open.
+        menu_open: AtomicU32,
+        /// Written by the menu: changes while it runs.
+        heartbeat: AtomicU32,
+    }
+
+    static PAGE: LazyLock<Option<&'static Page>> =
+        LazyLock::new(|| if super::super::trainer() { map() } else { None });
+    static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+    #[cfg(windows)]
+    fn map() -> Option<&'static Page> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh committed page at a fixed address, or null if it is taken.
+        let at = unsafe { VirtualAlloc(ADDRESS as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if at as usize != ADDRESS {
+            tracing::info!("trainer menu page not mapped (address taken)");
+            return None;
+        }
+        // SAFETY: committed, zeroed, ours for the process' life; only atomics live there.
+        let page = unsafe { &*(at as *const Page) };
+        page.version.store(1, Ordering::Relaxed);
+        page.magic.store(MAGIC, Ordering::Release);
+        tracing::info!("trainer menu page mapped (NVRT_TRAINER=1)");
+        Some(page)
+    }
+
+    #[cfg(not(windows))]
+    fn map() -> Option<&'static Page> {
+        None
+    }
+
+    /// Publishes the host pads' `buttons`; returns the buttons to hold back from the title.
+    pub fn exchange(buttons: u32) -> u32 {
+        let Some(page) = *PAGE else { return 0 };
+        page.buttons.store(buttons, Ordering::Release);
+        if page.menu_open.load(Ordering::Acquire) != 1 {
+            return 0;
+        }
+        let beat = page.heartbeat.load(Ordering::Acquire);
+        let mut last = BEAT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.0 != beat || last.1.is_none() {
+            *last = (beat, Some(now));
+        }
+        if last.1.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)) {
+            return 0;
+        }
+        MENU_BUTTONS
     }
 }

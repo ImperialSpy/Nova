@@ -1,13 +1,15 @@
 # Copy to `Nova.toml` (git-ignored) and point it at YOUR files.
 # Every path must be OUTSIDE the repository; the tools refuse otherwise.
 # Environment variables (shown below) take precedence over this file.
-# NVRT_CONFIG selects a different config file.
+# NVRT_CONFIG selects a different config file; NVRT_HOME moves the default
+# base folder from %LOCALAPPDATA%\Nova to another drive or folder.
 
 [paths]
 # Your own dump of the title.     env: NVRT_GAME_DIR
 game_dir = 'D:\Nova-data\game'
 
-# Derived data. Default: %LOCALAPPDATA%\Nova\cache.   env: NVRT_CACHE_DIR
+# Derived data. Default: <NVRT_HOME>\cache, else %LOCALAPPDATA%\Nova\cache.
+# env: NVRT_CACHE_DIR
 # cache_dir = 'D:\Nova-data\cache'
 
 # Wine: setting this directory opts in to sparse physical-page pool files.
@@ -16,7 +18,8 @@ game_dir = 'D:\Nova-data\game'
 # physical_pages_dir = 'D:\Nova-data\cache\physical-pages'
 
 # What titles save (persistent local storage), kept apart from the cache.
-# Default: %LOCALAPPDATA%\Nova\data.   env: NVRT_DATA_DIR
+# Default: <NVRT_HOME>\data, else %LOCALAPPDATA%\Nova\data.
+# env: NVRT_DATA_DIR
 # data_dir = 'D:\Nova-data\data'
 
 # Other Xbox Series titles used to test platform-level code.

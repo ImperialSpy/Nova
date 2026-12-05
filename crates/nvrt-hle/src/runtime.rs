@@ -9,9 +9,26 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Records where the title's main image is mapped. The title expects
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+/// The remote block (`nvrt_gpu::remote`) is told the image's extent too:
+/// the only memory its code patches may change.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
+    #[cfg(windows)]
+    if base != 0 {
+        let end = base as u64 + image_size(base) as u64;
+        nvrt_gpu::remote::set_title_image(base as u64, end);
+    }
     crate::image_watch::start(base);
+}
+
+/// The `SizeOfImage` of the image mapped at `base`.
+pub(crate) fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
 }
 
 pub fn main_image() -> Option<usize> {
@@ -99,14 +116,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 /// these images, so it cannot answer this itself.
 pub fn image_containing(address: usize) -> Option<usize> {
     let me = std::thread::current().id();
-    let size = |base: usize| -> usize {
-        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
-        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-        unsafe {
-            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-            ((nt + 0x50) as *const u32).read_unaligned() as usize
-        }
-    };
+    let size = image_size;
     let bases: Vec<usize> = {
         let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
         paths
@@ -330,38 +340,46 @@ pub fn title() -> Title {
 #[cfg(windows)]
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    let efficiency = std::env::var_os("NVRT_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+    if let Err(error) = set_console_power_throttling(efficiency) {
+        tracing::warn!(%error, "ProcessPowerThrottling opt-out failed");
+    }
+    // SAFETY: plain process timer setting.
+    unsafe { timeBeginPeriod(1) };
+    ahead_of_other_programs();
+    nvrt_gpu::place_process();
+}
+
+#[cfg(windows)]
+fn set_console_power_throttling(efficiency: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    // Also: the system does not run this process at reduced speed (its
-    // "efficiency mode": lower clock, the slow cores of a hybrid processor)
-    // when its window is not the one in front, as while its owner works in
-    // another window or streams. The console has eight cores alike and no
-    // such mode. `NVRT_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("NVRT_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
-        0
-    } else {
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+
+    // An explicit efficiency-mode choice leaves execution speed under system control.
+    let execution = if efficiency { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED };
+    let set = |mask| {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain settings for this process; `keep` outlives the call.
+        let ok = unsafe {
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32)
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+    match set(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution) {
+        // Windows 10 rejects the timer-resolution bit used on Windows 11.
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            if efficiency { Ok(()) } else { set(execution) }
+        }
+        result => result,
     }
-    ahead_of_other_programs();
-    nvrt_gpu::place_process();
 }
 
 /// The title's streaming thread runs below normal priority (on the console

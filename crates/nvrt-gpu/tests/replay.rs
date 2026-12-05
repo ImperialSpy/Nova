@@ -272,15 +272,19 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// Adds what the CPU gives to what was there, and writes it on.
 const ADD: &str = r#"
-#define RS "SRV(t0), DescriptorTable(UAV(u0)), UAV(u1)"
+#define RS "SRV(t0), DescriptorTable(UAV(u0, numDescriptors=2)), UAV(u2), SRV(t1)"
 ByteAddressBuffer from : register(t0);
 RWTexture2D<float4> image : register(u0);
-RWByteAddressBuffer sum : register(u1);
+RWByteAddressBuffer arena : register(u1);
+RWByteAddressBuffer sum : register(u2);
+ByteAddressBuffer directory : register(t1);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint at = (id.y * 16 + id.x) * 4;
-    uint v = from.Load(at) + sum.Load(at) * 3;
+    uint address = 0x10000 + at;
+    uint offset = directory.Load((address >> 16) * 4) + (address & 0xffff);
+    uint v = from.Load(at) + sum.Load(at) * 3 + arena.Load(offset);
     sum.Store(at, v);
     image[id.xy] = image[id.xy] + float4((v & 15) / 255.0, 0, 1 / 255.0, 1);
 }
@@ -539,6 +543,8 @@ struct Scene {
     _heap: ID3D12Heap,
     image: ID3D12Resource,
     sum: ID3D12Resource,
+    directory: ID3D12Resource,
+    arena: ID3D12Resource,
     arguments: ID3D12Resource,
     scratch: ID3D12Resource,
     budget: ID3D12Resource,
@@ -752,6 +758,7 @@ impl Scene {
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             let card = |size| committed(device, In::Card, &buffer_desc(size, uav), COMMON).0;
             let (sum, arguments, scratch, budget) = (card(1024), card(4096), card(4096), card(256));
+            let (directory, arena) = (card(16), card(2048));
             let shared = committed(device, In::Shared, &buffer_desc(70_000, uav), COMMON);
             let constants = committed(
                 device,
@@ -875,6 +882,8 @@ impl Scene {
                 _heap: memory,
                 image,
                 sum,
+                directory,
+                arena,
                 arguments,
                 scratch,
                 budget,
@@ -941,6 +950,18 @@ impl Scene {
                 None,
                 scene.cpu(7),
             );
+            let arena_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 2048 / 4,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(&scene.arena, None::<&ID3D12Resource>, Some(&arena_view), scene.cpu(8));
             scene
         }
     }
@@ -1317,6 +1338,10 @@ impl Scene {
                 let l = self.open(0);
                 self.texture_copy(&l, &self.fixed, 0);
                 self.texture_copy(&l, &self.other, 8192);
+                // A directory entry and arena uploaded before the captured frame.
+                self.constants.1.add(3072).cast::<u32>().write(16);
+                l.CopyBufferRegion(&self.directory, 4, &self.constants.0, 3072, 4);
+                l.CopyBufferRegion(&self.arena, 16, &self.texels.0, 0, 1024);
                 l.ResourceBarrier(&[moved(&self.fixed, TO, READ), moved(&self.other, TO, READ)]);
                 l.Close().unwrap();
                 self.send(&[&l]);
@@ -1334,7 +1359,10 @@ impl Scene {
                 self.rtvs.GetCPUDescriptorHandleForHeapStart(),
                 self.dsvs.GetCPUDescriptorHandleForHeapStart(),
             );
+            self.constants.1.add(2048).cast::<u64>().write(0);
+            l.SetPredication(&self.constants.0, 2048, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
             l.ClearRenderTargetView(rtv, &[0.1 * n as f32, 0.2, 0.3, 1.0], None);
+            l.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
             l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
             if enhanced_barriers(&self.device) {
                 let list: ID3D12GraphicsCommandList7 = l.cast().unwrap();
@@ -1384,6 +1412,12 @@ impl Scene {
             l.ResourceBarrier(&[moved(&self.other, READ, TO)]);
             l.ResourceBarrier(&[aliased(&self.other, &self.one)]);
             self.texture_copy(&l, &self.one, 16384);
+            // The same upload word now suppresses a conflicting texture copy.
+            self.constants.1.add(2048).cast::<u64>().write(1);
+            l.SetPredication(&self.constants.0, 2048, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            self.texture_copy(&l, &self.one, 8192);
+            l.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            l.CopyBufferRegion(&self.arena, 16, &self.texels.0, 16384, 4);
             l.ResourceBarrier(&[moved(&self.one, TO, READ)]);
             self.arguments(&l, ARGUMENTS);
             self.quad(&l, 4002, 256, 0);
@@ -1453,6 +1487,7 @@ impl Scene {
             let table = self.views.GetGPUDescriptorHandleForHeapStart().ptr + 7 * self.step as u64;
             l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             l.SetComputeRootUnorderedAccessView(2, self.sum.GetGPUVirtualAddress());
+            l.SetComputeRootShaderResourceView(3, self.directory.GetGPUVirtualAddress());
             for _ in 0..3 {
                 l.Dispatch(2, 2, 1);
                 l.ResourceBarrier(&[uav_barrier()]);
@@ -1769,12 +1804,14 @@ fn a_frame_is_recorded_and_replayed() {
         "{}",
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
-    let (mut syncs, mut clears) = (0, 0);
+    let (mut syncs, mut clears, mut predicates) = (0, 0, 0);
     play::listing(&folder, (0, u32::MAX), &mut |line| {
         syncs += usize::from(line.contains("GlobalSync"));
         clears += usize::from(line.contains("ClearUavFloat"));
+        predicates += usize::from(line.contains("Predication"));
     }).unwrap();
     assert_eq!(clears, 1, "one floating-point UAV clear captured");
+    assert_eq!(predicates, 4, "enabling and disabling predication twice");
     if enhanced_barriers(&device) {
         assert_eq!(syncs, 1, "one global synchronization call captured");
     }

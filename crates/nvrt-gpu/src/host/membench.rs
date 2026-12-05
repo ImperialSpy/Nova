@@ -42,13 +42,13 @@
 //! `cargo test -p nvrt-gpu --lib memory_bench_steady_state -- --ignored --nocapture`
 //!
 //! and the same with `NVRT_RELAY=2 NVRT_RELAY_COPY=1` for the relay's
-//! paths (`scripts/play-nvidia.ps1` sets both). `NVRT_MEMBENCH_STRICT=1`
+//! paths (`scripts/build-Nova.ps1` sets both). `NVRT_MEMBENCH_STRICT=1`
 //! also asserts that pressure lets go of what a spike made (the list pool,
 //! spare scratch, fetch buffers).
 
 use std::ffi::c_void;
 
-use windows_sys::Win32::System::Memory::{
+use crate::memcalls::sys::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
@@ -562,7 +562,7 @@ fn census() -> Vec<Item> {
 
 /// The process's working set and private bytes (committed), from Windows.
 fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
+    use crate::memcalls::ps::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

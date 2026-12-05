@@ -22,6 +22,7 @@ nvrt-shader = { path = "crates/nvrt-shader" }
 nvrt-formats = { path = "crates/nvrt-formats" }
 nvrt-pipeline = { path = "crates/nvrt-pipeline" }
 nvrt-game = { path = "crates/nvrt-game" }
+nvrt-simd = { path = "crates/nvrt-simd" }
 
 # External crates
 anyhow = "1.0.104"
@@ -79,6 +80,22 @@ codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p Nova --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
+# kept in its own folder so it does not evict the plain release build. Fat LTO
+# still optimises the program as one unit; several codegen units let the
+# compile before it use every core.
 [profile.diag]
 inherits = "release"
+codegen-units = 16
+
+# The quick build (`cargo build --locked --profile fast -p Nova`, and what
+# `scripts\build-Nova.ps1` makes unless given `-Build release`): release code
+# generation without the one-unit optimisation, for testing and development.
+# On a 48-thread PC (2026-12-03) a full build took less than 3 mins; a release
+# build takes 10-15 minutes.
+# The rust developers are adamant that this is slower, but I didn't notice any
+# significant FPS drop
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

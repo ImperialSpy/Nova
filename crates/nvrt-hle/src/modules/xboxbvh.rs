@@ -7,7 +7,7 @@
 //! copy operations directly to `nvrt_gpu::hwrt` (native host DXR 1.1).
 //!
 //! Ported from Leslie-d-a/Nova-HWRT 61e389e0; original by
-//! dakisback2/Nova-Linux ecc49d5b (GPL-3.0).
+//! dakisback2/Nova-Nvidia-Linux ecc49d5b (GPL-3.0).
 
 use std::ffi::c_void;
 

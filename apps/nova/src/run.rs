@@ -40,7 +40,7 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 
 /// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
 /// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
-/// Ported from upstream/Nova a3acc87 (Peter Bonanni).
+/// Ported from upstream Nova a3acc87 (Peter Bonanni).
 #[cfg(windows)]
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
@@ -66,7 +66,7 @@ fn check_startup_archive(path: &Path) -> Result<()> {
 const ARCHIVE_CHECK_ENV: &str = "NVRT_ARCHIVE_CHECK";
 
 /// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
-/// executable and under its `pack` folder. All 22 of the retail release's are RPF9 (counted by
+/// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
 /// superboynick in upstream/Nova#12), so one that is not is damaged. In
 /// upstream/Nova#3492 a resumed download had left a file of the right size with its first
 /// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
@@ -140,7 +140,7 @@ fn check_archives(title_dir: &Path, names: &[&str]) -> Result<()> {
     anyhow::ensure!(
         missing.is_empty(),
         "{} of the game's archives are not beside {}: {}. The title stops without them. Put the \
-         package's archives in the folder of the title's executable (`--set {ARCHIVE_CHECK_ENV}=0` \
+         package's archives in the title's folder (`--set {ARCHIVE_CHECK_ENV}=0` \
          starts anyway)",
         missing.len(),
         title_dir.display(),
@@ -253,7 +253,7 @@ fn changed_copy(exe: &Path) -> String {
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable this layer supports (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
+            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
             exe.display()
         ),
     }
@@ -345,15 +345,10 @@ pub fn run(
     use nvrt_hle::{HleResolver, HostPolicy};
     use nvrt_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // From here on the title's names (folder, executable, manifest) are
-    // written as `XboxRetailGame.01` in the log and in this window.
-    let exe_text = exe
-        .canonicalize()
-        .map_or_else(|_| exe.to_path_buf(), |p| crate::play::without_verbatim_prefix(&p));
-    nvrt_core::hide::title(&exe_text);
-
     if execute {
         check_cpu_features()?;
+        // RAY TRACING on the card's cores where it has them, for both launchers.
+        crate::play::prefer_hardware_rt_env();
     }
     // A title that relaunched itself: the old process must be gone first.
     nvrt_hle::modules::lifecycle::wait_for_previous();
@@ -364,7 +359,10 @@ pub fn run(
     if std::env::var("NVRT_CARD_CPU_FILE").as_deref() == Ok("1") {
         // cache_subdir enforces the asset policy; the absolute path survives
         // a title changing its process working directory after startup.
-        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        let folder = match crate::play::linux_tmpfs_mirrors() {
+            Some(folder) => folder,
+            None => cfg.cache_subdir("cpu-mirrors")?.canonicalize()?,
+        };
         nvrt_hle::cpu_mirror_files(folder)?;
     }
     // DLSS and frame generation (`NVRT_DLSS`, `NVRT_FRAMEGEN`): Streamline
@@ -373,6 +371,15 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = nvrt_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // `NVRT_ASPECT` is a Series X choice (F1 hides it on Series S): a value
+    // left from Series X would size the Series S UI targets for another
+    // width than its UI pool (`ui_pool_s_bytes`) and stop the title at start.
+    if asked.series_s && std::env::var_os("NVRT_ASPECT").is_some_and(|v| !v.is_empty()) {
+        println!("display        NVRT_ASPECT is left out on Series S (it is a Series X choice)");
+        // SAFETY: nothing else reads the environment yet; the output size is
+        // first asked for below.
+        unsafe { std::env::remove_var("NVRT_ASPECT") };
+    }
     // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
     // also when frame generation alone would keep it at the picture's size.
     if asked.fit_console() {
@@ -391,7 +398,39 @@ pub fn run(
         );
         asked.mode = mode;
     }
+    // Series S with the larger output (`NVRT_NATIVE_1440P`, and `NVRT_NATIVE_SIZE=3840x2160`)
+    // and DLSS: a scene no larger than the 1280x720 the title has room for.
+    let s_output = [native_1440p::width(), native_1440p::height()];
+    let s_larger = asked.series_s && asked.dlss && output_1440p;
+    let mode = if s_larger { asked.mode.for_series_s_output(s_output) } else { asked.mode };
+    if mode != asked.mode {
+        println!(
+            "upscaling      Series S at a {}x{} output: {} instead of {} (a scene of 1280x720 at most)",
+            s_output[0],
+            s_output[1],
+            mode.name(),
+            asked.mode.name()
+        );
+    }
+    let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = nvrt_hle::streamline::init(&asked);
+    if s_larger && !available.dlss {
+        // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
+        asked.mode = mode_asked;
+    }
+    // Series S with a larger output but no DLSS (not asked, off, or not available): the scene
+    // would be 2560x1440 and the title stops at boot with a scene of 1080 lines or more (cafe,
+    // #313). Keep the game's 1920x1080: the output patch is not written. Known here, before
+    // any patch: `available.dlss` is what `streamline::init` made of the files and the request.
+    if series_s_larger_output_left_out(asked.series_s, output_1440p, available.dlss) {
+        println!("display        Series S: NVRT_NATIVE_1440P left out: a larger output needs DLSS (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
+        // SAFETY: nothing else runs yet; the later readers (the patch below, the draw path) see it unset.
+        unsafe {
+            for v in ["NVRT_NATIVE_1440P", "NVRT_RENDER_1080P", "NVRT_NATIVE_SIZE"] {
+                std::env::remove_var(v);
+            }
+        }
+    }
     let pc_fsr = execute
         && !available.dlss
         && std::env::var("NVRT_PC_FSR").as_deref() == Ok("1")
@@ -404,22 +443,22 @@ pub fn run(
     let fsr_path = std::env::var_os("NVRT_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    // Series S keeps its established title dimensions. Series X uses the
-    // existing startup scale patch only when the host upscaler passed preflight.
-    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
     let (upscaler, changed) = upscaler_mode(
-        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
+        available.dlss || available.framegen || available.fsr_framegen || pc_fsr || fsr_path,
         // The PC upscaler takes the title's upscalings as DLSS does, so the
         // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
         // alone, as the combine did, left the title's FidelityFX path out
         // and no PC upscaler was ever made (NVRT_PC_FSR=1 run, 2026-11-29:
         // "upscaler available", then no context created). As AwkGrep256's c2717306 had it.
-        available.dlss || pc_mode,
+        available.dlss || pc_fsr,
         asked.series_s,
         asked.mode,
     );
     if pc_fsr {
         println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+        if let Some(mode) = upscaler {
+            nvrt_hle::streamline::host_upscale_mode(mode);
+        }
     }
     if let Some(why) = changed {
         println!("upscaling      {why}");
@@ -428,23 +467,34 @@ pub fn run(
     for (i, line) in nvrt_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    // Without a playback device the title freezes at the story's loading screen (issue #305).
-    if nvrt_hle::modules::audio::output::has_playback_device() == Some(false) {
-        use nvrt_hle::modules::audio::output::NO_OUTPUT_NOTICE;
-        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+    let audio = nvrt_hle::modules::audio::output::startup_notice();
+    if !audio.is_empty() {
+        let lines: Vec<_> = audio.iter().map(String::as_str).collect();
+        for (i, line) in lines.iter().enumerate() {
             println!("{}{line}", if i == 0 { "audio          " } else { "               " });
         }
-        nvrt_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+        nvrt_hle::start_notice::add(&lines);
     }
-    if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
+    if let Some(mode) = upscaler.filter(|_| fsr_path && !(asked.dlss || asked.framegen)) {
         println!("upscaling      the title's own FidelityFX at the {} scale (NVRT_FSR_PATH=1)", mode.name());
     }
-    if asked.any() {
+    if asked.dlss || asked.framegen {
         println!(
             "upscaling      DLSS {}, frame generation {}{}",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
             if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
+        );
+    }
+    if asked.reflex.enabled() || available.reflex {
+        println!(
+            "latency        NVIDIA Reflex {}{}",
+            if available.reflex {
+                if asked.reflex.enabled() { asked.reflex.name() } else { "on (with frame gen)" }
+            } else {
+                "asked, not available"
+            },
+            if available.reflex { ", pacing CPU submission with PCL markers" } else { "" }
         );
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
@@ -484,19 +534,41 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("NVRT_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("NVRT_NATIVE_1440P").as_deref() == Ok("1");
+    // The scene's size when the title draws it at the output's (no upscaler),
+    // for the budgets a wider one needs (`heap_budget::wide_scene`).
+    let mut full_scene = None;
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        // Series S: its UI pool grown as well (`native_1440p::prepare`).
+        let series_s = matches!(console, Console::SeriesS);
         if upscaler.is_some() && render_1080p {
             println!("display        NVRT_RENDER_1080P is left out: NVRT_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // DLSS off, or at DLAA: the scene is the title's own, at `w`x`h`.
+        let dlaa = std::env::var("NVRT_DLSS_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("dlaa"));
+        if !series_s && upscaler.is_none() && (!available.dlss || dlaa) {
+            full_scene = Some((w, h));
+        }
+        // The output is the title's own settings' (`native_1440p::prepare`).
+        // The host draws the frontend's legacy-canvas triangle by its size
+        // (`NVRT_NATIVE_OUTPUT`, `draw.rs`).
+        let output = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("NVRT_NATIVE_1440P", "1");
+            std::env::set_var("NVRT_NATIVE_OUTPUT", format!("{}x{}", output.0, output.1));
+        }
+        // The display mode reported to the title (`dxgi::display_size`)
+        // stays the 3840x2160 default, as on Series S, while the image lists
+        // it; an output of another shape is listed in its place in the image
+        // (`native_1440p::display_mode`), and reported the same.
+        if let Some((mode_w, mode_h)) = native_1440p::display_mode(output) {
+            // SAFETY: as above, nothing else runs yet.
+            unsafe {
+                std::env::set_var("NVRT_DISPLAY_MODE", format!("{mode_w}x{mode_h}"));
+            }
+            println!("display        mode {mode_w}x{mode_h} listed for the title in place of 3840x2160 (window, UI targets and upscaler at the output's size)");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
@@ -507,14 +579,14 @@ pub fn run(
                     native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr{}", native_1440p::width(), native_1440p::height(), mode.name(), if series_s { "-s" } else { "" }))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
-                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
+                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr{}", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height(), if series_s { "-s" } else { "" }))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -556,14 +628,30 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
+    // Room for a full-size scene on Series X, or for a larger output on
+    // Series S (`heap_budget`): the title's render-target heap (both) and its
+    // scene pool (both) made bigger, each in a folder of its own beside
+    // the others.
     let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
-        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+    let rt_heap = if series_x { &heap_budget::SERIES_X } else { &heap_budget::SERIES_S };
+    // Series S at 3840x2160 with DLSS: the Series X's sizes unless others are asked for.
+    let s_4k = !series_x && s_larger && available.dlss && s_output == [3840, 2160];
+    if s_4k {
+        println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
+    }
+    // A scene wider than the console's 2560x1440 (21:9 or 32:9 with DLSS off
+    // or at DLAA): both budgets as big as such a scene was seen to need.
+    let wide = full_scene.and_then(heap_budget::wide_scene).filter(|_| series_x);
+    if let Some((heap, pool)) = wide {
+        println!("memory         a scene wider than 2560x1440: render-target heap {heap} MB, scene pool {pool} MB (unless NVRT_RT_HEAP_MB or NVRT_SCENE_POOL_MB says otherwise)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap)
+        .or(s_4k.then_some(heap_budget::S_4K_RT_HEAP))
+        .or(wide.map(|(heap, _)| u64::from(heap) << 20))
+    {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
                 image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
             }
             Err(e) => {
@@ -573,7 +661,20 @@ pub fn run(
         },
         None => images,
     };
-    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+    let images = match heap_budget::scene_pool_s_asked().or(s_4k.then_some(heap_budget::S_4K_SCENE_POOL)).filter(|_| !series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
+            Ok(()) => {
+                println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_asked().or(wide.map(|(_, pool)| pool * 16)).filter(|_| series_x) {
         Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
             Ok(array) => {
                 println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
@@ -581,6 +682,20 @@ pub fn run(
             }
             Err(e) => {
                 println!("memory         the scene pool was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    // A smaller streaming heap (`NVRT_TILE_HEAP_MB`, off without it), for a PC with little RAM.
+    let images = match heap_budget::tile_heap_asked().filter(|_| series_x) {
+        Some(mb) => match heap_budget::prepare_tile_heap(&mut prepared, mb) {
+            Ok(()) => {
+                println!("memory         streaming heap {mb} MiB (stock 6236 MiB)");
+                image_folder_with(&images, &format!("tileheap{mb}"))?
+            }
+            Err(e) => {
+                println!("memory         the streaming heap was not made smaller: {e:#}");
                 images
             }
         },
@@ -657,9 +772,9 @@ pub fn run(
             title_dir.display(),
             if absent.len() == 1 { "it" } else { "them" },
         );
-        println!("missing dlls   {}", nvrt_core::hide::scrub(&message));
+        println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the game, at +0x2237178 during
+        // call into one (the game, build 1.0.2.1, at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -686,8 +801,7 @@ pub fn run(
     let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
-            "bound          {}: {} hle, {} host, {} title, {} missing",
-            nvrt_core::hide::scrub(name),
+            "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
             report.title,
@@ -705,19 +819,85 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = nvrt_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings only, nothing is detected: keyboard keys
-    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
-    // Xbox pictures otherwise. (Keys used to be drawn unless
-    // NVRT_PROMPTS said otherwise, so players on a pad saw keys.)
+    // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
+    // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
+    // or NVRT_PROMPTS is playstation, or a PlayStation pad is connected at
+    // the start (unless NVRT_PROMPTS is xbox), the title's own Xbox
+    // pictures otherwise. (Keys used to be drawn unless NVRT_PROMPTS said
+    // otherwise, so players on a pad saw keys.)
     if execute && keyboard_selected() {
-        show_keys_in_prompts(&image, build);
+        redraw_prompts(&image, build, nvrt_game::prompts::Style::KeyCaps);
+    } else if execute && playstation_selected() {
+        redraw_prompts(&image, build, nvrt_game::prompts::Style::PlayStation);
     } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+        println!(
+            "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, NVRT_PROMPTS is not playstation and no PlayStation pad is connected (or NVRT_PROMPTS is xbox)"
+        );
+    }
+    // The known build's graphics heap, for `NVRT_HEAP_TWIN=1` (experimental,
+    // off by default): with the switch off, or for another build, nothing
+    // changes (`nvrt-gpu`'s `heap_twin`).
+    #[cfg(windows)]
+    if execute && let Some(heap) = build.and_then(|b| b.graphics_heap) {
+        nvrt_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+    }
+    // `NVRT_CBV_ALIGN=1|2` with `NVRT_HEAP_TWIN=1` (experimental, off by
+    // default): the known build's constant buffers placed at 256 bytes
+    // (`nvrt_loader::cbv_align`), each place checked first.
+    #[cfg(windows)]
+    if execute
+        && let Some(cbv) = build.and_then(|b| b.cbv_align)
+        && nvrt_hle::cbv_align_level() > 0
+    {
+        use nvrt_loader::cbv_align::{Detour, Plan, Swap, install};
+        let swap = |p: &nvrt_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
+        let plan = Plan {
+            pool: cbv.pool.iter().map(swap).collect(),
+            view_block: Some(swap(&cbv.view_block)),
+            heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+            heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
+        };
+        let level = nvrt_hle::cbv_align_level();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the original executable's hash matched this build; the
+        // image stays mapped and nothing of it has run yet.
+        let done = unsafe { install(image.base(), size, level, &plan) };
+        println!(
+            "constants      at 256 bytes (NVRT_CBV_ALIGN={level}): {} of {} pool places{}",
+            done.pool,
+            plan.pool.len(),
+            if level >= 2 { format!(", per-view block {}, material heap {}", if done.view_block { "changed" } else { "left" }, if done.heap { "changed" } else { "left" }) } else { String::new() }
+        );
     }
     if execute {
         let size = image.info().size_of_image as usize;
+        // (`auto`: the known build's places, from `nvrt-game`.)
+        let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { nvrt_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe { nvrt_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
+    }
+    // No vignette when aiming or moving fast (NVRT_NO_AIM_VIGNETTE=1), no
+    // lens flare (NVRT_NO_LENS_FLARE=1).
+    #[cfg(windows)]
+    if execute {
+        use nvrt_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+        let size = image.info().size_of_image as usize;
+        type Apply = unsafe fn(usize, usize) -> Patched;
+        let asked: [(&str, &str, Apply); 2] = [
+            ("NVRT_NO_AIM_VIGNETTE", "no vignette when aiming or moving fast", apply_aim_vignette),
+            ("NVRT_NO_LENS_FLARE", "no lens flare", apply_lens_flare),
+        ];
+        for (name, what, apply) in asked {
+            if std::env::var(name).as_deref() != Ok("1") {
+                continue;
+            }
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            match unsafe { apply(image.base(), size) } {
+                Patched::Done => println!("title patch    {what} ({name}=1)"),
+                Patched::Differs => println!("title patch    {name} left out: the title's bytes are not the ones expected (another build?)"),
+                Patched::Failed(why) => println!("title patch    {name} left out: {why}"),
+            }
+        }
     }
     // Descriptor heap hooks (NVRT_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -792,6 +972,8 @@ pub fn run(
     }
     nvrt_loader::report_crashes();
     nvrt_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // A driver's compiler that faults while making a pipeline: the crash names the pipeline.
+    nvrt_loader::note_at_crash(nvrt_hle::running_calls_at_crash);
     nvrt_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { nvrt_hle::mousehook::install(image.base()) };
@@ -852,15 +1034,69 @@ pub fn run(
 /// (`NVRT_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`NVRT_MNK=1`).
 fn keyboard_selected() -> bool {
     keyboard_selected_by(std::env::var("NVRT_CONTROLS").ok().as_deref(), std::env::var("NVRT_MNK").ok().as_deref())
+        && !xbox_asked(std::env::var("NVRT_PROMPTS").ok().as_deref())
 }
 
 fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
     controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
 }
 
+/// `NVRT_PROMPTS=xbox`: the title's own Xbox pictures whatever CONTROLS and
+/// MOUSE AND KEYBOARD say (players on keyboard and mouse who know the pad's
+/// buttons better than our key caps).
+fn xbox_asked(prompts: Option<&str>) -> bool {
+    prompts.is_some_and(|p| p.eq_ignore_ascii_case("xbox"))
+}
+
+/// Whether the settings ask for PlayStation prompts, when they do not ask
+/// for keyboard ones: CONTROLS is DUALSENSE (`NVRT_CONTROLS=dualsense`),
+/// or `NVRT_PROMPTS=playstation` (a PlayStation pad through a remapper,
+/// say), or, unless `NVRT_PROMPTS=xbox`, a PlayStation pad connected at the
+/// start (the title reads its icon movie once, so a pad connected later
+/// changes nothing until the next start). Finding the pad used to wait for
+/// `NVRT_PROMPTS=auto`, so a DualSense player who had not set it saw Xbox
+/// buttons.
+fn playstation_selected() -> bool {
+    let prompts = std::env::var("NVRT_PROMPTS").ok();
+    match playstation_selected_by(std::env::var("NVRT_CONTROLS").ok().as_deref(), prompts.as_deref()) {
+        PadPrompts::PlayStation => true,
+        PadPrompts::Xbox => false,
+        PadPrompts::Find => {
+            let found = nvrt_hle::modules::gameinput::playstation_pad_present();
+            println!(
+                "prompts        {}",
+                if found { "a PlayStation pad is connected" } else { "no PlayStation pad connected" }
+            );
+            found
+        }
+    }
+}
+
+/// What the settings say of the pad prompts before any pad is looked for.
+#[derive(Debug, PartialEq, Eq)]
+enum PadPrompts {
+    PlayStation,
+    Xbox,
+    /// PlayStation buttons when a PlayStation pad is connected at the start.
+    Find,
+}
+
+fn playstation_selected_by(controls: Option<&str>, prompts: Option<&str>) -> PadPrompts {
+    let prompts = prompts.map(str::trim);
+    if controls.is_some_and(|c| c.eq_ignore_ascii_case("dualsense"))
+        || prompts.is_some_and(|p| p.eq_ignore_ascii_case("playstation"))
+    {
+        PadPrompts::PlayStation
+    } else if prompts.is_some_and(|p| p.eq_ignore_ascii_case("xbox")) {
+        PadPrompts::Xbox
+    } else {
+        PadPrompts::Find
+    }
+}
+
 #[cfg(test)]
 mod prompt_choice_tests {
-    use super::keyboard_selected_by;
+    use super::{PadPrompts, keyboard_selected_by, playstation_selected_by};
 
     /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
     #[test]
@@ -872,25 +1108,76 @@ mod prompt_choice_tests {
         assert!(!keyboard_selected_by(Some("gamepad"), None));
         assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
     }
+
+    /// `NVRT_PROMPTS=xbox` keeps the Xbox pictures; other values do not ask for them.
+    #[test]
+    fn xbox_pictures_when_asked() {
+        assert!(super::xbox_asked(Some("xbox")));
+        assert!(super::xbox_asked(Some("Xbox")));
+        assert!(!super::xbox_asked(Some("playstation")));
+        assert!(!super::xbox_asked(None));
+        assert_eq!(playstation_selected_by(None, Some("xbox")), PadPrompts::Xbox);
+    }
+
+    /// PlayStation buttons with CONTROLS DUALSENSE or NVRT_PROMPTS=playstation; the
+    /// keyboard modes are asked first, so they still give keys.
+    #[test]
+    fn playstation_buttons_with_dualsense_or_when_asked() {
+        assert_eq!(playstation_selected_by(Some("dualsense"), None), PadPrompts::PlayStation);
+        assert_eq!(playstation_selected_by(None, Some("playstation")), PadPrompts::PlayStation);
+        assert_eq!(playstation_selected_by(Some("gamepad"), Some("PlayStation")), PadPrompts::PlayStation);
+        assert_eq!(playstation_selected_by(Some("dualsense"), Some("xbox")), PadPrompts::PlayStation);
+    }
+
+    /// With nothing set (or `auto`, or a value it does not know) the connected pad
+    /// decides; NVRT_PROMPTS=xbox keeps the title's pictures whatever is connected.
+    #[test]
+    fn the_connected_pad_decides_unless_xbox_is_asked() {
+        assert_eq!(playstation_selected_by(None, None), PadPrompts::Find);
+        assert_eq!(playstation_selected_by(Some("gamepad"), None), PadPrompts::Find);
+        assert_eq!(playstation_selected_by(None, Some("auto")), PadPrompts::Find);
+        assert_eq!(playstation_selected_by(None, Some("")), PadPrompts::Find);
+        assert_eq!(playstation_selected_by(Some("keyboard"), Some("keys")), PadPrompts::Find);
+        assert_eq!(playstation_selected_by(None, Some("xbox")), PadPrompts::Xbox);
+        assert_eq!(playstation_selected_by(Some("gamepad"), Some(" XBox ")), PadPrompts::Xbox);
+    }
 }
 
+/// Places the hook that redraws the title's Xbox button pictures in `style`:
+/// key caps or a PlayStation pad's buttons.
 #[cfg(windows)]
-fn show_keys_in_prompts(
+fn redraw_prompts(
     image: &nvrt_loader::LoadedImage,
     build: Option<&nvrt_game::KnownBuild>,
+    style: nvrt_game::prompts::Style,
 ) {
+    use nvrt_game::prompts::Style;
+    let what = match style {
+        Style::KeyCaps => "keyboard keys",
+        Style::PlayStation => "PlayStation symbols",
+    };
     let Some(build) = build else {
-        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        println!("prompts        gamepad pictures: {what} require a known build");
         return;
     };
-    if !nvrt_hle::modules::gameinput::uses_stock_key_prompts() {
-        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
-        return;
+    if style == Style::KeyCaps {
+        if !nvrt_hle::modules::gameinput::uses_stock_key_prompts() {
+            println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+            return;
+        }
+        // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in
+        // pad's own keys whatever was bound (#76). Read once, here: a key bound
+        // while playing shows after the next start.
+        if let Some(keys) = nvrt_hle::modules::gameinput::prompt_keys() {
+            nvrt_game::prompts::use_bound_keys(keys);
+        }
+        // Letters as the player's keyboard prints them (Z for forward on AZERTY).
+        nvrt_game::prompts::use_printed_letters(nvrt_hle::modules::gameinput::printed_letters());
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
-    match unsafe { nvrt_game::prompts::hook::install(image, build.key_prompts) } {
-        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+    match unsafe { nvrt_game::prompts::hook::install(image, build.key_prompts, style) } {
+        Ok(()) => println!("prompts        {what}: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
 }
@@ -901,6 +1188,15 @@ fn show_keys_in_prompts(
 fn diagnostics(image: &nvrt_loader::LoadedImage, cfg: &nvrt_core::Config) {
     nvrt_loader::dump_stacks_on_schedule();
     nvrt_loader::profile_on_schedule(nvrt_hle::frame_phase);
+    // `NVRT_PROFILE=1`: the sampling profiler, its files beside the log
+    // (`Nova play` names one), else in `<cache>/logs`.
+    nvrt_loader::sample_on_request(|| {
+        let beside_log = std::env::var_os("NVRT_LOG_FILE")
+            .filter(|p| !p.is_empty())
+            .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
+            .filter(|dir| !dir.as_os_str().is_empty());
+        beside_log.or_else(|| cfg.cache_subdir("logs").ok())
+    });
     nvrt_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
@@ -996,7 +1292,7 @@ fn timers(base: usize, size: usize) {
 /// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
 /// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
 /// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
-/// set, its thread leaves before it counts (found in upstream/Nova#1428). Set here
+/// set, its thread leaves before it counts (found in #1428). Set here
 /// only for the image this was read from: the trap must be where it was found. Set again every
 /// half second, as the title may clear it while it starts. `NVRT_TITLE_WATCHDOG=1`: the
 /// title's watchdog is left alone.
@@ -1335,6 +1631,26 @@ mod absent_tests {
     }
 }
 
+/// Whether Series S's larger output (`NVRT_NATIVE_1440P`, `NVRT_RENDER_1080P`) is left out:
+/// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
+/// a scene of 1080 lines or more). Series X is not affected.
+fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
+    series_s && output_1440p && !dlss_available
+}
+
+#[cfg(test)]
+mod larger_output_tests {
+    use super::series_s_larger_output_left_out as left_out;
+
+    #[test]
+    fn series_s_larger_output_needs_dlss() {
+        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS: left out");
+        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS: applied");
+        assert!(!left_out(false, true, false), "Series X, no DLSS: unchanged");
+        assert!(!left_out(true, false, false), "Series S, no larger output asked: nothing to leave out");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::ffi::c_void;
@@ -1375,6 +1691,14 @@ mod tests {
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"),
         )
         .unwrap();
+        // Wine's version.dll carries its builtin mark after the DOS header,
+        // and Wine's loader answers a file with that mark with the builtin it
+        // already has loaded. Without the mark the copy loads as a DLL of its
+        // own, as it does on Windows, which has no such mark.
+        const WINE_BUILTIN: &[u8] = b"Wine builtin DLL";
+        if bytes.get(0x40..0x40 + WINE_BUILTIN.len()) == Some(WINE_BUILTIN) {
+            bytes[0x40..0x40 + WINE_BUILTIN.len()].fill(0);
+        }
         bytes.extend_from_slice(tag);
         std::fs::write(dir.join(name), bytes).unwrap();
     }
@@ -1896,7 +2220,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod startup_archive_tests {
-    /// The retail release is known with its startup archive, which is checked before the title
+    /// Series 1.0.2.1 is known with its startup archive, which is checked before the title
     /// runs: an RPF9 one passes; another file, one too short and none at all are named.
     #[test]
     fn the_startup_archive_is_checked_before_the_title_runs() {

@@ -85,6 +85,25 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// What this pipeline was waited for so far, in milliseconds
+    /// ([`wait_once`]): its draws stop waiting once its once-cap is spent.
+    /// Approximate under races (two threads may wait on it at once, each
+    /// taking what was left): the cap bounds the blast radius, not the
+    /// accounting.
+    waited_ms: AtomicU64,
+    /// Moved to the front of the workers' queue for a draw waiting on it
+    /// ([`Queue::expedite`]); cleared when it is queued afresh.
+    expedited: AtomicBool,
+    /// Holds one of the [`KEPT_UP`] places: its worker stays at the title's
+    /// priority while its draws are dropped ([`keep_up`]).
+    kept_up: AtomicBool,
+    /// Its shaders without the state ([`family_of`]): the title's pipelines of
+    /// one family differ only in their state ([`warm_siblings`]).
+    family: u64,
+    /// Queued ahead because a sibling was used ([`warm_siblings`]), and taken
+    /// by a worker from [`Queue::siblings`].
+    sibling: AtomicBool,
+    was_sibling: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -141,15 +160,10 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
     }
 }
 
-/// Skipping of ray-tracing compute passes while the structure builder is off
-/// (on by default; `NVRT_RT_SKIP_DEAD=0` / `NVRT_RT_SKIP_GATHER_COPY=0`
-/// keep them). Every ray they trace misses, so they only cost card time.
-/// Independent of `NVRT_BVH_NO_HIT`; always off when `NVRT_BVH_BUILDER=1`
-/// or hardware ray tracing is on.
-///
-/// RTX 4070 Ti SUPER, 1440p without an upscaler, the same view held for 85 s
-/// in two runs: the title's lists took 31.9 ms of card time a frame instead of
-/// 33.4 (26.7 -> 28.0 fps).
+/// Configuration for opt-in skipping of ray-tracing compute passes while the
+/// structure builder is off. Independently selectable from `NVRT_BVH_NO_HIT`
+/// so miss-only shaders and skipped producers can be A/B compared separately
+/// against the same baseline; always off when `NVRT_BVH_BUILDER=1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
@@ -163,8 +177,8 @@ impl DeadRtPolicy {
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
-        let skip_dead = !builder_on && skip_dead_env.is_none_or(|v| v != "0");
-        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_none_or(|v| v != "0");
+        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
             skip_gather_copy,
@@ -185,7 +199,7 @@ impl DeadRtPolicy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
                     skip_gather_copy = policy.skip_gather_copy,
-                    "ray-tracing compute passes skipped while ray tracing is off"
+                    "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
             }
             policy
@@ -242,7 +256,7 @@ fn leave_out() -> &'static [String] {
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`): programs of one 64-lane wave a group, which a
+/// and `_Tiled_LocalLights`, the title, 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`nvrt_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
@@ -305,7 +319,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// map, which the title dispatches once: a dispatch dropped while its pipeline
 /// was still being made left the faces without their skin, eyes and teeth
 /// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
-/// TaynanGT's fork #372; avatarmanz/Nova-7900XTX#166). Made at creation it
+/// TaynanGT/Vice-Tay#372; avatarmanz/Nova-7900XTX#166). Made at creation it
 /// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
@@ -346,6 +360,7 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
+        let family = family_of(&key);
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
@@ -376,6 +391,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -384,6 +400,11 @@ impl Pending {
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
             driver_oom: AtomicBool::new(false),
+            expedited: AtomicBool::new(false),
+            kept_up: AtomicBool::new(false),
+            family,
+            sibling: AtomicBool::new(false),
+            was_sibling: AtomicBool::new(false),
         }
     }
 
@@ -470,6 +491,10 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    fn queues_early_as_screen(&self) -> bool {
+        self.screen && screens_first() && screen_early()
+    }
+
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
@@ -608,15 +633,15 @@ fn wait_all() -> bool {
 /// Skinned pipelines seen ([`character_wait`]).
 static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
-/// `NVRT_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
-/// when the title creates it, not only once a draw asks for it, so it is not
+/// `NVRT_SCREEN_EARLY=0` disables: a pass over the screen goes in the screen list
+/// when the title creates it (default on), not only once a draw asks for it, so it is not
 /// queued behind the slow list or behind the requests of other draws. Screen
 /// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
 /// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
-/// it. Off by default.
+/// it.
 fn screen_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NVRT_SCREEN_EARLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_SCREEN_EARLY").is_none_or(|v| v != "0"))
 }
 
 /// Pipelines queued and not made yet.
@@ -625,6 +650,11 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `p` is left out on purpose ([`left_out`]): its draws are skipped, not dropped.
+pub(crate) fn is_left_out(p: &Pending) -> bool {
+    p.left_out.is_some()
+}
 
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
@@ -646,7 +676,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
+        first_use(p);
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -655,11 +685,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it.
+            if big_aside(p) {
+                dropped(p, frame);
+            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+                // Made here, or waited for while a worker makes it: that
+                // worker runs at the title's priority meanwhile ([`boost`]).
+                // (The dispatch's thread waits on the build's lock, and a
+                // worker at the lowest priority behind a title that keeps
+                // every core busy kept it there for seconds.)
                 let began = Instant::now();
+                if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+                    boost(p, true);
+                }
                 p.make();
-                compute_spent(frame, began.elapsed());
+                if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+                    boost(p, false);
+                }
+                let waited = began.elapsed();
+                if crate::bench::on() {
+                    crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
+                }
+                compute_spent(frame, waited);
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
@@ -676,6 +722,40 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         screen_drawn(p);
     }
     p.made.get()?.as_ref()
+}
+
+/// A draw or dispatch asked for `p` for the first time: noted for the next
+/// launch's early list, and, when it is new to that list and not made yet,
+/// its siblings are queued ahead ([`warm_siblings`]).
+fn first_use(p: &Arc<Pending>) {
+    if p.sibling.load(Ordering::Relaxed) {
+        SIBLINGS_ASKED.fetch_add(1, Ordering::Relaxed);
+        if p.made.get().is_some() {
+            SIBLINGS_READY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if super::library::note_used(&p.key) && p.made.get().is_none() {
+        warm_siblings(p);
+    }
+}
+
+/// `NVRT_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
+/// compute programs at least that big are dropped until their pipeline is made, the frames go on.
+/// The title's programs that shade what rays hit (`CS_RaytracingResolve`, some 58-79 KB each) took
+/// the driver 2-5 s apiece, and a frame that met one stood as long: 8-11 times in runs of one to
+/// two minutes, none in three later ones with 40000 (RTX 4080, Ryzen 7 9800X3D, 30 Nov 2026; their
+/// caches were also warmer). Programs below the size are waited for as before, which a first
+/// start still shows. A dispatch made only once is lost if
+/// its program is that big: not for the first scene's and the passes over the screen.
+fn big_aside(p: &Pending) -> bool {
+    static FROM: OnceLock<usize> = OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("NVRT_RT_BIG_ASIDE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    from > 0
+        && p.graphics.is_none()
+        && !p.screen
+        && !p.scene_input
+        && crate::hwrt::requested()
+        && p.shaders.iter().any(|s| s.container.len() >= from)
 }
 
 /// The host pipeline if it is made; otherwise queues it (on first use) and
@@ -849,11 +929,126 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
-        return Arc::new(p);
+    let p = if !prefetch_on() || !super::library::wanted_early(&p.key) {
+        Arc::new(p)
+    } else {
+        let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_or_insert_default().entry(p.key.clone()) {
+            std::collections::hash_map::Entry::Occupied(made_ready) => return made_ready.get().clone(),
+            std::collections::hash_map::Entry::Vacant(new) => new.insert(Arc::new(p)).clone(),
+        }
+    };
+    note_family(&p);
+    p
+}
+
+/// The family of the shaders hashed so far into a pipeline's key (stages
+/// and shader hashes, before its state).
+fn family_of(shaders: &blake3::Hasher) -> u64 {
+    let hash = shaders.finalize();
+    let bytes: [u8; 8] = hash.as_bytes()[..8].try_into().expect("32 bytes");
+    u64::from_le_bytes(bytes)
+}
+
+/// The title's graphics pipelines by family ([`Pending::family`]): the same
+/// shaders with other state (blend, depth, targets, topology).
+static FAMILIES: Mutex<Option<std::collections::HashMap<u64, Vec<std::sync::Weak<Pending>>>>> = Mutex::new(None);
+
+/// Pipelines queued ahead as siblings ([`warm_siblings`]), those of them a
+/// draw asked for later, and those it found made.
+static SIBLINGS: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_ASKED: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_READY: AtomicU64 = AtomicU64::new(0);
+
+/// Notes a pipeline the title created in its family.
+fn note_family(p: &Arc<Pending>) {
+    if p.graphics.is_none() || p.shaders.is_empty() || siblings_most() == 0 {
+        return;
     }
-    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let mut families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    let family = families.get_or_insert_default().entry(p.family).or_default();
+    family.push(Arc::downgrade(p));
+    // (Pipelines the title has released leave the list now and then.)
+    if family.len() >= 16 && family.len().is_power_of_two() {
+        family.retain(|q| q.strong_count() > 0);
+    }
+}
+
+/// `NVRT_PIPELINE_SIBLINGS=n`: at most n siblings queued for one first
+/// use (default 8; 0: none, as before).
+fn siblings_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| siblings_most_from(std::env::var("NVRT_PIPELINE_SIBLINGS").ok().as_deref()))
+}
+
+fn siblings_most_from(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(8).min(64)
+}
+
+/// The siblings of `p` to make ahead: the title's other pipelines of its
+/// family that are not queued, made or left out, at most `most`, in the
+/// order the title created them.
+fn siblings_of(p: &Arc<Pending>, family: &[std::sync::Weak<Pending>], most: usize) -> Vec<Arc<Pending>> {
+    family
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|q| {
+            !Arc::ptr_eq(q, p)
+                && q.key != p.key
+                && q.left_out.is_none()
+                && q.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                && q.made.get().is_none()
+                && !q.retry_waits()
+        })
+        .take(most)
+        .collect()
+}
+
+/// Predictive warming: a draw asked for `p`, a pipeline no run drew with
+/// before, and it is not made. The title creates a material's pipelines with
+/// its other states (another pass, blend or target) well before it draws
+/// with them, but they are made only at their first draw: a camera cut to a
+/// character or a place not seen yet brought each of them in turn, a frame
+/// held up to half a second for each (42 of 45 frames of 380-620 ms in a
+/// player's sessions came with pipeline creations or first binds). Its
+/// siblings are queued now, behind everything a draw asked for and the early
+/// list, a few workers at a time ([`sibling_limit`]), so that the next draws
+/// of the family find them made or under way.
+fn warm_siblings(p: &Arc<Pending>) {
+    let most = siblings_most();
+    if most == 0 || p.graphics.is_none() || !workers() {
+        return;
+    }
+    let siblings = {
+        let families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(family) = families.as_ref().and_then(|f| f.get(&p.family)) else { return };
+        siblings_of(p, family, most)
+    };
+    if siblings.is_empty() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued: u64 = 0;
+    for q in &siblings {
+        if queue.push_sibling(q) {
+            queued += 1;
+        }
+    }
+    drop(queue);
+    if queued == 0 {
+        return;
+    }
+    PEAK.fetch_max(WAITING.fetch_add(queued, Ordering::Relaxed) + queued, Ordering::Relaxed);
+    let before = SIBLINGS.fetch_add(queued, Ordering::Relaxed);
+    if (before + queued).ilog2() != before.checked_ilog2().unwrap_or(u32::MAX) {
+        tracing::info!(
+            queued = before + queued,
+            asked_for = SIBLINGS_ASKED.load(Ordering::Relaxed),
+            found_made = SIBLINGS_READY.load(Ordering::Relaxed),
+            "pipelines queued ahead with a sibling's first draw (NVRT_PIPELINE_SIBLINGS=0: not)"
+        );
+    }
+    AVAILABLE.notify_all();
 }
 
 /// At the title's first pipeline: the early list's pipelines are described
@@ -889,6 +1084,24 @@ fn prefetch() {
     });
 }
 
+/// A draw under the console's sample mask asked for the masked variant of the title pipeline
+/// `plain` for the first time: noted on the early list under the plain pipeline's key, which
+/// is known when the title creates the pipeline (the variant's own is not, until a draw).
+pub(crate) fn masked_drawn(plain: &Pending) {
+    super::library::note_used(&super::library::masked_entry(&plain.key));
+}
+
+/// Whether an earlier run drew with the sample-mask variant of `plain`: made at creation then,
+/// as the plain one. Nutro_Bot (RTX 5080, 2026-12-03): after a full preload plain pipelines
+/// took ~6 ms in play, the masked variants ~440 ms each (some over 1 s), none made ahead.
+/// `NVRT_MASKED_EARLY=0`: made on the first masked draw only, as before.
+pub(crate) fn masked_wanted(plain: &Pending) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_MASKED_EARLY").is_none_or(|v| v != "0"))
+        && plain.left_out.is_none()
+        && super::library::listed(&super::library::masked_entry(&plain.key))
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
@@ -901,7 +1114,7 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    let screen = p.screen && screens_first() && screen_early();
+    let screen = p.queues_early_as_screen();
     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
@@ -950,7 +1163,7 @@ fn base_priority(screens_only: bool) -> i32 {
 fn boost(p: &Pending, up: bool) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
     };
     if !boosting() {
         return;
@@ -964,7 +1177,9 @@ fn boost(p: &Pending, up: bool) {
     // worker that moved on meanwhile takes its base again at its next
     // pipeline.
     unsafe {
-        let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+        // The full right: Wine refuses a priority change through a handle
+        // with only the limited one, which Windows accepts.
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
         if thread.is_null() {
             return;
         }
@@ -1090,8 +1305,178 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
     left
 }
 
+/// `NVRT_PIPELINE_WAIT_ONCE_MS=<ms>`: the most one pipeline is waited for
+/// in the whole run, passes over the screen included; past the cap its draws
+/// are dropped at once while the workers build it. The frame's budget is
+/// shared by what asks in a frame, so a slow pipeline bound every frame takes
+/// it again every frame (fxceless/Nova-fork#1181: a median of 761 ms a
+/// frame, 1.3 fps, under vkd3d-proton), and re-waits nearly never pay: every
+/// screen wait that ran out its 10 s once ran out again (55 waits, 550 s; 34
+/// of the 43 waits after such a one too), while every wait under 5 s got its
+/// pipeline. Off (unset or 0): the frame's budget alone, as before, except
+/// for draws that have a fallback ([`draw_once`], on by default).
+fn wait_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| wait_once_from(std::env::var("NVRT_PIPELINE_WAIT_ONCE_MS").ok().as_deref()))
+}
+
+/// See [`wait_once`].
+fn wait_once_from(asked: Option<&str>) -> Option<Duration> {
+    let ms = asked?.trim().parse::<u64>().ok()?;
+    (ms > 0).then_some(Duration::from_millis(ms))
+}
+
+/// What is left of a pipeline's once-wait (`None`: no once-cap).
+fn wait_once_left(cap: Option<Duration>, waited_ms: u64) -> Option<Duration> {
+    cap.map(|cap| cap.saturating_sub(Duration::from_millis(waited_ms)))
+}
+
+/// Pipelines whose once-wait is spent ([`once_cap`]), since the start.
+static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// What a draw that has a fallback ([`has_fallback`]) waits for its pipeline
+/// in the whole run, by default.
+const DRAW_ONCE_MS: u64 = 100;
+
+/// `NVRT_PIPELINE_DRAW_ONCE_MS=<ms>`: [`wait_once`] for the draws that
+/// have a fallback alone ([`DRAW_ONCE_MS`] unless set; 0: they wait within
+/// the frame's budget alone, as before). Since [`wait_all`] (on by default)
+/// no draw has one: every draw waits for its pipeline, and this is for
+/// `NVRT_PIPELINE_WAIT_ALL=0`.
+///
+/// A pipeline the pipeline library holds is there in about 11 ms; one the
+/// driver compiles took 580 to 720 ms on average (an RTX 4090, #2580). The
+/// frame's half second of budget rarely got such a one: the frame was held
+/// 500 ms, its draws were dropped all the same, and the next frame waited
+/// again for the rest of the compile. In a player's sessions on an RTX 5080,
+/// 42 of the 45 single frames of 380 to 620 ms came in a second with pipeline
+/// creations or first binds, and in those seconds the recording threads spent
+/// 400 to 650 ms a frame (140 to 190 in other seconds) while the card was
+/// idle. With a cap, a pipeline is waited for its library load or its
+/// translation, then its draws are dropped while the driver compiles it, a
+/// few frames instead of one frame held for half a second: the same time
+/// without it on the screen, with the picture still moving.
+fn draw_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| draw_once_from(std::env::var("NVRT_PIPELINE_DRAW_ONCE_MS").ok().as_deref()))
+}
+
+/// See [`draw_once`]: unset or not a number, the default.
+fn draw_once_from(asked: Option<&str>) -> Option<Duration> {
+    let ms = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DRAW_ONCE_MS);
+    (ms > 0).then_some(Duration::from_millis(ms))
+}
+
+/// Whether a draw with `p` has a fallback for the frames its pipeline is not
+/// made: a graphics draw, dropped, is drawn again in the next frame. Not a
+/// pass over the screen (the title fills its lighting tables with such draws
+/// once, at the world's first frame) or a first-scene producer, not a skinned
+/// mesh waited for as one ([`character_wait`]), and not a dispatch (a compute
+/// pass the title runs once, when a scene changes; #2580, which stopped
+/// those waits too, left a cold run's shadowed surfaces black and was
+/// reverted). And none while every draw waits for its pipeline ([`wait_all`],
+/// on by default: whole stands of trees went missing for a second).
+fn has_fallback(p: &Pending) -> bool {
+    has_fallback_with(p, wait_all())
+}
+
+fn has_fallback_with(p: &Pending, wait_all: bool) -> bool {
+    p.graphics.is_some() && !p.screen && !p.character && !wait_all
+}
+
+/// The most `p`'s draws wait for it in the whole run (`None`: no cap):
+/// the shorter of [`wait_once`] and, for a draw that has a fallback,
+/// [`draw_once`].
+fn once_cap(p: &Pending) -> Option<Duration> {
+    once_cap_for(wait_once(), draw_once(), has_fallback(p))
+}
+
+fn once_cap_for(all: Option<Duration>, draws: Option<Duration>, fallback: bool) -> Option<Duration> {
+    match (all, draws.filter(|_| fallback)) {
+        (Some(all), Some(draws)) => Some(all.min(draws)),
+        (all, draws) => all.or(draws),
+    }
+}
+
+/// `NVRT_PIPELINE_WAITED_FIRST=0`: a pipeline a draw waits on keeps its
+/// place among the requests, as before ([`Queue::expedite`]). On by default.
+fn waited_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_WAITED_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Workers kept at the title's priority after a wait for a draw that has a
+/// fallback ([`keep_up`]).
+static KEPT_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// `NVRT_PIPELINE_BOOST_KEEP=n`: how many workers at most stay at the
+/// title's priority for pipelines whose draws are dropped (default 2; 0: none,
+/// the priority goes back when the wait ends, as before).
+fn keep_up_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| keep_up_most_from(std::env::var("NVRT_PIPELINE_BOOST_KEEP").ok().as_deref()))
+}
+
+fn keep_up_most_from(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(2).min(16)
+}
+
+/// After a wait for `p` ended without it: whether the worker making it
+/// (or the one that takes it) keeps the title's priority until it is made.
+/// A waiting draw raises that worker ([`boost`], #283), but a draw that has a
+/// fallback waits a short while ([`draw_once`]) and its draws are dropped for
+/// the rest of the compile: back at the lowest priority, behind a title that
+/// keeps every core busy, the compile takes longer and the frames go without
+/// it longer. At most [`keep_up_most`] workers at once.
+fn keep_up(p: &Pending) -> bool {
+    keep_up_with(p, has_fallback(p), &KEPT_UP, keep_up_most())
+}
+
+fn keep_up_with(p: &Pending, fallback: bool, kept: &AtomicUsize, most: usize) -> bool {
+    let gone = |p: &Pending| {
+        p.made.get().is_some() || p.retry_waits() || p.queue_state.load(Ordering::SeqCst) == NOT_QUEUED
+    };
+    if !boosting() || !fallback || gone(p) {
+        return false;
+    }
+    if p.kept_up.load(Ordering::SeqCst) {
+        return true;
+    }
+    if kept.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < most).then_some(n + 1)).is_err() {
+        return false;
+    }
+    if p.kept_up.swap(true, Ordering::SeqCst) {
+        // Another draw's wait took a place for it meanwhile.
+        kept.fetch_sub(1, Ordering::SeqCst);
+        return true;
+    }
+    // Made (or put off) meanwhile, its worker may have let it go before the
+    // place was taken: given back here then.
+    if gone(p) {
+        let_down_with(p, kept);
+        return false;
+    }
+    true
+}
+
+/// `p` is made (or put off): its place among the [`KEPT_UP`] is free.
+fn let_down(p: &Pending) {
+    let_down_with(p, &KEPT_UP);
+}
+
+fn let_down_with(p: &Pending, kept: &AtomicUsize) {
+    if p.kept_up.swap(false, Ordering::SeqCst) {
+        kept.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    wait_capped(p, frame, once_cap(p));
+}
+
+/// As [`wait`], with `once` as the most `p` is waited for in the run.
+fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
@@ -1099,6 +1484,12 @@ fn wait(p: &Pending, frame: u64) {
     let budget = if screen { screen_budget() } else { wait_budget() };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
+        return;
+    }
+    // A pipeline whose once-wait is spent is not waited for again: its draws
+    // drop at once while the workers build it.
+    let once_left = wait_once_left(once, p.waited_ms.load(Ordering::Relaxed));
+    if once_left.is_some_and(|left| left.is_zero()) {
         return;
     }
     if !screen
@@ -1115,6 +1506,8 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        // (Within what is left of its once-wait too.)
+        let room = [room, once_left].into_iter().flatten().min();
         reserve_wait(&mut spent, frame, budget, room, shared)
     };
     if left.is_zero() {
@@ -1122,15 +1515,37 @@ fn wait(p: &Pending, frame: u64) {
     }
     let started = Instant::now();
     // A draw waits: the worker making it runs at the title's priority
-    // meanwhile ([`boost`]).
+    // meanwhile ([`boost`]), and one not begun yet goes before the other
+    // requests ([`Queue::expedite`]).
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
+    if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
+    }
     let timed_out = wait_for_pipeline(p, started, left);
-    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
         boost(p, false);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(elapsed, p.made.get().is_some_and(Option::is_some));
+    }
+    let waited = elapsed.min(left);
+    let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if let Some(cap) = once
+        && Duration::from_millis(before) < cap
+        && Duration::from_millis(before) + waited >= cap
+    {
+        // Its last wait: from the next bind on its draws drop at once.
+        let n = WAITED_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "pipelines whose once-wait is spent: they build on the workers, their draws dropped until made (NVRT_PIPELINE_DRAW_ONCE_MS, NVRT_PIPELINE_WAIT_ONCE_MS)"
+            );
+        }
+    }
     if screen
         && timed_out
         && screen_wait_once()
@@ -1322,6 +1737,14 @@ struct Queue {
     slow_now: usize,
     promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested ones a draw or dispatch is waiting on: before the other
+    /// requests ([`Queue::expedite`]).
+    blocked: VecDeque<Arc<Pending>>,
+    /// Siblings of a pipeline a draw asked for, queued ahead
+    /// ([`warm_siblings`]): after the early and slow lists, and how many of
+    /// them are being made ([`sibling_limit`]).
+    siblings: VecDeque<Arc<Pending>>,
+    siblings_now: usize,
     /// Early and slow pipelines being made ([`keep_free`]).
     unasked_now: usize,
     /// When a pipeline last went into a list other than the slow one.
@@ -1343,6 +1766,9 @@ impl Queue {
             slow_now: 0,
             promotions_since_sweep: 0,
             requested: VecDeque::new(),
+            blocked: VecDeque::new(),
+            siblings: VecDeque::new(),
+            siblings_now: 0,
             unasked_now: 0,
             others_at: None,
             early_compute_now: 0,
@@ -1361,7 +1787,7 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let slow = slow_limit() != usize::MAX
             && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+            && !p.queues_early_as_screen();
         self.push_as(p, priority, slow)
     }
 
@@ -1371,10 +1797,13 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if prev == NOT_QUEUED {
+            p.expedited.store(false, Ordering::Relaxed);
+        }
         if priority == REQUESTED || !slow {
             self.others_at = Some(Instant::now());
         }
-        if p.screen && screens_first() && screen_early() {
+        if p.queues_early_as_screen() {
             // In the screen list since its creation.
             if prev == NOT_QUEUED {
                 self.screen.push_back(p.clone());
@@ -1394,6 +1823,47 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Moves `p`, requested and not taken by a worker yet, from the requests
+    /// to the front of the queue: a draw or dispatch is waiting on it now.
+    /// The requests are taken in the order asked, and a pipeline a frame
+    /// held for waited behind the requests of earlier frames (a scene left
+    /// already, or hundreds at a cold start), its budget spent before a worker
+    /// even began it. Whether it moved.
+    ///
+    /// One waited for as a pass over the screen (every draw, while
+    /// [`wait_all`] is on) goes to the front of the screen list instead:
+    /// passes over the screen still go before everything else.
+    fn expedite(&mut self, p: &Pending) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.expedited.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let is = |q: &Arc<Pending>| std::ptr::eq(Arc::as_ptr(q), p);
+        if let Some(at) = self.requested.iter().position(is) {
+            let p = self.requested.remove(at).expect("in the list");
+            self.blocked.push_back(p);
+            return true;
+        }
+        let Some(at) = self.screen.iter().position(is) else { return false };
+        let p = self.screen.remove(at).expect("in the list");
+        self.screen.push_front(p);
+        true
+    }
+
+    /// Queues `p` as a sibling made ahead ([`warm_siblings`]), if it is not
+    /// queued: whether it was.
+    fn push_sibling(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state
+            .compare_exchange(NOT_QUEUED, EARLY, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        p.expedited.store(false, Ordering::Relaxed);
+        p.sibling.store(true, Ordering::Relaxed);
+        self.siblings.push_back(p.clone());
+        true
+    }
+
     #[allow(dead_code)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
@@ -1404,11 +1874,12 @@ impl Queue {
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // Requested work can keep stale early entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
-        let early_slots = self.early.len() + self.slow.len();
+        let early_slots = self.early.len() + self.slow.len() + self.siblings.len();
         if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
             let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
             self.early.retain(early);
             self.slow.retain(early);
+            self.siblings.retain(early);
             self.promotions_since_sweep = 0;
         }
         // An early entry can have been promoted and claimed already.
@@ -1423,6 +1894,9 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         let mut unasked = false;
+        if p.is_none() && !screens_only {
+            p = self.blocked.pop_front();
+        }
         if p.is_none() && !screens_only {
             if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
                 p = compute_ahead(&mut self.requested, super::library::slow_ms);
@@ -1448,6 +1922,14 @@ impl Queue {
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
+                    unasked = true;
+                }
+            }
+            if p.is_none() && free && !asked_only && self.siblings_now < sibling_limit() {
+                p = unclaimed(&mut self.siblings);
+                if let Some(p) = &p {
+                    p.was_sibling.store(true, Ordering::Relaxed);
+                    self.siblings_now += 1;
                     unasked = true;
                 }
             }
@@ -1635,6 +2117,14 @@ fn compute_kept() -> usize {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// How many siblings made ahead ([`warm_siblings`]) the workers make at once:
+/// a quarter of them, at least one. A sibling is a guess: a driver compile of
+/// one held a worker for half a second or more, and a pipeline a draw then
+/// asked for would wait for a worker.
+fn sibling_limit() -> usize {
+    (GENERAL_WORKERS.load(Ordering::Relaxed) / 4).max(1)
+}
+
 /// Workers that take any pipeline (not passes over the screen alone), and
 /// how many of them are making one now ([`wait_free_only`]).
 static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -1716,7 +2206,7 @@ fn workers() -> bool {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
             let spawned = std::thread::Builder::new()
-                .name(format!("nvrt-pipelines-{i}"))
+                .name(format!("Nova-pipelines-{i}"))
                 .spawn(move || {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
@@ -1726,7 +2216,7 @@ fn workers() -> bool {
                     // (`NVRT_PIPELINE_LOWEST=0`: level with it, as before),
                     // except while a draw waits ([`boost`]).
                     if !screens_only {
-                        crate::cores::keep_off_the_frames_cores("nvrt-pipelines");
+                        crate::cores::keep_off_the_frames_cores("Nova-pipelines");
                     }
                     // A worker for what draws wait on alone is never at the
                     // lowest: its maker word says so, as a screen worker's does.
@@ -1746,7 +2236,9 @@ fn workers() -> bool {
                         let long = longest_first()
                             && p.was_slow.load(Ordering::Relaxed)
                             && super::library::slow_ms(&p.key) >= LONG_MS;
-                        let waited = boosting() && p.waiters.load(Ordering::SeqCst) > 0;
+                        // (Or one whose draws are dropped meanwhile: [`keep_up`].)
+                        let waited = boosting()
+                            && (p.waiters.load(Ordering::SeqCst) > 0 || p.kept_up.load(Ordering::SeqCst));
                         if waited {
                             BOOSTED.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1763,6 +2255,7 @@ fn workers() -> bool {
                         }
                         p.make();
                         p.maker.store(0, Ordering::SeqCst);
+                        let_down(&p);
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
                         }
@@ -1776,9 +2269,11 @@ fn workers() -> bool {
                         let unasked = p.was_unasked.swap(false, Ordering::Relaxed);
                         let early_compute = p.was_early_compute.swap(false, Ordering::Relaxed);
                         let compute = p.graphics.is_none() && compute_ahead_places().is_some();
-                        if slow || unasked || early_compute || compute {
+                        let sibling = p.was_sibling.swap(false, Ordering::Relaxed);
+                        if slow || unasked || early_compute || compute || sibling {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= usize::from(slow);
+                            queue.siblings_now -= usize::from(sibling);
                             queue.unasked_now -= usize::from(unasked);
                             queue.early_compute_now -= usize::from(early_compute);
                             queue.compute_now -= usize::from(compute);
@@ -1799,7 +2294,7 @@ fn workers() -> bool {
         }
         if let Some(every) = save_timer() {
             tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
-            let saver = std::thread::Builder::new().name("nvrt-pipelines-save".into()).spawn(move || loop {
+            let saver = std::thread::Builder::new().name("Nova-pipelines-save".into()).spawn(move || loop {
                 std::thread::sleep(every);
                 super::library::save(false);
             });
@@ -1840,6 +2335,10 @@ fn drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             boosted = BOOSTED.load(Ordering::Relaxed),
+            siblings_ahead = SIBLINGS.load(Ordering::Relaxed),
+            siblings_asked_for = SIBLINGS_ASKED.load(Ordering::Relaxed),
+            siblings_found_made = SIBLINGS_READY.load(Ordering::Relaxed),
+            waited_out = WAITED_OUT.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1932,13 +2431,31 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
-        let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        // A key of its own: the empty one is other tests' too, and marking it used here
+        // made their pipelines shared ones (a failure now and then in the whole suite).
+        let shaders = || {
+            vec![Arc::new(Shader {
+                stage: "compute",
+                hash: "made-ready-test".to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+            })]
+        };
+        let first = adopt(Pending::new(shaders(), None));
+        let again = adopt(Pending::new(shaders(), None));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(Pending::new(shaders(), None));
+        let title = adopt(Pending::new(shaders(), None));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 
@@ -2648,15 +3165,15 @@ mod tests {
     }
 
     #[test]
-    fn dead_rt_policy_is_on_by_default_independent_and_blocked_when_builder_is_on() {
+    fn dead_rt_policy_is_opt_in_independent_and_blocked_when_builder_is_on() {
         use std::ffi::OsStr;
         let s = OsStr::new;
 
         assert_eq!(
             DeadRtPolicy::from_env(None, None, None),
             DeadRtPolicy {
-                skip_dead: true,
-                skip_gather_copy: true,
+                skip_dead: false,
+                skip_gather_copy: false,
             }
         );
         assert_eq!(
@@ -2667,14 +3184,14 @@ mod tests {
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, Some(s("1")), Some(s("0"))),
+            DeadRtPolicy::from_env(None, Some(s("1")), None),
             DeadRtPolicy {
                 skip_dead: true,
                 skip_gather_copy: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, Some(s("0")), None),
+            DeadRtPolicy::from_env(None, None, Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_gather_copy: true,
@@ -2771,5 +3288,373 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// `NVRT_PIPELINE_WAIT_ONCE_MS`: unset or 0 is no once-cap (the
+    /// frame's budget alone); a number of milliseconds is one pipeline's
+    /// wait for the whole run.
+    #[test]
+    fn wait_once_is_off_unless_asked() {
+        assert_eq!(wait_once_from(None), None);
+        assert_eq!(wait_once_from(Some("0")), None);
+        assert_eq!(wait_once_from(Some("x")), None);
+        assert_eq!(
+            wait_once_from(Some("100")),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    /// What is left of a pipeline's once-wait: the cap less what it already
+    /// waited, never below zero; without the switch, nothing to subtract from.
+    #[test]
+    fn the_once_cap_is_spent_once() {
+        let cap = Some(Duration::from_millis(100));
+        assert_eq!(wait_once_left(None, 1000), None);
+        assert_eq!(wait_once_left(cap, 0), Some(Duration::from_millis(100)));
+        assert_eq!(wait_once_left(cap, 40), Some(Duration::from_millis(60)));
+        assert_eq!(wait_once_left(cap, 100), Some(Duration::ZERO));
+        assert_eq!(
+            wait_once_left(cap, 150),
+            Some(Duration::ZERO),
+            "a wait that ran long does not go negative"
+        );
+    }
+
+    /// A pipeline's waits accumulate across frames, so the wait that reaches
+    /// the cap is its last: `wait` refuses it at once from then on.
+    #[test]
+    fn a_pipelines_waits_accumulate_toward_the_cap() {
+        let p = Pending::new(Vec::new(), None);
+        let cap = wait_once_from(Some("100"));
+        let left = || wait_once_left(cap, p.waited_ms.load(Ordering::Relaxed));
+        assert_eq!(left(), Some(Duration::from_millis(100)));
+        p.waited_ms.fetch_add(40, Ordering::Relaxed);
+        assert_eq!(left(), Some(Duration::from_millis(60)));
+        p.waited_ms.fetch_add(60, Ordering::Relaxed);
+        assert_eq!(left(), Some(Duration::ZERO));
+    }
+
+    /// A pass over the screen, a draw of another kind, or a dispatch, made
+    /// of one vertex and one pixel shader (or one compute shader) of these
+    /// hashes, with `cull` as the state that tells siblings apart.
+    fn of_shaders(hashes: &[&str], screen: bool, cull: i32) -> Pending {
+        let shader = |stage: &'static str, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                mirror: None,
+                // (Taken as not translatable: a worker that takes one here
+                // refuses it at once, translating nothing.)
+                translated: OnceLock::from(None),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        if hashes.len() == 1 {
+            return Pending::new(vec![shader("compute", hashes[0])], None);
+        }
+        let mut g = GraphicsState::default();
+        g.rasterizer.CullMode = windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE(cull);
+        if screen {
+            g.targets.NumRenderTargets = 1;
+            g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.depth.DepthEnable = false.into();
+        }
+        Pending::new(vec![shader("vertex", hashes[0]), shader("pixel", hashes[1])], Some(Box::new(g)))
+    }
+
+    /// `NVRT_PIPELINE_DRAW_ONCE_MS`: 100 ms unless set; 0 is no cap.
+    #[test]
+    fn the_draw_once_wait_is_on_by_default() {
+        assert_eq!(draw_once_from(None), Some(Duration::from_millis(100)));
+        assert_eq!(draw_once_from(Some("x")), Some(Duration::from_millis(100)));
+        assert_eq!(draw_once_from(Some(" 40 ")), Some(Duration::from_millis(40)));
+        assert_eq!(draw_once_from(Some("0")), None, "0: within the frame's budget alone, as before");
+    }
+
+    /// Only a draw dropped and drawn again next frame has the short cap: not
+    /// a pass over the screen, not a dispatch (#2580's black shadows), not a
+    /// skinned mesh waited for as a pass over the screen.
+    #[test]
+    fn only_draws_with_a_fallback_have_the_draw_cap() {
+        let draw = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa2"], false, 3);
+        let screen = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa3"], true, 3);
+        let dispatch = of_shaders(&["aaaaaaaaaaaaaaa4"], false, 3);
+        assert!(has_fallback_with(&draw, false));
+        assert!(!has_fallback_with(&draw, true), "NVRT_PIPELINE_WAIT_ALL: every draw waits");
+        assert!(screen.screen && !has_fallback_with(&screen, false));
+        assert!(!has_fallback_with(&dispatch, false));
+        let mut character = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa5"], false, 3);
+        character.character = true;
+        assert!(!has_fallback_with(&character, false));
+
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(once_cap_for(None, ms(100), true), ms(100));
+        assert_eq!(once_cap_for(None, ms(100), false), None, "others as before");
+        assert_eq!(once_cap_for(ms(50), ms(100), true), ms(50), "#3819's switch, if shorter");
+        assert_eq!(once_cap_for(ms(300), ms(100), true), ms(100));
+        assert_eq!(once_cap_for(ms(300), ms(100), false), ms(300), "#3819's switch for every pipeline");
+        assert_eq!(once_cap_for(None, None, true), None);
+    }
+
+    /// A draw capped at 100 ms waits for its pipeline that long once in the
+    /// run: the next frame drops its draws at once instead of waiting again
+    /// for the rest of the compile (whichever budget it waits with).
+    #[test]
+    fn a_capped_draw_waits_once_then_drops() {
+        let cap = Duration::from_millis(100);
+        let p = of_shaders(&["bbbbbbbbbbbbbbb1", "bbbbbbbbbbbbbbb2"], false, 3);
+        // A worker has it (and never ends it here): only the wait runs.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let frame = u64::MAX - 101;
+        let budget = if p.waits_as_screen() { screen_budget() } else { wait_budget() };
+        let began = Instant::now();
+        wait_capped(&p, frame, Some(cap));
+        let first = began.elapsed();
+        assert!(first >= cap.min(budget), "waited its cap ({first:?})");
+        assert!(first < cap + Duration::from_millis(400), "not the frame's whole budget ({first:?})");
+        let began = Instant::now();
+        wait_capped(&p, frame + 1, Some(cap));
+        assert!(began.elapsed() < Duration::from_millis(50), "the next frame does not wait again");
+        assert!(p.waited_ms.load(Ordering::Relaxed) >= cap.as_millis() as u64);
+        let_down(&p);
+    }
+
+    /// A pipeline a draw waits on goes before the requests asked earlier,
+    /// once; one a worker has taken, or one not requested, does not move.
+    #[test]
+    fn a_pipeline_a_frame_waits_on_goes_first() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b, c, early) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        for p in [&a, &b, &c] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert!(!queue.expedite(&early), "not asked for by a draw");
+        assert!(queue.expedite(&c));
+        assert!(!queue.expedite(&c), "once");
+        assert_eq!(queue.requested.len(), 2, "moved, not copied");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &c));
+        assert!(!queue.expedite(&c), "taken by a worker");
+        // The workers of passes over the screen alone still take only those.
+        assert!(queue.expedite(&b));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &b));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &a));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+        // Queued afresh (after a compile put off for memory): it can move again.
+        a.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert_eq!(queue.push_as(&a, REQUESTED, false), Some(true));
+        assert!(queue.expedite(&a));
+        // A worker of what draws wait on alone takes it too.
+        assert!(Arc::ptr_eq(&queue.pop_in(false, true, 1).unwrap(), &a));
+        // Waited for as a pass over the screen (every draw, with
+        // NVRT_PIPELINE_WAIT_ALL): to the front of the screen list.
+        let screen = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = true;
+            Arc::new(p)
+        };
+        if !screens_first() {
+            return;
+        }
+        let (s1, s2, s3) = (screen(), screen(), screen());
+        for p in [&s1, &s2, &s3] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        assert!(queue.expedite(&s3));
+        assert!(!queue.expedite(&s3), "once");
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s3));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s1));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s2));
+    }
+
+    /// The worker making a pipeline whose draws are dropped keeps the title's
+    /// priority until it is made, a few workers at most; a dispatch or a pass
+    /// over the screen waits its own way and keeps nothing.
+    #[test]
+    fn workers_stay_raised_for_dropped_draws_a_few_at_a_time() {
+        if !boosting() {
+            return;
+        }
+        let kept = AtomicUsize::new(0);
+        let draw = |n: &str| {
+            let p = of_shaders(&["ccccccccccccccc1", n], false, 3);
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p
+        };
+        let (one, two) = (draw("ccccccccccccccc2"), draw("ccccccccccccccc3"));
+        let fallback = |p: &Pending| has_fallback_with(p, false);
+        assert!(keep_up_with(&one, fallback(&one), &kept, 1));
+        assert!(keep_up_with(&one, fallback(&one), &kept, 1), "held already");
+        assert_eq!(kept.load(Ordering::SeqCst), 1);
+        assert!(!keep_up_with(&two, fallback(&two), &kept, 1), "the places are taken");
+        let_down_with(&one, &kept);
+        let_down_with(&one, &kept);
+        assert_eq!(kept.load(Ordering::SeqCst), 0, "given back once");
+        assert!(keep_up_with(&two, fallback(&two), &kept, 1));
+        let_down_with(&two, &kept);
+        assert!(!keep_up_with(&one, fallback(&one), &kept, 0), "NVRT_PIPELINE_BOOST_KEEP=0");
+        assert!(!keep_up_with(&one, has_fallback_with(&one, true), &kept, 1), "every draw waits: its waiter keeps the boost");
+        let made = draw("ccccccccccccccc4");
+        let _ = made.made.set(None);
+        assert!(!keep_up_with(&made, fallback(&made), &kept, 1), "made");
+        let unqueued = draw("ccccccccccccccc5");
+        unqueued.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert!(!keep_up_with(&unqueued, fallback(&unqueued), &kept, 1), "put off: nobody makes it now");
+        let screen = of_shaders(&["ccccccccccccccc1", "ccccccccccccccc6"], true, 3);
+        screen.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!keep_up_with(&screen, fallback(&screen), &kept, 1));
+        let dispatch = of_shaders(&["ccccccccccccccc7"], false, 3);
+        dispatch.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!keep_up_with(&dispatch, fallback(&dispatch), &kept, 1));
+        assert_eq!(kept.load(Ordering::SeqCst), 0);
+        assert_eq!(keep_up_most_from(None), 2);
+        assert_eq!(keep_up_most_from(Some("0")), 0);
+        assert_eq!(keep_up_most_from(Some("99")), 16);
+    }
+
+    /// A dispatch whose compute pipeline a worker is making waits on the
+    /// build (it is not dropped), and that worker runs at the title's
+    /// priority meanwhile; its own again after.
+    #[test]
+    fn a_dispatch_waiting_on_a_worker_raises_it() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+            THREAD_PRIORITY_NORMAL,
+        };
+        if !boosting() || !compute_waits() {
+            return;
+        }
+        let mut p = of_shaders(&["ddddddddddddddd1"], false, 3);
+        p.key = "a-dispatch-waiting-on-a-worker-raises-it".to_owned();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+        let (to_test, from_worker) = std::sync::mpsc::channel::<i32>();
+        let (to_worker, from_test) = std::sync::mpsc::channel::<bool>();
+        let worker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                // SAFETY: plain calls on this thread.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    p.maker.store(u64::from(GetCurrentThreadId()), Ordering::SeqCst);
+                }
+                p.make_with(|_| {
+                    to_test.send(0).unwrap();
+                    // `true`: tell the priority; `false`: finish the build.
+                    while from_test.recv().unwrap() {
+                        // SAFETY: a plain call on this thread.
+                        to_test.send(unsafe { GetThreadPriority(GetCurrentThread()) }).unwrap();
+                    }
+                    None
+                });
+                p.maker.store(0, Ordering::SeqCst);
+            })
+        };
+        from_worker.recv().unwrap();
+        let ask = || {
+            to_worker.send(true).unwrap();
+            from_worker.recv().unwrap()
+        };
+        assert_eq!(ask(), THREAD_PRIORITY_LOWEST);
+        let dispatch = {
+            let p = p.clone();
+            std::thread::spawn(move || ready(&p).is_none())
+        };
+        let began = Instant::now();
+        while ask() != THREAD_PRIORITY_NORMAL {
+            assert!(began.elapsed() < Duration::from_secs(5), "the worker was not raised");
+            std::thread::yield_now();
+        }
+        assert!(p.made.get().is_none(), "the dispatch waits for the build");
+        to_worker.send(false).unwrap();
+        assert!(dispatch.join().unwrap(), "no host pipeline for no container");
+        worker.join().unwrap();
+        assert!(matches!(p.made.get(), Some(None)), "made by the worker, not dropped");
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    /// The siblings of a pipeline are the title's other pipelines of its
+    /// shaders: not itself or its twin of the same key, not those queued,
+    /// made or left out, and at most the number asked.
+    #[test]
+    fn siblings_are_the_same_shaders_in_another_state() {
+        let shaders = ["eeeeeeeeeeeeeee1", "eeeeeeeeeeeeeee2"];
+        let first = Arc::new(of_shaders(&shaders, false, 3));
+        let twin = Arc::new(of_shaders(&shaders, false, 3));
+        let (front, none) = (Arc::new(of_shaders(&shaders, false, 2)), Arc::new(of_shaders(&shaders, false, 1)));
+        let other = Arc::new(of_shaders(&["eeeeeeeeeeeeeee1", "eeeeeeeeeeeeeee3"], false, 2));
+        assert_eq!(first.family, front.family, "the same shaders");
+        assert_ne!(first.key, front.key, "another state");
+        assert_ne!(first.family, other.family);
+        let queued = Arc::new(of_shaders(&shaders, true, 3));
+        queued.queue_state.store(EARLY, Ordering::Relaxed);
+        let mut left_out = of_shaders(&shaders, false, 0);
+        left_out.left_out = Some("a test");
+        let left_out = Arc::new(left_out);
+        let gone = Arc::downgrade(&Arc::new(of_shaders(&shaders, true, 1)));
+        let family: Vec<_> = [&first, &twin, &queued, &left_out, &front, &none].iter().map(|p| Arc::downgrade(p)).chain([gone]).collect();
+        let taken = siblings_of(&first, &family, 8);
+        assert_eq!(taken.len(), 2);
+        assert!(Arc::ptr_eq(&taken[0], &front) && Arc::ptr_eq(&taken[1], &none));
+        assert_eq!(siblings_of(&first, &family, 1).len(), 1);
+        assert_eq!(siblings_most_from(None), 8);
+        assert_eq!(siblings_most_from(Some("0")), 0);
+        assert_eq!(siblings_most_from(Some("1000")), 64);
+    }
+
+    /// Siblings go after everything else, a few workers at a time; one a draw
+    /// asks for meanwhile goes with the requests and is taken once.
+    #[test]
+    fn siblings_wait_behind_the_rest_and_are_taken_once() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (sibling, asked, early, later) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        assert!(queue.push_sibling(&sibling));
+        assert!(!queue.push_sibling(&sibling), "queued already");
+        assert!(sibling.sibling.load(Ordering::Relaxed));
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
+        assert!(!queue.push_sibling(&asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+        assert!(queue.pop_in(false, true, 1).is_none(), "not for a worker of what draws wait on");
+        queue.siblings_now = sibling_limit();
+        assert!(queue.pop(false, 1).is_none(), "the siblings' workers are busy");
+        queue.siblings_now = 0;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &sibling));
+        assert!(sibling.was_sibling.load(Ordering::Relaxed));
+        assert_eq!(queue.siblings_now, 1);
+        // A draw asks for a sibling before a worker took it: a request now.
+        assert!(queue.push_sibling(&later));
+        assert_eq!(queue.push_as(&later, REQUESTED, false), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &later));
+        assert!(!later.was_sibling.load(Ordering::Relaxed));
+        assert!(queue.pop(false, 1).is_none(), "its sibling entry is not taken again");
+    }
+
+    /// The title's pipelines go into their families as created; a first use
+    /// of one new to the book queues its siblings, one known does not.
+    #[test]
+    fn a_new_first_use_queues_its_siblings() {
+        if siblings_most() == 0 {
+            return;
+        }
+        let shaders = ["fffffffffffffff1", "fffffffffffffff2"];
+        let used = adopt(of_shaders(&shaders, false, 3));
+        let sibling = adopt(of_shaders(&shaders, false, 2));
+        let other = adopt(of_shaders(&["fffffffffffffff1", "fffffffffffffff3"], false, 2));
+        assert!(super::super::library::note_used("a-new-first-use-queues-its-siblings"), "new to the book");
+        assert!(!super::super::library::note_used("a-new-first-use-queues-its-siblings"), "known");
+        // Held: as if a worker had it, so that nothing makes it here.
+        used.queue_state.store(MAKING, Ordering::Relaxed);
+        first_use(&used);
+        assert_ne!(sibling.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "queued ahead");
+        assert!(sibling.sibling.load(Ordering::Relaxed));
+        assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "another family");
     }
 }

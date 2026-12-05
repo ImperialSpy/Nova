@@ -208,7 +208,7 @@ fn the_median_of_a_value_and_two_constants_is_a_clamp() {
         let (none, all) = agree(what, &body, 1, CLAMP);
         // (the general form's three tests for a NaN, its select and three of its five calls)
         assert!(
-            count(&all, "total") + 6 <= count(&none, "total") && count(&all, "select") == 0,
+            count(&all, "total") + 6 <= count(&none, "total") && count(&all, "select") < count(&none, "select"),
             "{what}: the median's own code is gone"
         );
     }

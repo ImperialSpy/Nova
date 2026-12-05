@@ -123,7 +123,13 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    // An A-suffix API hands the path out in the ANSI code page, as
+    // `GetCommandLineA` does and as `files::narrow` decodes a path the title
+    // hands back. The UTF-8 bytes of `path` were neither: a title that took
+    // its directory from here and opened a file under it sent us bytes its
+    // own code page never produced, and the file was not found.
+    let narrow = host::ansi(&path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+    copy_truncated(narrow.as_bytes(), title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -628,7 +634,7 @@ fn refuse(file: &str) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// The title's argument list: the program, then what was given after `--`.
-/// The host's own would be ours (`nova run <exe> ...`), and the title
+/// The host's own would be ours (`Nova run <exe> ...`), and the title
 /// looks at fixed places in it (`-skipToIIS` only as the first argument).
 struct TitleArgv {
     count: std::cell::UnsafeCell<i32>,
@@ -641,11 +647,21 @@ unsafe impl Send for TitleArgv {}
 // SAFETY: as above.
 unsafe impl Sync for TitleArgv {}
 
+/// A title argument in the ANSI code page, as Windows' narrow `argv` gives
+/// it, and as [`GetCommandLineA`] writes the same text. `None` for one with a
+/// NUL in it: a C string cannot hold the rest.
+fn narrow_arg(a: &str) -> Option<std::ffi::CString> {
+    if a.contains('\0') {
+        return None;
+    }
+    Some(host::ansi(&a.encode_utf16().chain(Some(0)).collect::<Vec<_>>()))
+}
+
 /// Kept for the whole run: the title holds on to the pointers.
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
     let list: Vec<*mut c_char> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
-        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .filter_map(narrow_arg)
         .map(std::ffi::CString::into_raw)
         .collect();
     let count = list.len() as i32;
@@ -738,7 +754,7 @@ fn title_command_line() -> &'static (std::ffi::CString, Vec<u16>) {
 }
 
 /// The command line that matches [`__p___argv`]: the host's is ours
-/// (`nova play <exe> --res ...`), options the title must not see. The
+/// (`Nova play <exe> --res ...`), options the title must not see. The
 /// narrow line is the wide one in the ANSI code page, as Windows gives it
 /// (a character the code page lacks becomes its default character); a NUL
 /// inside an argument ends it there, as in [`title_argv`].
@@ -792,6 +808,36 @@ fn priority_rules(
     match startup {
         None => (!as_set, false),
         Some(window) => (!as_set || elapsed < window, true),
+    }
+}
+
+/// `NVRT_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default): every title thread
+/// held at `n` at most for the whole run, but for "time critical" (the title's
+/// audio thread), which is kept. Ten of the title's job threads ask for
+/// "highest" and spin while they wait; above the submitting thread and its
+/// helpers ("above normal") they take their processors from them (the
+/// submitting thread was ready but not running 10 % of its time; with `n = 0`
+/// the frame went from 52.6 to 48.1 ms on a fixed bench, #199).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("NVRT_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(n, "the title's thread priorities are capped (NVRT_TITLE_PRIORITY_MAX), time critical kept");
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, "time critical" kept ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
     }
 }
 
@@ -915,7 +961,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let given = held_at(title_priority(priority, raise, cap), priority_max());
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);
@@ -931,8 +977,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 }
 
 /// How the title's thread affinities are applied (`NVRT_TITLE_AFFINITY`):
-/// `fast` maps the title's processor numbers onto the host's
-/// fastest processors first, `free` (the default) leaves the title's threads to the host's
+/// `fast` (the default) maps the title's processor numbers onto the host's
+/// fastest processors first, `free` leaves the title's threads to the host's
 /// scheduler, `keep` applies them as asked.
 ///
 /// The title pins its threads by processor number, as on the console's eight
@@ -960,9 +1006,7 @@ fn title_affinity() -> TitleAffinity {
         {
             Some("free") => TitleAffinity::Free,
             Some("keep") => TitleAffinity::Keep,
-            Some("fast") => TitleAffinity::Fast,
-            // (Free by default since 2026-11-30: the title pinned itself to P-cores 0-13.)
-            _ => TitleAffinity::Free,
+            _ => TitleAffinity::Fast,
         }
     })
 }
@@ -1685,6 +1729,22 @@ mod tests {
         .unwrap();
     }
 
+    /// `NVRT_TITLE_PRIORITY_MAX`: highest and above normal held at the cap,
+    /// time critical kept, the rest unchanged; off, nothing changes.
+    #[test]
+    fn priority_max_holds_all_but_time_critical() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let held = |max| -> Vec<i32> {
+            asks.iter()
+                .map(|&p| held_at(title_priority(p, true, false), max))
+                .collect()
+        };
+        assert_eq!(held(None), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
+        assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
+    }
+
     /// Idle, lowest, normal, highest and time critical asks under each
     /// setting of `NVRT_TITLE_PRIORITIES` and `NVRT_STARTUP_PRIORITIES`
     /// (during and after its seconds): no title thread above normal while
@@ -1880,6 +1940,65 @@ mod tests {
         let ascii = r#"C:\nova.exe -skipToIIS "a b""#;
         assert_eq!(host::ansi(&w(ascii)).as_bytes(), ascii.as_bytes());
         assert_eq!(host::ansi(&w("a\0b")).as_bytes(), b"a");
+    }
+
+    /// `GetModuleFileNameA` hands the path out in the ANSI code page, as
+    /// `GetCommandLineA` does, not as the UTF-8 bytes of a Rust `String`: a
+    /// title that took its directory from here and opened a file under it
+    /// sent us bytes its own code page never produced.
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_module_name_is_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let base = 0x7400_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\Spiele\Zoë\game.exe"));
+        let recorded = runtime::image_path(base).unwrap();
+        let text = recorded.to_string_lossy();
+        let module = base as *mut c_void;
+        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
+        let n = GetModuleFileNameW(module, wide.as_mut_ptr(), 512);
+        assert_eq!(n, text.chars().count() as u32);
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(
+            &narrow[..m as usize],
+            host::ansi(&w(&text)).as_bytes(),
+            "the ANSI code page"
+        );
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(&narrow[..m as usize], text.as_bytes(), "not UTF-8");
+        }
+        // ASCII is unchanged either way.
+        let base = 0x7410_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(&narrow[..m as usize], br"C:\title\game.exe");
+    }
+
+    /// The title's narrow arguments are in the ANSI code page too, and match
+    /// what [`GetCommandLineA`] writes for the same text.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_arguments_are_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let read = |made: &TitleArgv| -> Vec<Vec<u8>> {
+            // SAFETY: made here, kept for the whole run.
+            unsafe {
+                let (count, list) = (*made.count.get() as usize, *made.list.get());
+                (0..count)
+                    .map(|i| CStr::from_ptr(*list.add(i)).to_bytes().to_vec())
+                    .collect()
+            }
+        };
+        let got = read(&title_argv("nova.exe", &["-name=Zoë".into(), "-x=1".into()]));
+        assert_eq!(got[0], b"nova.exe");
+        assert_eq!(got[1], host::ansi(&w("-name=Zoë")).as_bytes());
+        assert_eq!(got[2], b"-x=1");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(got[1], "-name=Zoë".as_bytes(), "not UTF-8");
+        }
     }
 
     #[cfg(windows)]

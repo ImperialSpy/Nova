@@ -58,11 +58,26 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
+/// 1: enabled, with the host display's luminance (`NVRT_HDR=1`); else 2:
+/// disabled, as we present in SDR and the title must render SDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
+    if let Some([min, max, max_full]) = nvrt_gpu::hdr_display_info() {
+        if !info.is_null() {
+            // SAFETY: the title passes room for the structure or null.
+            unsafe {
+                info.write(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
+            }
+        }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled");
+        }
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     if !info.is_null() {
         // An SDR display's range, chosen rather than measured: 0 to 100 nits

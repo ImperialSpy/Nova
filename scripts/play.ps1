@@ -9,7 +9,7 @@
 # after every command (=light) cost an RTX 2080 Ti about 37 ms of card time a frame. For a device
 # loss: -More @{NVRT_D3D12_DRED='light'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
-# These are the settings docs\findings.md was measured with. scripts\play-nvidia.ps1 and nova.exe play set
+# These are the settings docs\findings.md was measured with. scripts\build-Nova.ps1 and nova.exe play set
 # more since (the heaps' records at the submit, write-combined copies left on the card, the texture pool's): to
 # compare with those, pass them with -More.
 param(
@@ -38,7 +38,7 @@ $Nova = Join-Path $PSScriptRoot "..\target\$Build\nova.exe"
 if (-not (Test-Path $Nova)) { Write-Host "No $Nova. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are, and which card, stay: the launcher's KEPT,
-# apps\Nova\src\play.rs. Without NVRT_HOME here the files went to %LOCALAPPDATA%, #751.)
+# apps\nova\src\play.rs. Without NVRT_HOME here the files went to %LOCALAPPDATA%, #751.)
 $paths = 'NVRT_MENU_PAD', 'NVRT_HOME', 'NVRT_ADAPTER', 'NVRT_CONFIG', 'NVRT_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG'
 Get-ChildItem Env:NVRT_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

@@ -312,6 +312,11 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        #[cfg(windows)]
+        {
+            crate::chain::origin(crate::queue::presented());
+            crate::streamline::simulation_begin(crate::queue::presented().wrapping_add(1) as u32);
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -452,6 +457,260 @@ mod pace {
     }
 }
 
+/// Pause-menu idle power-saver (`NVRT_PAUSE_IDLE_SECS` / `NVRT_PAUSE_IDLE_FPS`).
+///
+/// When `NVRT_PAUSE_IDLE_SECS=<n>` (`n > 0`) is set and the title stays on
+/// its pause menu (or F1 settings overlay) without user input for `n` seconds,
+/// presentation is paced to `NVRT_PAUSE_IDLE_FPS` (default 5 FPS, `1..=30`)
+/// and Frame Generation is temporarily suspended (retaining its GPU resources),
+/// reducing CPU and GPU load while AFK. Any controller/keyboard/mouse input or
+/// leaving the pause menu wakes immediately and restores full speed.
+mod pause_idle {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static PROBE: OnceLock<fn() -> bool> = OnceLock::new();
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Config {
+        pub(super) after: Duration,
+        pub(super) interval: Duration,
+        pub(super) fps: u32,
+    }
+
+    pub(super) fn parse_config(secs: Option<&str>, fps: Option<&str>) -> Option<Config> {
+        let secs = secs?.trim().parse::<u64>().ok()?;
+        if secs == 0 {
+            return None;
+        }
+        let fps = fps
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(5)
+            .clamp(1, 30);
+        Some(Config {
+            after: Duration::from_secs(secs),
+            interval: Duration::from_micros(1_000_000 / u64::from(fps)),
+            fps,
+        })
+    }
+
+    fn config() -> Option<Config> {
+        static CFG: OnceLock<Option<Config>> = OnceLock::new();
+        *CFG.get_or_init(|| {
+            let secs = std::env::var("NVRT_PAUSE_IDLE_SECS").ok();
+            let fps = std::env::var("NVRT_PAUSE_IDLE_FPS").ok();
+            let cfg = parse_config(secs.as_deref(), fps.as_deref());
+            if let Some(cfg) = cfg {
+                tracing::info!(
+                    after_secs = cfg.after.as_secs(),
+                    target_fps = cfg.fps,
+                    "pause-menu idle power-saver enabled (NVRT_PAUSE_IDLE_SECS=0 disables)"
+                );
+            }
+            cfg
+        })
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        paused_since: Option<Instant>,
+        last_input: Option<Instant>,
+        last_present: Option<Instant>,
+        active: bool,
+        entered_at: Option<Instant>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Step {
+        Normal,
+        Resumed(&'static str, Duration),
+        Throttle { entered: bool, deadline: Instant },
+    }
+
+    impl State {
+        pub(super) fn note_input(&mut self, now: Instant) -> Option<Duration> {
+            self.last_input = Some(now);
+            self.last_present = None;
+            if self.active {
+                self.active = false;
+                Some(
+                    self.entered_at
+                        .take()
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t)),
+                )
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn evaluate(&mut self, paused: bool, now: Instant, cfg: Config) -> Step {
+            if !paused {
+                self.paused_since = None;
+                self.last_present = None;
+                if self.active {
+                    self.active = false;
+                    let slept = self
+                        .entered_at
+                        .take()
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                    return Step::Resumed("unpaused", slept);
+                }
+                return Step::Normal;
+            }
+            let since = *self.paused_since.get_or_insert(now);
+            let idle_from = self.last_input.map_or(since, |inp| inp.max(since));
+            if now.saturating_duration_since(idle_from) < cfg.after {
+                self.last_present = None;
+                if self.active {
+                    self.active = false;
+                    let slept = self
+                        .entered_at
+                        .take()
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                    return Step::Resumed("input", slept);
+                }
+                return Step::Normal;
+            }
+            let entered = !self.active;
+            if entered {
+                self.active = true;
+                self.entered_at = Some(now);
+            }
+            let base = self.last_present.unwrap_or(now);
+            Step::Throttle {
+                entered,
+                deadline: base + cfg.interval,
+            }
+        }
+    }
+
+    struct Gate {
+        state: Mutex<State>,
+        wake: Condvar,
+    }
+
+    fn gate() -> &'static Gate {
+        static GATE: OnceLock<Gate> = OnceLock::new();
+        GATE.get_or_init(|| Gate {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    pub(super) fn set_probe(probe: fn() -> bool) {
+        let _ = PROBE.set(probe);
+    }
+
+    pub(super) fn active() -> bool {
+        ACTIVE.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_input() {
+        if config().is_none() {
+            return;
+        }
+        let g = gate();
+        let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slept) = s.note_input(Instant::now()) {
+            ACTIVE.store(false, Ordering::Release);
+            drop(s);
+            g.wake.notify_all();
+            tracing::info!(
+                slept_s = slept.as_secs(),
+                reason = "input",
+                "pause-menu idle power-saver resumed"
+            );
+        }
+    }
+
+    pub(super) fn pace() {
+        let Some(cfg) = config() else { return };
+        let Some(&probe) = PROBE.get() else { return };
+        let paused = probe();
+        let g = gate();
+        let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match s.evaluate(paused, now, cfg) {
+            Step::Normal => {
+                ACTIVE.store(false, Ordering::Release);
+            }
+            Step::Resumed(reason, slept) => {
+                ACTIVE.store(false, Ordering::Release);
+                drop(s);
+                tracing::info!(
+                    slept_s = slept.as_secs(),
+                    reason,
+                    "pause-menu idle power-saver resumed"
+                );
+            }
+            Step::Throttle { entered, deadline } => {
+                ACTIVE.store(true, Ordering::Release);
+                if entered {
+                    tracing::info!(
+                        after_secs = cfg.after.as_secs(),
+                        target_fps = cfg.fps,
+                        "pause-menu idle power-saver engaged (NVRT_PAUSE_IDLE_SECS=0 disables)"
+                    );
+                }
+                while s.active {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let slice = (deadline - now).min(Duration::from_millis(50));
+                    let (guard, _) = g.wake.wait_timeout(s, slice).unwrap_or_else(|e| e.into_inner());
+                    s = guard;
+                    if !s.active {
+                        return;
+                    }
+                    if !probe() {
+                        s.active = false;
+                        s.paused_since = None;
+                        s.last_present = None;
+                        ACTIVE.store(false, Ordering::Release);
+                        let slept = s.entered_at.take().map_or(Duration::ZERO, |t| t.elapsed());
+                        drop(s);
+                        tracing::info!(
+                            slept_s = slept.as_secs(),
+                            reason = "unpaused",
+                            "pause-menu idle power-saver resumed"
+                        );
+                        return;
+                    }
+                }
+                if s.active {
+                    s.last_present = Some(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+/// Registers the title pause-menu probe used by the pause-idle power-saver.
+pub fn set_pause_probe(probe: fn() -> bool) {
+    pause_idle::set_probe(probe);
+}
+
+/// Marks fresh user input (controller, keyboard, or mouse), resetting the
+/// pause-idle timer and waking any active idle sleep immediately.
+pub fn note_input_activity() {
+    pause_idle::note_input();
+}
+
+/// Whether the pause-menu idle power-saver is currently throttling frames.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn pause_idle_active() -> bool {
+    pause_idle::active()
+}
+
+/// Enforces the low-FPS pause-idle pace after a present when idle in the pause menu.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn pace_pause_idle() {
+    pause_idle::pace();
+}
+
 /// Device method: no statistics are kept, so none are returned.
 pub(crate) extern "system" fn statistics(
     _: This,
@@ -552,5 +811,68 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn pause_idle_parses_config_and_throttles_only_after_idle_seconds() {
+        assert_eq!(pause_idle::parse_config(None, None), None);
+        assert_eq!(pause_idle::parse_config(Some("0"), Some("5")), None);
+        assert_eq!(pause_idle::parse_config(Some("bad"), Some("5")), None);
+        let cfg = pause_idle::parse_config(Some("15"), None).unwrap();
+        assert_eq!(cfg.after, Duration::from_secs(15));
+        assert_eq!(cfg.fps, 5);
+        assert_eq!(cfg.interval, Duration::from_millis(200));
+        // FPS clamps to 1..=30.
+        assert_eq!(pause_idle::parse_config(Some("10"), Some("0")).unwrap().fps, 1);
+        assert_eq!(pause_idle::parse_config(Some("10"), Some("120")).unwrap().fps, 30);
+
+        let mut s = pause_idle::State::default();
+        let t0 = Instant::now();
+        // Not paused: never throttles.
+        assert_eq!(s.evaluate(false, t0, cfg), pause_idle::Step::Normal);
+        // Enter pause at t0 + 1s: stays Normal until 15s elapsed.
+        let t_pause = t0 + Duration::from_secs(1);
+        assert_eq!(s.evaluate(true, t_pause, cfg), pause_idle::Step::Normal);
+        assert_eq!(
+            s.evaluate(true, t_pause + Duration::from_secs(14), cfg),
+            pause_idle::Step::Normal
+        );
+        // Input at +10s resets the idle timer inside pause menu.
+        assert_eq!(s.note_input(t_pause + Duration::from_secs(10)), None);
+        assert_eq!(
+            s.evaluate(true, t_pause + Duration::from_secs(24), cfg),
+            pause_idle::Step::Normal
+        );
+        // 15s after last input (+25s): enters throttle mode!
+        let t_engage = t_pause + Duration::from_secs(25);
+        assert_eq!(
+            s.evaluate(true, t_engage, cfg),
+            pause_idle::Step::Throttle {
+                entered: true,
+                deadline: t_engage + cfg.interval,
+            }
+        );
+        // Subsequent tick while still idle stays throttled (`entered: false`).
+        assert!(matches!(
+            s.evaluate(true, t_engage + Duration::from_millis(200), cfg),
+            pause_idle::Step::Throttle { entered: false, .. }
+        ));
+        // Input while throttled wakes immediately and reports slept duration.
+        let slept = s.note_input(t_engage + Duration::from_secs(30));
+        assert_eq!(slept, Some(Duration::from_secs(30)));
+        assert_eq!(
+            s.evaluate(true, t_engage + Duration::from_secs(31), cfg),
+            pause_idle::Step::Normal
+        );
+        // Re-engage, then unpause: resumes immediately with "unpaused".
+        let t_re = t_engage + Duration::from_secs(50);
+        assert!(matches!(
+            s.evaluate(true, t_re, cfg),
+            pause_idle::Step::Throttle { entered: true, .. }
+        ));
+        assert_eq!(
+            s.evaluate(false, t_re + Duration::from_secs(12), cfg),
+            pause_idle::Step::Resumed("unpaused", Duration::from_secs(12))
+        );
     }
 }

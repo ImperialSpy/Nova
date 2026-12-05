@@ -321,7 +321,7 @@ pub(super) fn record(
     #[cfg(feature = "diagnostics")]
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
-    let waits = crate::list::barrier_test() & 2 == 0;
+    let waits = true;
     let mut uavs: [&ID3D12Resource; SOURCES + 1] = [budget_buf; SOURCES + 1];
     let n = source_bufs.len().min(SOURCES);
     uavs[..n].copy_from_slice(&source_bufs[..n]);

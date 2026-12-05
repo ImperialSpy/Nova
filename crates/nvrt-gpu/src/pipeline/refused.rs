@@ -264,6 +264,30 @@ pub(crate) fn failed(
         first
     });
     if first {
+        let (proc_commit_mb, sys_commit_mb, sys_limit_mb, sys_free_mb) = {
+            use windows_sys::Win32::System::ProcessStatus::{
+                K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+                PROCESS_MEMORY_COUNTERS,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut pmc = PROCESS_MEMORY_COUNTERS {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: current process handle and sized local struct.
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+            let mut pi = PERFORMANCE_INFORMATION {
+                cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: sized local struct.
+            let ok = unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0;
+            let page = if ok { pi.PageSize as u64 } else { 4096 };
+            let used = if ok { (pi.CommitTotal as u64).saturating_mul(page) >> 20 } else { 0 };
+            let limit = if ok { (pi.CommitLimit as u64).saturating_mul(page) >> 20 } else { 0 };
+            (pmc.PagefileUsage >> 20, used, limit, limit.saturating_sub(used))
+        };
+        let [vram_budget, vram_used, _, shared_used] = host.and_then(|h| h.video_memory()).unwrap_or_default();
         tracing::warn!(
             key,
             stage,
@@ -273,6 +297,13 @@ pub(crate) fn failed(
             lacks = lacks.join(", "),
             reason,
             error = %error,
+            proc_commit_mb,
+            sys_commit_mb,
+            sys_limit_mb,
+            sys_free_mb,
+            vram_used_mb = vram_used >> 20,
+            vram_budget_mb = vram_budget >> 20,
+            shared_used_mb = shared_used >> 20,
             "host pipeline failed (logged once per key)"
         );
     }

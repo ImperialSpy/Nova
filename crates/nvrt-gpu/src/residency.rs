@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::inplace::PlacementBacking;
+
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -108,10 +110,11 @@ struct Pagefile {
 
 /// The system's pagefiles, from the registry (empty if it cannot be read).
 fn pagefiles() -> Vec<Pagefile> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
     let value = wide("PagingFiles");
+    let types = RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ;
     let mut bytes = 0u32;
     // SAFETY: a size query, then the read into a buffer of that size.
     let sized = unsafe {
@@ -119,7 +122,7 @@ fn pagefiles() -> Vec<Pagefile> {
             HKEY_LOCAL_MACHINE,
             key.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_MULTI_SZ,
+            types,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut bytes,
@@ -135,7 +138,7 @@ fn pagefiles() -> Vec<Pagefile> {
             HKEY_LOCAL_MACHINE,
             key.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_MULTI_SZ,
+            types,
             std::ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
             &mut bytes,
@@ -307,11 +310,52 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// [`next_pressure`]'s commit half alone, with the same lines.
+fn next_commit_pressure(was: bool, commit: u64) -> bool {
+    if was { commit < 6 * GIB } else { commit <= 4 * GIB }
+}
+
+/// Commit headroom is low ([`next_commit_pressure`]), as of the last [`refresh`].
+static COMMIT_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether texture prefetch is held to its low-memory share
+/// ([`prefetch_limit`]'s `pressure`).
+///
+/// What that limit guards against is commit running out (an allocation that
+/// fails aborts the process: [`has_upload_reserve`]). Taken from
+/// [`pressured`], it also held textures back whenever little physical memory
+/// was free, though commit was plentiful: on a 32 GB PC with a large page file
+/// (2026-11-28: 1.2 GB free, 30 GB left to commit) the layer stayed pressured
+/// for a whole session, and the textures picked by index waited with 160 slots
+/// due at the median and 2,551 at most, the oldest up to 3,897 frames, while
+/// their staging held 55-110 MB. So it follows commit alone now; the rest of
+/// what [`pressured`] does (spare scratch and idle upload storage given back)
+/// is as before. `NVRT_PREFETCH_PRESSURE=physical`: as before.
+pub(crate) fn texture_pressured() -> bool {
+    static PHYSICAL: OnceLock<bool> = OnceLock::new();
+    if *PHYSICAL.get_or_init(|| std::env::var("NVRT_PREFETCH_PRESSURE").is_ok_and(|v| v.trim() == "physical")) {
+        return pressured();
+    }
+    COMMIT_PRESSURED.load(Ordering::Relaxed)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    // `NVRT_RAM_TRIM` (off unless asked for): handing untouched memory back.
+    crate::ramtrim::second(physical, status.ullTotalPhys);
+    let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
+    let commit_now = next_commit_pressure(commit_was, commit);
+    if commit_now != commit_was {
+        COMMIT_PRESSURED.store(commit_now, Ordering::Relaxed);
+        tracing::info!(
+            available_commit_mib = commit >> 20,
+            "texture prefetch {} (commit headroom)",
+            if commit_now { "limited" } else { "no longer limited" }
+        );
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -326,7 +370,7 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
+                "host memory pressure: limiting idle upload storage (texture prefetch too, while commit is low)"
             );
         } else {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
@@ -597,8 +641,11 @@ fn direct_slot(window: bool) -> usize {
     usize::from(!window)
 }
 
-/// A copy was placed directly over title memory: count it while it lives.
-pub(crate) fn direct_add(window: bool, bytes: u64) {
+/// A placed buffer is counted here when it shares the title's backing bytes.
+pub(crate) fn placement_add(backing: PlacementBacking, window: bool, bytes: u64) {
+    if backing != PlacementBacking::TitleMemory {
+        return;
+    }
     let slot = &DIRECT_LIVE[direct_slot(window)];
     slot[0].fetch_add(1, Ordering::Relaxed);
     slot[1].fetch_add(bytes, Ordering::Relaxed);
@@ -607,16 +654,19 @@ pub(crate) fn direct_add(window: bool, bytes: u64) {
     slot[1].fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// A directly backed copy went.
-pub(crate) fn direct_freed(window: bool, bytes: u64) {
+/// A placed buffer went.
+pub(crate) fn placement_freed(backing: PlacementBacking, window: bool, bytes: u64) {
+    if backing != PlacementBacking::TitleMemory {
+        return;
+    }
     let slot = &DIRECT_LIVE[direct_slot(window)];
     slot[0].fetch_sub(1, Ordering::Relaxed);
     slot[1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Bytes of copies alive now that the GPU reaches through the title's own backing.
-pub(crate) fn direct_live_bytes() -> u64 {
-    DIRECT_LIVE.iter().map(|slot| slot[1].load(Ordering::Relaxed)).sum()
+/// Live counts and bytes of directly backed windows and title buffers.
+pub(crate) fn direct_live() -> [(u64, u64); DIRECT] {
+    DIRECT_LIVE.each_ref().map(|[n, b]| (n.load(Ordering::Relaxed), b.load(Ordering::Relaxed)))
 }
 
 /// Why a copy that asked for direct backing did not get it (the copy then went the old way).
@@ -664,9 +714,8 @@ fn fallback_mib(bytes: u64) -> u64 {
 }
 
 /// The placement line: what the API reported for the host buffers made since the start, the copies
-/// still living in system memory because no device-local side was available and why, and the
-/// system's DXGI groups to compare with. Logged every 5 seconds while `NVRT_MEMORY_REPORT=1` is
-/// set or a fallback copy is alive.
+/// still living in system memory because no device-local side was available, the direct placements
+/// and graphics heap twin, and the system's DXGI groups to compare with.
 pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     /// Most useful first.
     const ORDER: [Fallback; FALLBACKS] = [
@@ -679,17 +728,17 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         Fallback::ViewCopy,
     ];
     // `NVRT_MEMORY_REPORT=0` silences the line; =1 forces it when no copy is in system memory;
-    // unset prints it only while such a copy is alive.
+    // unset prints it while a fallback, a direct placement or a twin is alive.
     let asked = std::env::var_os("NVRT_MEMORY_REPORT");
     if asked.as_deref().is_some_and(|v| v == "0") {
         return;
     }
     let forced = asked.is_some();
     let live_bytes = fallback_live_bytes();
-    // Also while copies are directly backed: the line is then the measurement of how much of the
-    // copy machinery the direct path replaced (NVRT_INPLACE / NVRT_PORT_CONSTANTS runs).
-    let live_direct = direct_live_bytes();
-    if !forced && live_bytes == 0 && live_direct == 0 {
+    let [(dw_n, dw_b), (db_n, db_b)] = direct_live();
+    let live_direct = dw_b + db_b;
+    let twin_bytes = crate::heap_twin::allocation_bytes();
+    if !forced && live_bytes == 0 && live_direct == 0 && twin_bytes == 0 {
         return;
     }
     let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
@@ -708,10 +757,6 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     if reasons.ends_with(", ") {
         reasons.truncate(reasons.len() - 2);
     }
-    let ((dw_n, dw_b), (db_n, db_b)) = (
-        (DIRECT_LIVE[0][0].load(Ordering::Relaxed), DIRECT_LIVE[0][1].load(Ordering::Relaxed)),
-        (DIRECT_LIVE[1][0].load(Ordering::Relaxed), DIRECT_LIVE[1][1].load(Ordering::Relaxed)),
-    );
     let direct_total = (
         DIRECT_TOTAL[0][0].load(Ordering::Relaxed) + DIRECT_TOTAL[1][0].load(Ordering::Relaxed),
         DIRECT_TOTAL[0][1].load(Ordering::Relaxed) + DIRECT_TOTAL[1][1].load(Ordering::Relaxed),
@@ -750,18 +795,72 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     };
     let (live_mb, total_mb) = (fallback_mib(live_bytes), fallback_mib(total_bytes));
     let detail = if reasons.is_empty() { String::new() } else { format!(": {reasons}") };
+    let twin_mib = twin_bytes >> 20;
     tracing::info!(
         "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
+         made since the start{direct_detail}; graphics heap twin (CPU copies to GPU_UPLOAD): {twin_mib} MiB; \
+         DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_title_backing_counts_as_direct_placement() {
+        // Isolate live and cumulative accounting from other placement tests.
+        const CHILD: &str = "NVRT_TEST_DIRECT_PLACEMENT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "residency::tests::only_title_backing_counts_as_direct_placement"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        placement_add(PlacementBacking::TitleMemory, true, 2 * MIB);
+        placement_add(PlacementBacking::TitleMemory, false, 3 * MIB);
+        placement_add(PlacementBacking::HeapTwin, false, 5 * MIB);
+        assert_eq!(direct_live(), [(1, 2 * MIB), (1, 3 * MIB)]);
+        placement_freed(PlacementBacking::HeapTwin, false, 5 * MIB);
+        assert_eq!(direct_live(), [(1, 2 * MIB), (1, 3 * MIB)]);
+        placement_freed(PlacementBacking::TitleMemory, true, 2 * MIB);
+        placement_freed(PlacementBacking::TitleMemory, false, 3 * MIB);
+        assert_eq!(direct_live(), [(0, 0), (0, 0)]);
+        let total = DIRECT_TOTAL.each_ref().map(|[n, b]| (n.load(Ordering::Relaxed), b.load(Ordering::Relaxed)));
+        assert_eq!(total, [(1, 2 * MIB), (1, 3 * MIB)]);
+    }
+
+    /// Texture prefetch is held back for low commit, not for low physical
+    /// memory: the commit half of the pressure rule, with its hysteresis.
+    #[test]
+    fn texture_prefetch_follows_commit_with_hysteresis() {
+        // Plenty of commit: not limited, however little is free physically
+        // (the overall pressure still turns on there, for its other uses).
+        assert!(!next_commit_pressure(false, 30 * GIB));
+        assert!(next_pressure(false, GIB, 30 * GIB));
+        // Turns on at 4 GiB, stays on until 6 GiB.
+        assert!(next_commit_pressure(false, 4 * GIB));
+        assert!(!next_commit_pressure(false, 4 * GIB + 1));
+        assert!(next_commit_pressure(true, 6 * GIB - 1));
+        assert!(!next_commit_pressure(true, 6 * GIB));
+        // The limit itself is as before.
+        assert_eq!(prefetch_limit(192 << 20, true, false, true, 0), 64 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, true, 0), 192 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, true, GIB), 64 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, true, true, 0), 16 << 20);
+    }
 
     #[test]
     fn heap_classes_come_from_the_heap_the_api_reports() {

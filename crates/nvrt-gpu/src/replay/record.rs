@@ -833,7 +833,7 @@ pub(crate) fn from_env(device: &ID3D12Device) {
         return;
     };
     match start(settings, device) {
-        Ok(folder) => tracing::info!(folder = %folder.display(), "frame recorder on"),
+        Ok(folder) => tracing::info!(folder = %folder.display(), "frame recorder on, {} captures", super::snap::CAPTURE_KEY.1),
         Err(e) => tracing::warn!(error = %e, "frame recorder not started"),
     }
 }
@@ -1166,6 +1166,7 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList_Vtbl.ResolveQueryData = resolve_query
     );
     set!(t, ID3D12GraphicsCommandList_Vtbl.ExecuteIndirect = indirect);
+    set!(t, ID3D12GraphicsCommandList_Vtbl.SetPredication = predication);
     set!(
         t,
         ID3D12GraphicsCommandList1_Vtbl.ResolveSubresourceRegion = resolve_region
@@ -1192,7 +1193,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList_Vtbl.ExecuteBundle,
         ID3D12GraphicsCommandList_Vtbl.SOSetTargets,
         ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
-        ID3D12GraphicsCommandList_Vtbl.SetPredication,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT64,
         ID3D12GraphicsCommandList1_Vtbl.SetSamplePositions,
@@ -1514,21 +1514,6 @@ unsafe extern "system" fn create_signature(
                 d.NumArgumentDescs as usize,
             )
             .to_vec();
-            // Arguments that are GPU addresses lie in buffers; they are not
-            // rewritten for a replay.
-            let addresses = [
-                D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
-                D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
-                D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
-                D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-                D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
-            ];
-            if args
-                .iter()
-                .any(|a| addresses.iter().any(|t| t.0 as u32 == a[0]))
-            {
-                r.problem("a command signature with GPU addresses among its arguments: a replay reads the recorded addresses");
-            }
             let root = if root.is_null() {
                 NONE
             } else {
@@ -1950,7 +1935,12 @@ unsafe fn note(this: Ptr, cmd: impl FnOnce(&Recorder) -> Cmd) {
 unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
     // SAFETY: as above.
     unsafe {
+        let table = hook::table(this);
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Close)(this);
+        // Some runtimes (Windows 10's D3D12Core) set the list's table pointer
+        // anew on Close too: without this the shim lookup below reads the
+        // runtime's own table as a shim and writes into its code.
+        hook::again(this, table, list_table);
         if let Some((_, state)) = of(this) {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
@@ -2538,6 +2528,22 @@ unsafe extern "system" fn index_buffer(this: Ptr, view: *const D3D12_INDEX_BUFFE
             view: view
                 .as_ref()
                 .map(|v| (address(r, v.BufferLocation), v.SizeInBytes, v.Format.0)),
+        });
+    }
+}
+
+unsafe extern "system" fn predication(this: Ptr, buffer: Ptr, at: u64, op: D3D12_PREDICATION_OP) {
+    // SAFETY: the caller's list and predicate arguments.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.SetPredication)(this, buffer, at, op);
+        note(this, |r| Cmd::Predication {
+            res: if buffer.is_null() {
+                NONE
+            } else {
+                r.ids.get(buffer as usize).unwrap_or(wire::MISSING)
+            },
+            at,
+            op: op.0,
         });
     }
 }

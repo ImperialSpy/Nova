@@ -2,10 +2,13 @@
 //! compute, stream) is kept as the subobjects of a stream, and made again
 //! from them as a stream.
 
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
+#[cfg(feature = "diagnostics")]
+use std::ffi::CString;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(feature = "diagnostics")]
 use windows::core::{Interface, PCSTR};
 
 use super::wire::{Blob, Part};
@@ -251,6 +254,7 @@ pub(super) unsafe fn stream(
 }
 
 /// A pipeline made again.
+#[cfg(feature = "diagnostics")]
 pub(super) fn make(
     device: &ID3D12Device2,
     parts: &[Part],

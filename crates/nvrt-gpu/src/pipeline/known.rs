@@ -1,6 +1,6 @@
 //! Every pipeline the title has ever created, kept on disk
 //! (`NVRT_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`nova warm`), so that the driver's own cache on disk has them before
+//! (`Nova warm`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
 //! The title creates 84,000 pipelines while it loads and draws with some
@@ -188,12 +188,13 @@ fn book() -> Option<&'static Mutex<Book>> {
     })
 }
 
-/// The keys and shaders in the files in `dir`, each file cut back to its
-/// last whole entry so that what is added after it can be read.
+/// The keys and shaders in `dir`. Where a write handle is available, hold
+/// it through the scan and trim so an append cannot change the repair point.
 fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
     let _ = std::fs::create_dir_all(dir);
     let mut keys = HashSet::new();
     let mut shaders = HashSet::new();
+    let writers = [SHADERS, PIPELINES].map(|file| open_book_writer(&dir.join(file), false));
     let ends = [
         walk_shaders(dir, |_, hash, _, _| {
             shaders.insert(hash);
@@ -204,12 +205,9 @@ fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
         })
         .unwrap_or(u64::MAX),
     ];
-    for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-        let path = dir.join(file);
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-        {
-            let _ = f.set_len(end);
+    for (writer, end) in writers.into_iter().zip(ends) {
+        if let Ok(file) = writer && file.metadata().is_ok_and(|metadata| metadata.len() > end) {
+            let _ = file.set_len(end);
         }
     }
     (keys, shaders)
@@ -269,11 +267,18 @@ fn append_durably<'a>(
     Ok(())
 }
 
-/// The book thread is the sole writer. Seek once for the append position
-/// and rollback length. Windows append mode omits write access needed
-/// by File::set_len.
+/// Allow readers while holding exclusive write access in this cache file.
+fn open_book_writer(path: &Path, create: bool) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    std::fs::OpenOptions::new().create(create).write(true).truncate(false).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Keep the write handle from the append seek through any rollback.
+/// Windows append mode omits the access needed by File::set_len.
 fn open_append(path: &Path) -> io::Result<(std::fs::File, u64)> {
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let mut file = open_book_writer(path, true)?;
     let len = file.seek(SeekFrom::End(0))?;
     Ok((file, len))
 }
@@ -421,11 +426,16 @@ pub fn count(dir: &Path) -> usize {
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
+    try_keys(dir).unwrap_or_default()
+}
+
+/// Read the keys without hiding I/O errors. A missing journal is a fresh cache.
+pub fn try_keys(dir: &Path) -> io::Result<Vec<String>> {
     let mut all = Vec::new();
-    if walk_pipelines(dir, |_, e| {
+    walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    }).is_err() { all.clear() }
-    all
+    })?;
+    Ok(all)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -519,7 +529,7 @@ pub fn use_translations(dir: PathBuf) {
 
 /// The translations and the host pipeline library of a run are in the cache
 /// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
-/// that library (`nova preload`), which the runs load at their start.
+/// that library (`Nova preload`), which the runs load at their start.
 pub fn use_library(shaders: PathBuf) {
     super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(shaders);
@@ -528,6 +538,11 @@ pub fn use_library(shaders: PathBuf) {
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);
+}
+
+/// Finishes an offline preload by publishing its host pipeline library.
+pub fn keep_preloaded_library() -> std::io::Result<()> {
+    super::library::save_preload()
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

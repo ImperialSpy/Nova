@@ -253,7 +253,7 @@ pub(super) fn lds_mesh_free() -> bool {
 /// products, dot products and reductions) and the two programs that rebuild the face's normals
 /// from its blend shapes use shared memory past the size their headers give; held to that size,
 /// their results were zeros and cutscene faces were not drawn but for the eyes and teeth (Series X,
-/// the interview and the store flashback). Every other program keeps the bounds:
+/// 1.0.2.1, the interview and the store flashback). Every other program keeps the bounds:
 /// without them anywhere, the submitting thread waited 71 ms a frame for the card (median, RTX
 /// 5080; about 1 ms with them) and the frame rate halved.
 const FACE_PROGRAMS: [&str; 25] = [
@@ -337,7 +337,8 @@ const WIDE_SKIP_DEFAULT: [&str; 20] = [
 
 /// Whether the program being translated ([`with_program`]) is one of
 /// `NVRT_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
-/// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none.
+/// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none. Nor are they folded or given the approximate
+/// forms (`emit_strict`'s `skipped`): what no exact barrier-free form takes is left out.
 pub(in crate::emit) fn wide_fallback_skipped() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| match std::env::var("NVRT_WAVE_WIDE_FALLBACK_SKIP") {
@@ -352,6 +353,46 @@ pub(in crate::emit) fn wide_fallback_skipped() -> bool {
         let p = p.borrow();
         !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
     })
+}
+
+/// Whether the program being translated ([`with_program`]) is folded exactly in place of being
+/// left out: `NVRT_EXACT64=<hash prefix>,...` names programs of the wave-wide skip list
+/// ([`wide_fallback_skipped`]), `1` all of them; unset, empty or `0`, none (the default).
+/// Such a program, when no exact barrier-free form takes it, is folded ([`crate::fold`]: one
+/// host wave of 32 threads is the console's wave of 64) with its LDS accesses ordered across
+/// the lanes (`lower::with_exact_lds`), and with no approximate form after.
+pub(in crate::emit) fn exact64() -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| exact64_list(std::env::var("NVRT_EXACT64").ok().as_deref()));
+    let Some(list) = list else { return false };
+    PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && (list.is_empty() || list.iter().any(|h| p.starts_with(h.as_str())))
+    })
+}
+
+/// `NVRT_EXACT64`'s value: `None` off; `Some(empty)` every program; else the hash prefixes.
+pub(in crate::emit) fn exact64_list(v: Option<&str>) -> Option<Vec<String>> {
+    let v = v?.trim();
+    match v {
+        "" | "0" => None,
+        "1" => Some(Vec::new()),
+        _ => Some(
+            v.split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn exact64_values() {
+    assert_eq!(exact64_list(None), None);
+    assert_eq!(exact64_list(Some("")), None);
+    assert_eq!(exact64_list(Some("0")), None);
+    assert_eq!(exact64_list(Some("1")), Some(vec![]));
+    assert_eq!(exact64_list(Some("71883E40, 7168dd78+")), Some(vec!["71883e40".to_owned(), "7168dd78".to_owned()]));
 }
 
 /// The programs given the LDS last resort (`lds::with_last_resort`) when the analysis refuses
@@ -995,7 +1036,7 @@ pub(in crate::emit) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game; captures
+    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
     /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
     /// entries a thread, the last threads none; the host waves of those read the bins' counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068
@@ -1123,9 +1164,9 @@ pub(super) fn lds_analyze(
     res: &crate::resource::Resources,
     cs: crate::native::ComputeIo,
     all: &[bool],
-    unordered: &HashSet<(usize, usize)>,
+    schedule: crate::emit::lds::Scheduling<'_>,
 ) -> Result<Vec<(bool, bool)>, crate::emit::lds::Refusal> {
-    crate::emit::lds::analyze(p, st, io, res, cs, all, unordered)
+    crate::emit::lds::analyze(p, st, io, res, cs, all, schedule)
 }
 
 pub(in crate::emit) fn wave64_why_reasons(

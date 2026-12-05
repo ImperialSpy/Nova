@@ -1,13 +1,15 @@
 //! Room for a full-size scene in the supported Series X retail image (the
-//! game). With the scene drawn at the output's 3840x2160
+//! game, 1.0.2.1). With the scene drawn at the output's 3840x2160
 //! (`NVRT_DLSS_MODE=dlaa`, or `NVRT_NATIVE_4K=1`) the title stops a
 //! few seconds in at its out-of-memory break (+0x2219650): two of its memory
 //! budgets are sized for the console's 2560x1440 scene, and both are
 //! constants of the image, so telling the title of more memory changes
 //! nothing. The two switches below make them bigger before the image is
 //! mapped. Every place is checked against the stock image first: another
-//! build is refused, not patched. Series S has budgets of its own (the
-//! first table, the other immediate) and is left alone.
+//! build is refused, not patched. Series S has budgets of its own: its
+//! render-target heap (the first table, 1,277 MB) can be made bigger too, for
+//! an output above 1920x1080 (`NVRT_NATIVE_1440P`), and so can its scene pool
+//! (below).
 //!
 //! 1. The render-target heap (`NVRT_RT_HEAP_MB=<MB>`). The title makes
 //!    nine heaps at start from one of two tables of sizes in its read-only
@@ -30,43 +32,116 @@
 //!    past the image (an access violation at +0x5524010). So the array
 //!    goes to a new zeroed section of its own, big enough, and the four
 //!    places that take its address are pointed there, before the count is
-//!    raised. 1,600 MB runs.
+//!    raised. 1,600 MB runs. Series S has 0x1290 units, 297 MB, and stops at
+//!    the same `int3` with a 3840x2160 output from a 1280x720 scene, asking
+//!    517.9 MB. Its entries are the same array's, so up to the Series X's
+//!    710 MB needs no other array; nothing larger is done for it.
+//!
+//! 3. The streaming (tile) heap (`NVRT_TILE_HEAP_MB=<MiB>`), the other
+//!    way round: smaller, for a PC with little RAM. On Series X the title
+//!    asks for a 6,236 MiB streaming heap at start (`movabs r11, imm64` at
+//!    +0x24796bc) and fills it as a cache; all title memory is pinned RAM
+//!    here, so on 16 GB of RAM little stays free. The size in that
+//!    instruction is replaced. Below 1,024 MiB the title stops in System
+//!    Init. The offset and bytes are from lobomfz/Nova-xmem PR #264
+//!    (author Simo). Their numbers (RX 9070 16 GB, Ryzen 7 5700X3D, 16 GB
+//!    RAM, not ours): stock 6,236 MiB was OOM-killed, 127-151 MB free; 3,977
+//!    (the Series S size) ran through, least free RAM 1,808 MB, p99 80 ms
+//!    against 150-238 ms.
 
 use anyhow::{Context, Result, ensure};
 use nvrt_loader::PreparedImage;
 
 use super::native_1440p::{RETAIL_BUILD, same};
 
-/// The Series X's table: its total, then nine heap sizes.
-const SERIES_X_TABLE: u32 = 0x0618_6250 + 0x50;
-/// Heap 2's size in it.
-const RT_HEAP: u32 = SERIES_X_TABLE + 8 + 2 * 8;
-const STOCK_TOTAL: u64 = 13_312 << 20;
-const STOCK_RT_HEAP: u64 = 2_199 << 20;
+/// A console's table of heap sizes: where it is (a total, then nine sizes),
+/// its stock total and its stock heap 2, the render-target one.
+pub(super) struct HeapTable {
+    table: u32,
+    stock_total: u64,
+    pub(super) stock_heap: u64,
+}
+
+impl HeapTable {
+    /// Heap 2's size.
+    const fn rt_heap(&self) -> u32 {
+        self.table + 8 + 2 * 8
+    }
+}
+
+pub(super) const SERIES_S: HeapTable =
+    HeapTable { table: 0x0618_6250, stock_total: 8_572 << 20, stock_heap: 1_277 << 20 };
+pub(super) const SERIES_X: HeapTable =
+    HeapTable { table: 0x0618_6250 + 0x50, stock_total: 13_312 << 20, stock_heap: 2_199 << 20 };
 
 /// The size asked for (`NVRT_RT_HEAP_MB`), if it is more than the stock
 /// one and no more than 24 GB.
-pub(super) fn rt_heap_asked() -> Option<u64> {
+pub(super) fn rt_heap_asked(console: &HeapTable) -> Option<u64> {
     let mb: u64 = std::env::var("NVRT_RT_HEAP_MB").ok()?.trim().parse().ok()?;
     let bytes = mb.checked_mul(1 << 20)?;
-    (bytes > STOCK_RT_HEAP && mb <= 24 * 1024).then_some(bytes)
+    (bytes > console.stock_heap && mb <= 24 * 1024).then_some(bytes)
 }
 
-/// Patches `image`: heap 2 is `bytes` long and the total grows by as much.
-pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<()> {
+/// Patches `image`: `console`'s heap 2 is `bytes` long and its total grows by
+/// as much.
+pub(super) fn prepare_rt_heap(image: &mut PreparedImage, console: &HeapTable, bytes: u64) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the render-target heap is only known for the retail build {RETAIL_BUILD}"
     );
-    let total = u64::from_le_bytes(*field::<8>(image, SERIES_X_TABLE)?);
-    let heap = u64::from_le_bytes(*field::<8>(image, RT_HEAP)?);
+    let total = u64::from_le_bytes(*field::<8>(image, console.table)?);
+    let heap = u64::from_le_bytes(*field::<8>(image, console.rt_heap())?);
     ensure!(
-        total == STOCK_TOTAL && heap == STOCK_RT_HEAP,
-        "the Series X heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})"
+        total == console.stock_total && heap == console.stock_heap,
+        "the console's heap table is not the stock one (total {total:#x}, heap 2 {heap:#x})"
     );
     ensure!(bytes > heap, "the render-target heap asked for is not bigger than the stock one");
-    *field::<8>(image, RT_HEAP)? = bytes.to_le_bytes();
-    *field::<8>(image, SERIES_X_TABLE)? = (total + (bytes - heap)).to_le_bytes();
+    *field::<8>(image, console.rt_heap())? = bytes.to_le_bytes();
+    *field::<8>(image, console.table)? = (total + (bytes - heap)).to_le_bytes();
+    Ok(())
+}
+
+/// The title's Series X streaming heap size, in MiB.
+const STOCK_TILE_HEAP_MB: u64 = 6236;
+/// The least `NVRT_TILE_HEAP_MB` accepted (below it the title stops in System Init).
+const MIN_TILE_HEAP_MB: u64 = 1024;
+/// `movabs r11, 0x185c00000`: the stock size load.
+const TILE_HEAP_SITE: u32 = 0x0247_96bc;
+const STOCK_TILE_HEAP_CODE: [u8; 10] = [0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00];
+
+/// `NVRT_TILE_HEAP_MB=<MiB>`, 1,024 to 6,236; `None` if unset or out of
+/// range (said why on standard error).
+pub(super) fn tile_heap_asked() -> Option<u64> {
+    let spec = std::env::var("NVRT_TILE_HEAP_MB").ok()?;
+    let mb = parse_tile_heap_mb(&spec);
+    if mb.is_none() {
+        eprintln!("NVRT_TILE_HEAP_MB={spec}: expected MiB from {MIN_TILE_HEAP_MB} to {STOCK_TILE_HEAP_MB}; ignored");
+    }
+    mb
+}
+
+fn parse_tile_heap_mb(spec: &str) -> Option<u64> {
+    spec.trim().parse::<u64>().ok().filter(|mb| (MIN_TILE_HEAP_MB..=STOCK_TILE_HEAP_MB).contains(mb))
+}
+
+/// The size load with `mb` MiB in place of the title's.
+fn tile_heap_code(mb: u64) -> [u8; 10] {
+    let mut code = STOCK_TILE_HEAP_CODE;
+    code[2..].copy_from_slice(&(mb << 20).to_le_bytes());
+    code
+}
+
+/// Patches `image`: the Series X streaming heap is `mb` MiB. Refused unless
+/// the build is the retail one and the instruction is the stock one.
+pub(super) fn prepare_tile_heap(image: &mut PreparedImage, mb: u64) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the streaming heap is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!((MIN_TILE_HEAP_MB..=STOCK_TILE_HEAP_MB).contains(&mb), "the streaming heap asked for is out of range");
+    let at = field::<10>(image, TILE_HEAP_SITE)?;
+    ensure!(*at == STOCK_TILE_HEAP_CODE, "unexpected bytes at the streaming heap size (+{TILE_HEAP_SITE:#x}); another build?");
+    *at = tile_heap_code(mb);
     Ok(())
 }
 
@@ -75,6 +150,60 @@ pub(super) fn prepare_rt_heap(image: &mut PreparedImage, bytes: u64) -> Result<(
 const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
 const STOCK_SCENE_POOL: &str = "24ee573f2d52472e3a964bcf583618cb9f02f00ec4d9d98735fdab6bd3034a88";
 const STOCK_UNITS: u32 = 0x2c60;
+/// Series S's stock count.
+const STOCK_UNITS_S: u32 = 0x1290;
+
+/// `NVRT_SCENE_POOL_MB=<MB>` on Series S: more than its stock 297 MB, at
+/// most the 710 MB the title's own array has entries for.
+pub(super) fn scene_pool_s_asked() -> Option<u32> {
+    let mb: u32 = std::env::var("NVRT_SCENE_POOL_MB").ok()?.trim().parse().ok()?;
+    scene_pool_s_units(mb)
+}
+
+/// A 3840x2160 output on Series S without either size asked for: the
+/// Series X's render-target heap (2199 MB) and scene pool (710 MB), the
+/// sizes its title draws that output with. Run 2 of 2026-12-02 reached the
+/// world with them; the stock ones stop at the title screen.
+pub(super) const S_4K_RT_HEAP: u64 = SERIES_X.stock_heap;
+pub(super) const S_4K_SCENE_POOL: u32 = STOCK_UNITS;
+
+fn scene_pool_s_units(mb: u32) -> Option<u32> {
+    mb.checked_mul(16).filter(|units| *units > STOCK_UNITS_S && *units <= STOCK_UNITS)
+}
+
+/// Patches `image`: the Series S's scene pool is `units` of 64 KiB (no more
+/// than the title's array holds, which stays where it is).
+pub(super) fn prepare_scene_pool_s(image: &mut PreparedImage, units: u32) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the scene pool is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(units > STOCK_UNITS_S && units <= STOCK_UNITS, "the scene pool asked for is not between the stock one and 710 MB");
+    let counts = field::<10>(image, SCENE_POOL_UNITS)?;
+    ensure!(same(&counts[..], STOCK_SCENE_POOL), "unexpected scene pool unit counts");
+    counts[1..5].copy_from_slice(&units.to_le_bytes());
+    Ok(())
+}
+
+/// The render-target heap and scene pool (MB) a Series X scene of `scene`'s
+/// size needs at the aspect ratios the F1 menu offers, when it has more
+/// pixels than the console's 2560x1440; `None` when the stock ones do.
+/// Measured on the retail build with DLSS off (RTX 4090, the world loaded):
+/// 3440x1440 stopped with the stock budgets, ran with 2,600 / 1,000 and with
+/// 3,000 / 1,000, and stopped with 3,000 / 850 (the scene pool's `int3`);
+/// 5120x1440 stopped with 4,500 / 1,400 and 6,000 / 1,600 and ran with
+/// 8,000 / 1,600, the sizes 3840x2160 at DLAA is given (`play.rs`). Some
+/// room above the least that ran.
+pub(super) fn wide_scene(scene: (u32, u32)) -> Option<(u32, u32)> {
+    let pixels = u64::from(scene.0) * u64::from(scene.1);
+    if pixels <= 2560 * 1440 {
+        None
+    } else if pixels <= 3440 * 1440 {
+        Some((3200, 1100))
+    } else {
+        Some((8000, 1600))
+    }
+}
 
 /// `NVRT_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
 /// units (more than the stock 710 MB, less than 4,096 MB).
@@ -182,6 +311,51 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_wider_scene_gets_the_budgets_it_needs() {
+        // The console's 1440p and the narrower shapes: the stock budgets.
+        for scene in [(2560, 1440), (2304, 1440), (1920, 1440), (2580, 1080), (1920, 1080)] {
+            assert_eq!(wide_scene(scene), None, "{scene:?}");
+        }
+        assert_eq!(wide_scene((3440, 1440)), Some((3200, 1100)));
+        assert_eq!(wide_scene((5120, 1440)), Some((8000, 1600)));
+        // Both inside what the switches accept.
+        for (heap, pool) in [wide_scene((3440, 1440)).unwrap(), wide_scene((5120, 1440)).unwrap()] {
+            assert!(u64::from(heap) << 20 > SERIES_X.stock_heap && heap <= 24 * 1024);
+            assert!(pool * 16 > STOCK_UNITS && pool * 16 <= 0xffff);
+        }
+    }
+
+    #[test]
+    fn tile_heap_sizes_parse() {
+        assert_eq!(parse_tile_heap_mb("3977"), Some(3977));
+        assert_eq!(parse_tile_heap_mb(" 6236 "), Some(6236));
+        assert_eq!(parse_tile_heap_mb("1024"), Some(1024));
+        assert_eq!(parse_tile_heap_mb("1023"), None);
+        assert_eq!(parse_tile_heap_mb("6237"), None);
+        assert_eq!(parse_tile_heap_mb("big"), None);
+        assert_eq!(parse_tile_heap_mb(""), None);
+    }
+
+    #[test]
+    fn tile_heap_code_keeps_the_instruction() {
+        assert_eq!(tile_heap_code(STOCK_TILE_HEAP_MB), STOCK_TILE_HEAP_CODE);
+        assert_eq!(tile_heap_code(3977), [0x49, 0xbb, 0x00, 0x00, 0x90, 0xf8, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    /// With the retail executable (as below): patched, then refused because
+    /// the bytes are no longer the stock ones; without it, nothing is checked.
+    #[test]
+    fn shrinks_the_tile_heap() {
+        let Some(bytes) = retail() else { return };
+        let mut image = nvrt_loader::prepare(&bytes).unwrap();
+        assert_eq!(*field::<10>(&mut image, TILE_HEAP_SITE).unwrap(), STOCK_TILE_HEAP_CODE);
+        assert!(prepare_tile_heap(&mut image, 512).is_err());
+        prepare_tile_heap(&mut image, 3977).unwrap();
+        assert_eq!(*field::<10>(&mut image, TILE_HEAP_SITE).unwrap(), tile_heap_code(3977));
+        assert!(prepare_tile_heap(&mut image, 3000).is_err());
+    }
+
     fn retail() -> Option<Vec<u8>> {
         Some(std::fs::read(std::env::var_os("NVRT_DISPLAY_PROFILE_TEST_IMAGE")?).unwrap())
     }
@@ -192,18 +366,22 @@ mod tests {
     #[test]
     fn grows_the_render_target_heap() {
         let Some(bytes) = retail() else { return };
-        let mut image = nvrt_loader::prepare(&bytes).unwrap();
-        prepare_rt_heap(&mut image, 8_000 << 20).unwrap();
-        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, RT_HEAP).unwrap()), 8_000 << 20);
-        assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, SERIES_X_TABLE).unwrap()), STOCK_TOTAL + (8_000 << 20) - STOCK_RT_HEAP);
-        // The other eight heaps are as they were.
-        let fresh = nvrt_loader::prepare(&bytes).unwrap();
-        let (mut fresh, mut patched) = (fresh, image);
-        for heap in (0..9).filter(|&h| h != 2) {
-            let at = SERIES_X_TABLE + 8 + heap * 8;
-            assert_eq!(field::<8>(&mut fresh, at).unwrap(), field::<8>(&mut patched, at).unwrap());
+        for console in [&SERIES_S, &SERIES_X] {
+            let mut image = nvrt_loader::prepare(&bytes).unwrap();
+            prepare_rt_heap(&mut image, console, 8_000 << 20).unwrap();
+            assert_eq!(u64::from_le_bytes(*field::<8>(&mut image, console.rt_heap()).unwrap()), 8_000 << 20);
+            assert_eq!(
+                u64::from_le_bytes(*field::<8>(&mut image, console.table).unwrap()),
+                console.stock_total + (8_000 << 20) - console.stock_heap
+            );
+            // Nothing else of the two tables changed.
+            let mut fresh = nvrt_loader::prepare(&bytes).unwrap();
+            let mut patched = image;
+            for at in (0..20).map(|n| SERIES_S.table + n * 8).filter(|&at| at != console.table && at != console.rt_heap()) {
+                assert_eq!(field::<8>(&mut fresh, at).unwrap(), field::<8>(&mut patched, at).unwrap());
+            }
+            assert!(prepare_rt_heap(&mut patched, console, 9_000 << 20).is_err());
         }
-        assert!(prepare_rt_heap(&mut patched, 9_000 << 20).is_err());
     }
 
     /// With the retail executable (as above): the scene pool's count is the
@@ -229,6 +407,25 @@ mod tests {
         }
         // Patched once, the image is no longer the stock one: refused.
         assert!(prepare_scene_pool(&mut image, units).is_err());
+    }
+
+    /// With the retail executable (as above): only the Series S count
+    /// changes; sizes outside its range are not taken.
+    #[test]
+    fn grows_the_series_s_scene_pool() {
+        assert_eq!(scene_pool_s_units(297), None);
+        assert_eq!(scene_pool_s_units(710), Some(STOCK_UNITS));
+        assert_eq!(scene_pool_s_units(711), None);
+        assert_eq!(scene_pool_s_units(u32::MAX), None);
+        let Some(bytes) = retail() else { return };
+        let mut image = nvrt_loader::prepare(&bytes).unwrap();
+        let stock = *field::<10>(&mut image, SCENE_POOL_UNITS).unwrap();
+        assert_eq!(stock[1..5], STOCK_UNITS_S.to_le_bytes());
+        prepare_scene_pool_s(&mut image, STOCK_UNITS).unwrap();
+        let now = *field::<10>(&mut image, SCENE_POOL_UNITS).unwrap();
+        assert_eq!(now[1..5], STOCK_UNITS.to_le_bytes());
+        assert_eq!((now[0], &now[5..]), (stock[0], &stock[5..]));
+        assert!(prepare_scene_pool_s(&mut image, STOCK_UNITS).is_err());
     }
 
     /// With the retail executable (as above): a section is added after the

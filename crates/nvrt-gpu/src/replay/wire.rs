@@ -1,8 +1,8 @@
 //! What a capture holds and how it is written: plain little-endian bytes,
-//! fields in order. Read on the machine that wrote it; nothing here is kept
-//! compatible between versions beyond the number in [`VERSION`].
+//! fields in order. Read on the machine that wrote it. Existing command
+//! tags keep their layouts when a new command gets its own tag.
 
-/// Changes with every change of the layout.
+/// Version of the frame layout.
 pub const VERSION: u32 = 1;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
@@ -375,12 +375,13 @@ wire_enum! {
         33 DepthBounds { min: f32, max: f32 },
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
+        36 Predication { res: u32, at: u64, op: i32 },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 36;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -394,6 +395,7 @@ impl Cmd {
     }
 
     /// Whether it makes the card work (and is timed on its own).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
     pub fn works(&self) -> bool {
         self.runs_shaders()
             || matches!(
@@ -412,11 +414,13 @@ impl Cmd {
             )
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
     pub fn is_barrier(&self) -> bool {
         matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {})
     }
 
     /// Whether it runs the pipeline bound.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
     pub fn runs_shaders(&self) -> bool {
         matches!(
             self,
@@ -593,6 +597,7 @@ impl Frame {
         std::fs::write(path, out)
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // the offline player's
     pub fn read(path: &std::path::Path) -> anyhow::Result<Frame> {
         let bytes = std::fs::read(path)?;
         let mut from = Dec::new(&bytes);
@@ -830,6 +835,7 @@ pub(crate) mod tests {
                 color: [0.0, 1.0, 0.5, -0.25],
                 rects,
             },
+            Cmd::Predication { res: 42, at: 16, op: 1 },
         ]
     }
 

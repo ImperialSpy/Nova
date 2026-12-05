@@ -36,6 +36,16 @@ pub(crate) const MAX_FRAMES: usize = 40;
 static SAVE: std::sync::OnceLock<Vec<(usize, usize, std::path::PathBuf)>> =
     std::sync::OnceLock::new();
 
+/// A line the crash report adds after the stack, from a part of the program the loader
+/// does not know (the pipelines being made: a driver's compiler that faults while making
+/// one is named only by its offset otherwise).
+static NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Sets [`NOTE`]'s source, once.
+pub fn note_at_crash(note: fn() -> String) {
+    let _ = NOTE.set(note);
+}
+
 /// Debugging aid: on a reported crash, also write each `[address, address
 /// + len)` (readable title memory, e.g. an engine table) to its file.
 #[cfg(feature = "diagnostics")]
@@ -58,6 +68,8 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            // The play log's lines before it, as at an unhandled exception.
+            nvrt_core::logging::flush(std::time::Duration::from_secs(2));
         }));
     }
 }
@@ -67,7 +79,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
-    eprint!("{}", nvrt_core::hide::scrub(&text));
+    eprint!("{text}");
     append_to_log(&text);
 }
 
@@ -83,17 +95,45 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
-    // The title's names (its folder, executable and manifest) as in the play log
-    // (nvrt-core hide.rs): crash logs get shared too.
-    let record = nvrt_core::hide::scrub(&record);
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // Formatting directly into the file can append fragments separately.
     // Use one append, with no lock to acquire from an exception handler.
+    // Under Wine, records that two threads append at the same time can
+    // interleave. There the file is locked for the write. The wait is
+    // bounded, and the record is written anyway if the lock never comes.
+    if on_wine() {
+        lock_briefly(&file);
+    }
     if file.write(record.as_bytes())? == record.len() {
         Ok(())
     } else {
         // Retrying a short write could put another report between its pieces.
         Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
+    }
+}
+
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, which is always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Takes the file's lock, trying for a bounded time: a thread that faulted
+/// while holding it lets it go when its handle closes. The lock goes with the
+/// handle.
+fn lock_briefly(file: &std::fs::File) {
+    for _ in 0..10_000 {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::yield_now(),
+            _ => return,
+        }
     }
 }
 
@@ -148,6 +188,53 @@ const FATAL: [i32; 6] = [
     EXCEPTION_STACK_OVERFLOW,
     EXCEPTION_BREAKPOINT,
 ];
+
+/// `NVRT_SKIP_TITLE_ASSERTS=1` (off, under test): a title's own `int3` that its code
+/// goes on after (the next byte an instruction, not `int3` padding) is stepped over
+/// instead of ending the process. Titles assert with `int3` and carry on when a
+/// debugger continues them: a failed check, then a jump back, a retry or a return.
+/// Seen ending starts: +0x1330a44 (a movie stream's check, #360), +0x31f50 (a memory
+/// pool's "no room", then a wait and a retry), +0x1dac734 (a data item's check, then a
+/// return). Each site is logged once. A check that failed may still end the run later.
+fn skip_title_asserts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the byte after a title's `int3` is code it goes on with (see
+/// [`skip_title_asserts`]): not another `int3` (padding between functions).
+fn goes_on_after(next: u8) -> bool {
+    next != 0xcc
+}
+
+/// Steps over a title's assert `int3` with [`skip_title_asserts`] on.
+unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
+    if !skip_title_asserts() {
+        return false;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let mut code = [0u8; 2];
+    if !read_memory(at as u64, &mut code) || code[0] != 0xcc || !goes_on_after(code[1]) {
+        return false;
+    }
+    let Some(site) = module_of(at) else { return false };
+    if !site.starts_with("Nova-image-") {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(site, "a title assert (int3) was stepped over (NVRT_SKIP_TITLE_ASSERTS=1)");
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
 
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
@@ -496,6 +583,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if unsafe { skip_title_assert(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
@@ -537,6 +628,10 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // The play log's last lines, those that lead to the crash, are still
+    // queued for the log's thread, which ends with the process (as on a
+    // lost GPU device, `nvrt_hle`'s d3d12x).
+    nvrt_core::logging::flush(std::time::Duration::from_secs(2));
 }
 
 /// Read at most 15 bytes from the faulting page. The page can become
@@ -549,6 +644,21 @@ fn instruction_bytes(at: usize) -> Option<String> {
     }
     let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
     Some(hex.join(" "))
+}
+
+/// The 32 bytes before `at` and the 16 from it, as hex with `|` at `at`; each part read on its
+/// own, so a page that cannot be read leaves out only its part (`??`). `None` if neither reads.
+fn code_around(at: usize) -> Option<String> {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let mut before = [0u8; 32];
+    let mut after = [0u8; 16];
+    let b = at.checked_sub(before.len()).is_some_and(|s| read_memory(s as u64, &mut before));
+    let a = read_memory(at as u64, &mut after);
+    if !a && !b {
+        return None;
+    }
+    let part = |ok: bool, bytes: &[u8]| if ok { hex(bytes) } else { "??".into() };
+    Some(format!("{} | {}", part(b, &before), part(a, &after)))
 }
 
 /// `buf.len()` bytes of this process from `at`, through the kernel, which
@@ -676,14 +786,29 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // The code as it is in memory around the fault, to hold against the file's bytes at that
+    // offset: a code byte that differs (a bad cached image, RAM or disk) shows here alone.
+    if let Some(code) = code_around(at) {
+        line(format!("  code in memory around the fault: {code}"));
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(note) = NOTE.get().map(|f| f()).filter(|n| !n.is_empty()) {
+        line(format!("  at the crash: {note}"));
     }
     if to_file {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        // Into the play log too, the file players send: the crash log stays
+        // on their PC (the title only attaches it to its own report, which
+        // never leaves it), and the play log otherwise ends with no reason.
+        // (A lock-up here could only come from a fault inside the logger
+        // itself, while it held its file.)
+        tracing::error!("{}", text.trim_end());
+        nvrt_core::logging::flush(std::time::Duration::from_secs(2));
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -803,9 +928,13 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// thread may have grown or left (sampling live threads read reserved stack
 /// pages and faulted, run perfil-barco 28/11). Registers that point into the
 /// copied range are moved into the copy; a frame register that points
-/// elsewhere ends the walk.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+/// elsewhere ends the walk. At most `max` frames are pushed: the sampling
+/// profiler (`sampler`) keeps more of a stack than a dump does. (Both are
+/// diagnostics only, so a plain build has no caller; the sampler's tests
+/// build it without the feature too.)
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>, max: usize) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
@@ -822,7 +951,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     };
     context.Rsp = buf_lo as u64;
     move_all(context);
-    while frames.len() < MAX_FRAMES {
+    while frames.len() < max {
         let rsp = context.Rsp as usize;
         if rsp < buf_lo || rsp + 8 > buf_hi {
             break;
@@ -1651,6 +1780,17 @@ mod tests {
     }
 
     #[test]
+    fn code_around_shows_both_sides_of_the_fault() {
+        let code: Vec<u8> = (0u8..64).collect();
+        let at = code.as_ptr() as usize + 32;
+        let text = code_around(at).unwrap();
+        let (before, after) = text.split_once(" | ").unwrap();
+        assert!(before.starts_with("00 01 02") && before.ends_with("1f"), "{text}");
+        assert!(after.starts_with("20 21") && after.ends_with("2f"), "{text}");
+        assert_eq!(code_around(0), None);
+    }
+
+    #[test]
     fn instruction_bytes_stop_at_the_end_of_their_page() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
@@ -1683,6 +1823,16 @@ mod tests {
             assert!(instruction_bytes(guard as usize).is_none());
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn only_an_assert_the_title_goes_on_after_is_stepped_over() {
+        // +0x1330a44: `cc e9 2c ff ff ff` (int3, then a jump back): stepped over.
+        assert!(goes_on_after(0xe9));
+        // +0x1dac734: int3, then `add rsp, 28h`: stepped over.
+        assert!(goes_on_after(0x48));
+        // int3 padding between functions: never.
+        assert!(!goes_on_after(0xcc));
     }
 
     #[test]

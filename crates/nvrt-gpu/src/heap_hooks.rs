@@ -301,14 +301,6 @@ fn heap() -> (usize, usize) {
     (CELLS.base.load(Relaxed) as usize, len)
 }
 
-/// The hooked heap's first byte and length (0: none), for `crate::pool_hooks`.
-/// (Kept as the donor has it. The pool hooks, its only caller, are not ported:
-/// they note what they wrote in a journal this fork does not have.)
-#[allow(dead_code)]
-pub(crate) fn hooked_heap() -> (usize, usize) {
-    heap()
-}
-
 /// Whether `[at, at + n)` touches the hooked heap.
 #[inline]
 fn touches(at: usize, n: usize) -> bool {

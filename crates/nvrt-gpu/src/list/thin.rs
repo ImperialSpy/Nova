@@ -289,7 +289,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
-    /// When the title last submitted it (`crate::twin::stamp`).
+    /// When the title last submitted it (`crate::heap_twin::stamp`; 0
+    /// without the twin).
     pub(crate) twin_seq: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
@@ -532,7 +533,7 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    let seq = crate::twin::stamp();
+    let seq = crate::heap_twin::stamp();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -542,8 +543,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.close();
             front.submitted = true;
             let recording = front.recording.clone();
-            if let Some(r) = &recording {
-                r.twin_seq.store(seq, SeqCst);
+            if seq != 0
+                && let Some(r) = &recording
+            {
+                r.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
             }
             recording
         })
@@ -732,9 +735,6 @@ const CLOSE: u64 = after(1);
 const UPLOAD: u64 = after(2);
 const BARRIER: u64 = after(3);
 const BARRIER_GROUPS: u64 = after(4);
-/// In a [`BARRIER_GROUPS`] call's first word: precise barriers (`super::groups`); bit 0 set:
-/// one global barrier, its scopes in the next two words, else none.
-const PRECISE: u64 = 1 << 62;
 const VIEWPORTS: u64 = after(5);
 const SCISSORS: u64 = after(6);
 const BLEND_FACTOR: u64 = after(7);
@@ -852,33 +852,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    // Precise barriers (`NVRT_PRECISE_BARRIERS=1`): the plan, made while the
-    // groups are here, written down instead of them: [`PRECISE`] and nothing
-    // more, or the global barrier's four scopes in two words.
-    if count > 0 && super::groups::on() && !groups.is_null() {
-        let plan = super::precise_plan(count, groups);
-        super::groups::count(count, &plan);
-        match plan {
-            super::groups::Plan::Nothing => {
-                front(this).put(BARRIER_GROUPS, &[PRECISE]);
-                return;
-            }
-            super::groups::Plan::Global(s) => {
-                let words = [
-                    PRECISE | 1,
-                    u64::from(s.sync_before) | u64::from(s.sync_after) << 32,
-                    u64::from(s.access_before) | u64::from(s.access_after) << 32,
-                ];
-                front(this).put(BARRIER_GROUPS, &words);
-                return;
-            }
-            // (Unordered access barriers on textures, without enhanced
-            // barriers on the host: drained here.)
-            _ => {
-                super::groups::drained();
-            }
-        }
-    }
     if count > 0 && crate::host::place::narrow_groups() {
         match super::pack_barrier_groups(count, groups) {
             super::PackedGroups::Skip => {
@@ -1133,15 +1106,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                if w[0] & PRECISE != 0 {
-                    let scopes = (w[0] & 1 != 0 && w.len() >= 3).then(|| super::groups::Scopes {
-                        sync_before: w[1] as u32,
-                        sync_after: (w[1] >> 32) as u32,
-                        access_before: w[2] as u32,
-                        access_after: (w[2] >> 32) as u32,
-                    });
-                    super::replay_precise(list, scopes);
-                } else if w[0] & (1u64 << 63) != 0 {
+                if w[0] & (1u64 << 63) != 0 {
                     super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                 } else {
                     super::barrier_groups(list, n as u32, std::ptr::null());

@@ -12,7 +12,7 @@
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
-/nova.toml
+/Nova.toml
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -82,10 +82,7 @@ Thumbs.db
 # AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
 /amd-sdk/
 # What the F1 menu saved
-/nova-settings.txt
-/nova-settings.*.txt
+/Nova-settings.txt
+/Nova-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
-
-# Measurement runs (scripts/capture-nova-waits.ps1, scripts/measure/)
-/results/

@@ -58,7 +58,7 @@ $logical = [Environment]::ProcessorCount
 
 while ((Get-Date) -lt $deadline) {
     # --- processes
-    $procs = @(Get-Process nova -ErrorAction SilentlyContinue)
+    $procs = @(Get-Process Nova -ErrorAction SilentlyContinue)
     foreach ($p in $procs) { if (-not $cmdOf.ContainsKey($p.Id)) { $cmdOf[$p.Id] = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine } }
     $preloading = @($procs | Where-Object { $cmdOf[$_.Id] -match '\spreload\s' }).Count -gt 0
     if ($procs.Count) {
@@ -89,7 +89,7 @@ while ((Get-Date) -lt $deadline) {
     $wasPreloading = $preloading
 
     # --- the newest play log since the watch began
-    $newest = Get-ChildItem $logsDir -Filter 'nova-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
+    $newest = Get-ChildItem $logsDir -Filter 'Nova-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest -and $newest.FullName -ne $s.Log) {
         if ($s.Log) { Emit "new run log $($newest.Name): the game restarted (warm-up restart or F1 menu)" }
         $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $partial = ''; $s.Suspended = $false

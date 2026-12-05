@@ -67,4 +67,4 @@ if compgen -G "$dir/LICENSE*" >/dev/null || compgen -G "$dir/NOTICE*" >/dev/null
 else
     echo "  in $dir (the zip carries no licence file: MIT, github.com/dashdogy/MFG-Unlocker/blob/main/LICENSE)"
 fi
-echo "Turn it on in the game: F1, MFG UNLOCKER, ON (or nova play --set NVRT_MFG_UNLOCKER=1)."
+echo "Turn it on in the game: F1, MFG UNLOCKER, ON (or Nova play --set NVRT_MFG_UNLOCKER=1)."

@@ -12,19 +12,19 @@ unsafe extern "system" {
     fn XGameRuntimeInitialize() -> i32;
 }
 
-#[link(name = "nova-probe-missing", kind = "raw-dylib")]
+#[link(name = "Nova-probe-missing", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NovaProbeNotImplemented(x: u64) -> u64;
 }
 
 // A DLL the "title" ships; the test supplies a renamed copy of version.dll.
-#[link(name = "nova-probe-title", kind = "raw-dylib")]
+#[link(name = "Nova-probe-title", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetFileVersionInfoSizeW(path: *const u16, handle: *mut u32) -> u32;
 }
 
 // Delay-loaded (see build.rs): bound through the delay-load table.
-#[link(name = "nova-probe-delayed", kind = "raw-dylib")]
+#[link(name = "Nova-probe-delayed", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NovaProbeDelayed() -> u32;
 }

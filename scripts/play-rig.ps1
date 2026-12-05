@@ -3,7 +3,7 @@
 # `nova.exe play`; the layer and the title's files are not changed.
 #
 #   .\Play-MyRig.cmd                                   double click: checks this PC, then plays
-#   .\scripts\play-rig.ps1 -Exe 'D:\MyDump'   (remembered after the first time)
+#   .\scripts\play-rig.ps1 -Exe 'D:\MyDump\title.exe'   (remembered after the first time)
 #   .\scripts\play-rig.ps1 -Check                      only the checks, the settings and the command it would run
 #   .\scripts\play-rig.ps1 -Summary                    what the newest run's log says (fps, stalls, memory, crash)
 #   .\scripts\play-rig.ps1 -Cores pcores               also keep the title's threads on the fast cores (try A/B)
@@ -26,7 +26,7 @@
 # Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads files without a BOM as ANSI).
 [CmdletBinding()]
 param(
-    # The title's executable, or its folder. Not given: NVRT_GAME_DIR, the last one used, Nova.toml's
+    # The title's the title's executable. Not given: NVRT_GAME_DIR, the last one used, Nova.toml's
     # game_dir, else asked.
     [string]$Exe,
     # nova.exe. Not given: the last one used, the one beside the title, else target\release here.
@@ -189,6 +189,22 @@ function Set-StateValue($state, [string]$name, $value) {
 # ---------------------------------------------------------------------------------------------------------------
 # The PC
 # ---------------------------------------------------------------------------------------------------------------
+# An RTX card's generation, as the GeForce series of the same architecture (0: no RTX name), by the layer's own rule
+# (rtx_generation in crates\nvrt-gpu\src\streamline.rs). A workstation card's number does not say it: "Quadro RTX
+# 5000" is a 20, "RTX A4500" a 30, "RTX 2000 Ada Generation" a 40 and "RTX PRO 4000 Blackwell" a 50.
+function Get-RtxGeneration([string]$name) {
+    # Letters and digits only, so that marks ("RTX(TM) 5080") do not hide the number.
+    $n = ' ' + ($name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
+    if ($n -cnotmatch ' RTX') { return 0 }
+    if ($n -cmatch ' BLACKWELL | RTX\S* PRO ') { return 50 }
+    if ($n -cmatch ' ADA ') { return 40 }
+    if ($n -cmatch ' RTX\S* A[0-9]') { return 30 }
+    if ($n -cnotmatch 'RTX ?(?:TM )?(?:R )?([0-9]{2})[0-9]{2}(?![0-9])') { return 0 }
+    $series = [int]$Matches[1]
+    if ($n.Contains(' QUADRO ')) { return 20 }
+    return $series
+}
+
 function Get-Rig([string]$gameExe, [string]$NovaExe) {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -226,9 +242,12 @@ function Get-Rig([string]$gameExe, [string]$NovaExe) {
             }
         }
     }
-    $generation = if ($gpu.Name -match 'RTX\s*(\d{2})\d{2}') { [int]$Matches[1] } else { 0 }
+    $generation = Get-RtxGeneration $gpu.Name
 
-    $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode -eq 2
+    # No value on Windows 11: on, as play-nvidia-framegen.ps1 reads it (a PC with scheduling on had none, and
+    # frame generation was left off for it). The game asks Windows itself at its start and says so if it is off.
+    $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
+    $hags = ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000)
 
     $sticks = @(Get-CimInstance Win32_PhysicalMemory)
     $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
@@ -339,7 +358,7 @@ function Test-Rig($rig, [string]$NovaExe) {
     Write-Host 'Checks' -ForegroundColor Cyan
 
     # A game process left behind (the F1 menu's SAVE AND RESTART can leave one without a window) holds its memory.
-    # So can the shader preload's pipeline workers (`nova warm`) when their parent was closed or killed. Only
+    # So can the shader preload's pipeline workers (`Nova warm`) when their parent was closed or killed. Only
     # those left behind are offered to be ended: a game with its window, or a preload or warm run whose parent
     # is still there (started by hand, or by a build or test elsewhere), is someone's work in progress.
     $left = @(Get-NovaProcesses)
@@ -513,6 +532,11 @@ function Get-RunSummary([string]$path) {
     foreach ($m in [regex]::Matches([string]$header, '(NVRT_[A-Z0-9_]+)=(\S*)')) { $switches[$m.Groups[1].Value] = $m.Groups[2].Value }
     $windows = New-Object System.Collections.Generic.List[double]
     $first = $null; $last = $null; $minCommit = $null; $pressure = 0; $oom = 0; $errors = 0; $firstError = $null; $ended = $false
+    # Menus and loading screens draw at hundreds a second, or at the frame cap when there is one (8.33 ms at 120).
+    # shortcut: a cap of 40 fps or more is taken as above what the world renders; under a lower cap menus count as game.
+    $menuMs = 8.0
+    $capUs = 0
+    if ([int]::TryParse("$($switches['NVRT_FRAME_INTERVAL_US'])", [ref]$capUs) -and $capUs -gt 0 -and $capUs -le 25000) { $menuMs = [math]::Max($menuMs, $capUs * 1.05 / 1000) }
     foreach ($line in $lines) {
         if ($line -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') {
             $t = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd'T'HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
@@ -521,8 +545,7 @@ function Get-RunSummary([string]$path) {
         }
         if ($line -match 'frame times: (\d+) frames, median ([\d.]+) ms') {
             $ms = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
-            # Menus and loading screens draw at hundreds a second; the game's world and its cutscenes do not.
-            if ($ms -ge 8.0) { $windows.Add(1000.0 / $ms) }
+            if ($ms -ge $menuMs) { $windows.Add(1000.0 / $ms) }
         }
         if ($line -match 'available_commit_mib=(\d+)') { $v = [int]$Matches[1]; if ($null -eq $minCommit -or $v -lt $minCommit) { $minCommit = $v } }
         if ($line -match 'host memory pressure') { $pressure++ }
@@ -609,6 +632,9 @@ function Add-RunRow($s, [string]$cores, [hashtable]$extra) {
     $all | Export-Csv -LiteralPath $runsFile -NoTypeInformation -Encoding UTF8
 }
 
+# Export-Csv writes numbers in Windows' own format ("30,7" here); a [double] cast would read that as 307.
+function ConvertTo-Number($v) { [double]::Parse(("$v" -replace ',', '.'), [Globalization.CultureInfo]::InvariantCulture) }
+
 function Get-Median([double[]]$values) {
     $a = @($values | Sort-Object)
     if (-not $a.Count) { return $null }
@@ -644,8 +670,8 @@ function Show-Compare {
         [pscustomobject]@{
             Settings = $g.Name
             Runs = $long.Count
-            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsMedian })) } else { '-' }
-            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { [double]$_.FpsLow })) } else { '-' }
+            'Fps median' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsMedian })) } else { '-' }
+            'Fps low 5%' = if ($long.Count) { '{0:N1}' -f (Get-Median ($long | ForEach-Object { ConvertTo-Number $_.FpsLow })) } else { '-' }
             'Stalls/min' = if ($secs) { '{0:N2}' -f (60.0 * $stalls / $secs) } else { '-' }
             Crashes = @($g.Group | Where-Object { $_.Ended -eq 'crashed' }).Count
         }
@@ -659,7 +685,8 @@ function Show-Compare {
         $few = @($pair | Where-Object { $_.Runs -lt 3 })
         if ($few.Count) { Write-Host ("  -Try {0}: not enough runs yet ({1}); three of a minute or more each, in the same part of the game." -f $kind, (($pair | ForEach-Object { "$($_.Settings): $($_.Runs)" }) -join ', ')); continue }
         $a = $pair[0]; $b = $pair[1]
-        $diff = 100.0 * ([double]$b.'Fps median' - [double]$a.'Fps median') / [double]$a.'Fps median'
+        $fa = ConvertTo-Number $a.'Fps median'; $fb = ConvertTo-Number $b.'Fps median'
+        $diff = 100.0 * ($fb - $fa) / $fa
         if ([math]::Abs($diff) -lt 3) { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps, inside run-to-run noise: no clear winner (compare slow 5 % and stalls too)." -f $kind, $b.Settings, $a.Settings, $diff) }
         else { Write-Host ("  -Try {0}: {1} vs {2}: {3:+0.0;-0.0} % median fps." -f $kind, $b.Settings, $a.Settings, $diff) }
     }
@@ -667,9 +694,9 @@ function Show-Compare {
     # $CommitTightGB) came from one crashed run; these replace guesswork once there are a few runs.
     $mem = @($rows | Where-Object { $_.PSObject.Properties['CommitStartGB'] -and "$($_.CommitStartGB)" -ne '' -and "$($_.MinCommitFreeGB)" -ne '' })
     if ($mem.Count) {
-        $used = @($mem | ForEach-Object { [double]$_.CommitStartGB - [double]$_.MinCommitFreeGB })
+        $used = @($mem | ForEach-Object { (ConvertTo-Number $_.CommitStartGB) - (ConvertTo-Number $_.MinCommitFreeGB) })
         $peak = ($used | Measure-Object -Maximum).Maximum
-        $low = ($mem | ForEach-Object { [double]$_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
+        $low = ($mem | ForEach-Object { ConvertTo-Number $_.MinCommitFreeGB } | Measure-Object -Minimum).Minimum
         Write-Host ("  Memory: the game took up to {0:N1} GB of commit in {1} run(s) (median {2:N1}); the least left free was {3:N1} GB." -f $peak, $mem.Count, (Get-Median $used), $low)
         Write-Host ("          The launcher wants {0} GB free; from these runs {1} GB would be enough (the most used plus 15 %)." -f $CommitComfortGB, [math]::Ceiling($peak * 1.15))
         if ($mem.Count -lt 3) { Write-Host '          (Fewer than three runs: keep the current threshold until there are more.)' }
@@ -698,7 +725,7 @@ function Read-PreloadChoice([string]$question) {
 # -Summary: no start
 # ---------------------------------------------------------------------------------------------------------------
 if ($Summary) {
-    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'nova*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
+    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'Nova-play-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
     if (-not $path) { Write-Host "No run logs in $(Join-Path $vhome 'logs')."; return }
     Show-RunSummary (Get-RunSummary $path)
     if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host "Earlier runs: $runsFile (-Compare compares them)" }
@@ -709,7 +736,6 @@ if ($Compare) { Show-Compare; return }
 # ---------------------------------------------------------------------------------------------------------------
 # The title and nova.exe
 # ---------------------------------------------------------------------------------------------------------------
-. (Join-Path $PSScriptRoot 'find-title.ps1')
 . (Join-Path $PSScriptRoot 'find-title.ps1')
 $state = Read-State
 $game = $null
@@ -806,7 +832,7 @@ Save-State $state
 # While it runs: the window, and the title's threads on the fast cores
 # ---------------------------------------------------------------------------------------------------------------
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0 })
+    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0; Began = $null })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
 # (Not $watch: names are not case-sensitive, and -Watch is the script's switch; assigned to it, this
 # script block became the word False.)
@@ -815,15 +841,15 @@ $watchScript = {
     $seen = @{}
     $tick = 0
     while (-not $Sync.Stop) {
+        $started = $Sync.Began
+        if ($null -eq $started) { Start-Sleep -Milliseconds 100; continue }
         $gameMB = 0; $games = 0
-        foreach ($p in @(Get-Process nova -ErrorAction SilentlyContinue)) {
-            $path = $null
-            try { $path = $p.Path } catch { }
-            if ($path -ne $RunnerPath) { continue }
+        foreach ($p in @(Get-Process Nova -ErrorAction SilentlyContinue)) {
+            try { if ($p.Path -ne $RunnerPath -or $p.StartTime -lt $started) { continue } } catch { continue }
             $st = $seen[$p.Id]
             if (-not $st) {
                 $cmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
-                # preload: `nova preload`; warm: its pipeline workers; game: `play` or `run`.
+                # preload: `Nova preload`; warm: its pipeline workers; game: `play` or `run`.
                 $kind = if ($cmd -match '\spreload\s') { 'preload' } elseif ($cmd -match '\swarm(\s|$)') { 'warm' } else { 'game' }
                 $st = @{ Kind = $kind; Proc = $null; Reported = $false; Pinned = $false; Window = [IntPtr]::Zero; WindowAt = $null; FramesAt = $null; Done = $false }
                 # The preload's own process is held, so that its exit code can be read once it ends: 0 when every
@@ -844,7 +870,7 @@ $watchScript = {
             # this process's log shows frames being presented, and some seconds after that.
             if ($MakeBorderless -and -not $st.Done) {
                 if (-not $st.FramesAt) {
-                    $own = Get-ChildItem $LogsDir -Filter "nova-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    $own = Get-ChildItem $LogsDir -Filter "Nova-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
                     if ($own -and (Select-String -LiteralPath $own.FullName -Pattern 'frame times:' -SimpleMatch -List -ErrorAction SilentlyContinue)) { $st.FramesAt = Get-Date }
                 }
                 $h = $p.MainWindowHandle
@@ -879,7 +905,6 @@ $handle = $ps.BeginInvoke()
 # ---------------------------------------------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------------------------------------------
-$began = Get-Date
 $preloadOk = $false
 if ($Watch) {
     $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
@@ -890,14 +915,16 @@ if ($Watch) {
 }
 Write-Host ''
 Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
+$began = Get-Date
+$sync.Began = $began
 & $runner @playArgs 2>&1 | ForEach-Object {
     $line = "$_"
     if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
     $line
 }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new nova.exe: wait for it as well.
-while (@(Get-Process nova -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+# Wait for this launch's F1 and warm-up restarts without attaching to older runs.
+while (@(Get-Process Nova -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner -and $_.StartTime -ge $began } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
@@ -928,7 +955,7 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'nova-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'Nova-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s
@@ -936,3 +963,6 @@ foreach ($l in $logs) {
 }
 if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
 else { Write-Host "nova.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+
+# Pass the runner result to callers after the run summary.
+exit $code

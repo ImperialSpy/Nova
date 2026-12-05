@@ -13,8 +13,8 @@ pub mod opt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
-/// What the lowering made an instruction for, where it says so (counted by
-/// [`census`], nothing else reads it).
+/// What the lowering made an instruction for. The census counts generated
+/// guards, clamps and loop counters; the LDS barrier pass uses metadata tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
@@ -23,6 +23,8 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A host view metadata read, independent of guest LDS and UAV contents.
+    ViewMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -231,9 +233,6 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
-    /// While set: instructions aimed at this block go in at this place of its
-    /// body, one after the other ([`Module::insert_at`]), not at its end.
-    cursor: Option<(usize, usize)>,
 }
 
 impl Module {
@@ -483,7 +482,7 @@ impl Module {
     /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (tag == Tag::ViewMetadata || census::enabled())
         {
             self.tags.insert(i, tag);
         }
@@ -521,35 +520,6 @@ impl Module {
         block
     }
 
-    /// From here on until [`Module::insert_end`], instructions aimed at `block`
-    /// go in at `place` of its body (counted in body instructions, not phis),
-    /// in order.
-    pub fn insert_at(&mut self, block: usize, place: usize) {
-        let block = self.follow(block);
-        let place = place.min(self.blocks[block].body.len());
-        self.cursor = Some((block, place));
-    }
-
-    /// Instructions go at the end of their block again.
-    pub fn insert_end(&mut self) {
-        self.cursor = None;
-    }
-
-    /// The place in `block`'s body just after the last of `values` it
-    /// defines (0 if it defines none of them: they come from before it).
-    pub fn place_after(&self, block: usize, values: &[V]) -> usize {
-        let block = self.follow(block);
-        let body = &self.blocks[block].body;
-        values
-            .iter()
-            .filter_map(|v| match v {
-                V::Inst(i) => body.iter().position(|b| b == i).map(|p| p + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
     pub fn continues(&mut self, from: usize, to: usize) {
         self.redirect.insert(from, to);
@@ -559,13 +529,6 @@ impl Module {
         let block = self.follow(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
-        if let Some((at, place)) = self.cursor.as_mut()
-            && *at == block
-        {
-            self.blocks[block].body.insert(*place, i);
-            *place += 1;
-            return V::Inst(i);
-        }
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)

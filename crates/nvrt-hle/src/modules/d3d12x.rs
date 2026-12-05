@@ -137,6 +137,10 @@ static DATA_IDS: [(&str, Iid); 31] = [
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     nvrt_loader::log_crash(&format!("Nova: host GPU failure: {what}"));
+    // The log's last lines (this failure, the removal reason, the
+    // device-removed data) are still queued for the log's thread, which ends
+    // with the process: written first.
+    nvrt_core::logging::flush(std::time::Duration::from_secs(2));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -157,7 +161,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// The fork's offline warm-up (`nova translate --warm`), by
+/// The fork's offline warm-up (`Nova translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
@@ -182,6 +186,51 @@ pub fn shader_translator_id() -> Option<String> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// The key the stored translations are made under, as hex (see
+/// `nvrt_gpu::shader_cache::build_key`); `None` without a host.
+pub fn shader_build_key() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(nvrt_gpu::shader_cache::build_key())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Waits for the shader cache's prune, if one runs (see `nvrt_gpu::shader_cache`).
+pub fn shader_wait_for_prune() {
+    #[cfg(windows)]
+    nvrt_gpu::shader_cache::wait_for_prune();
+}
+
+/// The shader cache's generation, which a prune that removed entries changes; `None`
+/// without a cache (see `nvrt_gpu::shader_cache::cache_generation`).
+pub fn shader_cache_generation() -> Option<String> {
+    #[cfg(windows)]
+    {
+        nvrt_gpu::shader_cache::cache_generation()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Translations since the start that were not kept in the cache (see
+/// `nvrt_gpu::shader_cache::unstored`).
+pub fn shader_cache_unstored() -> u64 {
+    #[cfg(windows)]
+    {
+        nvrt_gpu::shader_cache::unstored()
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 

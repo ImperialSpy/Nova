@@ -99,11 +99,30 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
     loop {
         #[allow(clippy::incompatible_msrv)]
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => {
+                remove_leftovers(dir);
+                return Some(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(_) => return None,
+        }
+    }
+}
+
+/// Removes the temporary library files (`host-pipelines.tmp-<pid>` of a
+/// save, `host-pipelines.tmp` of a compaction) of runs that ended while
+/// writing one: they are sized to the whole library, a run's process id
+/// differs from the last, and nothing else removed them. Only with
+/// [`writer`] held, so no other run is writing one.
+fn remove_leftovers(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("host-pipelines.tmp") {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(file = %entry.path().display(), "a library file a run left unfinished is removed"),
+                Err(e) => tracing::debug!(file = %entry.path().display(), %e, "a library file a run left unfinished stays for now"),
+            }
         }
     }
 }
@@ -142,7 +161,7 @@ fn holds() -> bool {
 /// A whole file mapped into memory: read-only (the library's file) or
 /// writable (the file a save fills). Unmapped when dropped.
 struct Mapped {
-    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    at: crate::memcalls::sys::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
     /// until after the view is unmapped, so that the file a rename took
@@ -156,7 +175,7 @@ impl Mapped {
     fn map(file: &std::fs::File, len: usize, write: bool) -> Option<Mapped> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
+        use crate::memcalls::sys::{
             CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
         };
         if len == 0 {
@@ -233,7 +252,7 @@ impl Mapped {
 impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: our view.
-        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
+        unsafe { crate::memcalls::sys::UnmapViewOfFile(self.at) };
     }
 }
 
@@ -279,6 +298,9 @@ impl Blob {
 /// whether the view's pages were let go since ([`trim`]).
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
+/// The mapped library file, held open ([`holds`]): the removal report
+/// reads a page that reads as zeros in the view from the file itself.
+static VIEW_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the view let go so far, for the memory line.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -392,6 +414,27 @@ impl Drop for Call {
     }
 }
 
+/// For a crash report (the crashing thread runs it): the library calls running, this
+/// thread's marked. Never waits on the list's lock (the crash may be inside it).
+pub(crate) fn running_calls_at_crash() -> String {
+    let Ok(calls) = CALLS.try_lock() else {
+        return String::new();
+    };
+    let (me, now) = (crate::host::thread_id(), crate::host::now_us());
+    let mut text = String::new();
+    for (thread, what, name, since) in calls.iter() {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "{}pipeline {what} of {name} for {:.1} ms{}",
+            if text.is_empty() { "" } else { "; " },
+            now.saturating_sub(*since) as f64 / 1000.0,
+            if *thread == me { " (this thread)" } else { "" }
+        );
+    }
+    text
+}
+
 /// For the report when the host device is removed: the library calls
 /// running at that moment, whether this run replaced the mapped file and
 /// let its pages go, and how many pages of the mapping read as zeros now.
@@ -446,6 +489,7 @@ pub(crate) fn removal_note() -> String {
     // SAFETY: the view lives as long as the library, which is never dropped.
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
+    let mut zeros: Vec<usize> = Vec::new();
     for (n, page) in bytes.chunks(4096).enumerate() {
         if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
             break;
@@ -456,13 +500,47 @@ pub(crate) fn removal_note() -> String {
             if first.is_none() {
                 first = Some(n);
             }
+            if zeros.len() < 64 {
+                zeros.push(n);
+            }
         }
     }
     let _ = write!(text, "; {zero} of the {looked} pages looked at read as zeros now");
     if let Some(first) = first {
-        let _ = write!(text, " (the first is page {first}): the library's contents were lost there");
+        let _ = write!(text, " (the first is page {first})");
+        // The file itself (the handle held, so the one mapped even after
+        // a save renamed another over its name): zeros there too are the
+        // driver's own (Intel's libraries had 18 to 60 such pages, NVIDIA's
+        // and AMD's none), data there was lost from the view.
+        match file_pages_with_data(&zeros) {
+            Some((0, read)) => {
+                let _ = write!(text, "; the file holds zeros in all {read} of them read again: the library's own, nothing lost");
+            }
+            Some((data, read)) => {
+                let _ = write!(text, "; the file holds data in {data} of {read} read again: the library's contents were lost there");
+            }
+            None => text.push_str(": the library's contents were lost there (the file could not be read again)"),
+        }
     }
     text
+}
+
+/// Of the view's `pages`, how many hold a byte that is not zero in the
+/// mapped file itself, and how many were read; `None` without the file.
+fn file_pages_with_data(pages: &[usize]) -> Option<(usize, usize)> {
+    use std::os::windows::fs::FileExt;
+    let file = VIEW_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = file.as_ref()?;
+    let mut page = [0u8; 4096];
+    let (mut data, mut read) = (0, 0);
+    for &n in pages {
+        let got = file.seek_read(&mut page, n as u64 * 4096).ok()?;
+        read += 1;
+        if page[..got].iter().any(|&b| b != 0) {
+            data += 1;
+        }
+    }
+    Some((data, read))
 }
 
 /// Lets the mapped library file's pages go from the process's memory once
@@ -495,7 +573,7 @@ pub(crate) fn trim() {
         // dropped. Unlocking pages that are not locked fails, as expected,
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        unsafe { crate::memcalls::sys::VirtualUnlock(at as *const _, len) };
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
@@ -604,6 +682,34 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
+/// The translator ([`crate::shader_cache::translator_id`]) of the build that
+/// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
+const TRANSLATOR_FILE: &str = "host-pipelines.translator";
+
+/// Whether the library in `dir` was written by another build's translator (or
+/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders are
+/// never asked for again, but stay in it and slow every load from it (#188: a
+/// preload of 80 minutes with an old library, 10 from none; a player's 1.6 GB
+/// library from older builds ran 29.8 fps where a new one held the 30 cap).
+/// `NVRT_LIBRARY_KEEP_OLD=1` keeps it, as before.
+fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
+    if keep_old {
+        return false;
+    }
+    if !dir.join(LIBRARY_FILE).exists() && !dir.join(NEXT_FILE).exists() {
+        return false;
+    }
+    let ours = crate::shader_cache::translator_id();
+    let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
+    if theirs.trim() == ours.trim() {
+        return false;
+    }
+    tracing::info!(
+        path = %dir.display(),
+        "host pipeline library made by another build's translator: starting an empty one (NVRT_LIBRARY_KEEP_OLD=1 keeps it)"
+    );
+    true
+}
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
@@ -629,25 +735,46 @@ fn adapter_dir(root: &Path, adapter: &DXGI_ADAPTER_DESC1) -> PathBuf {
     ))
 }
 
+/// An empty pending file has no library data to prefer over the primary.
+fn read_pending_or_primary(pending: &Path, primary: &Path) -> std::io::Result<Option<Blob>> {
+    match Blob::read(pending)? {
+        Some(Blob::None) | None => Blob::read(primary),
+        Some(blob) => Ok(Some(blob)),
+    }
+}
+
 fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let path = dir.join(LIBRARY_FILE);
     let next = dir.join(NEXT_FILE);
     if next.try_exists()? {
-        let Some(_writer) = writer(dir, std::time::Duration::ZERO) else {
-            return match Blob::read(&next)? {
-                Some(blob) => Ok(Some(blob)),
-                None => Blob::read(&path),
-            };
+        let _writer = match writer(dir, std::time::Duration::ZERO) {
+            Some(writer) => {
+                if std::fs::metadata(&next).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+                    // Remove the empty snapshot while the writer lease is held.
+                    let _ = std::fs::remove_file(&next);
+                    return Blob::read(&path);
+                }
+                writer
+            }
+            None => return read_pending_or_primary(&next, &path),
         };
-        if next.try_exists()? {
-            std::fs::rename(&next, &path)?;
+        if next.try_exists()? && let Err(promotion) = std::fs::rename(&next, &path) {
+            // An open reader can block replacement of the primary on Windows.
+            // A zero-byte pending file is present but cannot replace the primary.
+            return match Blob::read(&next)? {
+                Some(Blob::None) | None => Err(promotion),
+                Some(blob) => Ok(Some(blob)),
+            };
         }
     }
     Blob::read(&path)
 }
 
-fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, bool) {
+fn load_cache(root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Blob, Option<PathBuf>, bool) {
     if let Some(dir) = &scoped {
+        if made_by_another_build(dir, keep_old) {
+            return (Blob::None, scoped, false);
+        }
         match read_scoped(dir) {
             Ok(Some(blob)) => return (blob, scoped, true),
             Ok(None) => {}
@@ -659,13 +786,12 @@ fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, b
             }
         }
     }
+    if made_by_another_build(root, keep_old) {
+        return (Blob::None, scoped, false);
+    }
     // The old cache may hold a pending save. Read it without promoting it:
     // an older executable or another adapter may still use these files.
-    let legacy = Blob::read(&root.join(NEXT_FILE))
-        .and_then(|blob| match blob {
-            Some(_) => Ok(blob),
-            None => Blob::read(&root.join(LIBRARY_FILE)),
-        });
+    let legacy = read_pending_or_primary(&root.join(NEXT_FILE), &root.join(LIBRARY_FILE));
     match legacy {
         Ok(blob) => (blob.unwrap_or(Blob::None), scoped, false),
         Err(error) => {
@@ -686,7 +812,8 @@ fn library() -> Option<&'static Library> {
                 if scoped.is_none() {
                     tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
                 }
-                load_cache(root, scoped)
+                let keep_old = std::env::var_os("NVRT_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+                load_cache(root, scoped, keep_old)
             });
             let library = open(&pipeline_device, blob).map(|mut library| {
                 library.cache = cache;
@@ -697,6 +824,8 @@ fn library() -> Option<&'static Library> {
                     library.mapped_scoped = loaded_scoped;
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                    *VIEW_FILE.lock().unwrap_or_else(|e| e.into_inner()) =
+                        file._file.as_ref().and_then(|f| f.try_clone().ok());
                 }
                 library
             });
@@ -924,7 +1053,7 @@ impl Drop for NameOnly {
 
 /// Runs `f` with [`pipeline`] loading and making nothing on this thread:
 /// the name of the first pipeline `f` asked for, which is what its host
-/// description holds. `nova warm` marks what it made by this name, so a
+/// description holds. `Nova warm` marks what it made by this name, so a
 /// change of the translator's settings makes again only the pipelines whose
 /// code or root signature it changed.
 pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
@@ -967,6 +1096,9 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
+        // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
+        // the same offsets on several PCs) was otherwise named by its offset alone.
+        let _call = call("make", name);
         return create();
     };
     let began = std::time::Instant::now();
@@ -1035,10 +1167,14 @@ pub(crate) fn pipeline(
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
+        // stored yet, not a fault (it read as one in #297's removal report).
+        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+            "not in the library yet".to_owned()
+        } else {
+            format!("the library did not load it: {refused}")
+        };
+        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
     });
     note_live(&wide, &pso);
     let _all = one_call();
@@ -1054,6 +1190,12 @@ pub(crate) fn pipeline(
         }
     }
     Ok(pso)
+}
+
+/// Whether any library call (load, make, store, serialise) is running on any
+/// thread (`crate::ramtrim`'s pipeline gate).
+pub(crate) fn calls_running() -> bool {
+    !CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Whether a load from the library is running on any thread.
@@ -1130,8 +1272,21 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        // E_INVALIDARG: the name is stored already (another worker made it too).
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {}
+        // Anything else refused every store on a player's PC (saves of 0 bytes, every pipeline
+        // made again each start, 2026-12-04): said once with the code, then counted.
+        Err(e) => {
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() && n >= 1024 {
+                tracing::warn!(error = %e, code = format_args!("{:#x}", e.code().0), refused = n, "host pipeline library: the driver refused to store a pipeline; it will be made again next start");
+            }
+        }
     }
 }
 
@@ -1177,9 +1332,31 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let _ = save_inner(now);
+}
+
+/// A preload's workers have joined. The launcher can only mark it complete
+/// after the final write succeeds and the library has no pending entries.
+pub(super) fn save_preload() -> std::io::Result<()> {
+    let saved = save_inner(true);
+    let pending = library().map_or(0, |library| library.added.load(Ordering::Relaxed));
+    check_preload_save(saved, pending)
+}
+
+fn check_preload_save(saved: std::io::Result<usize>, pending: u64) -> std::io::Result<()> {
+    saved?;
+    if pending > 0 {
+        return Err(std::io::Error::other(format!(
+            "{pending} host pipeline library entries remain unsaved"
+        )));
+    }
+    Ok(())
+}
+
+fn save_inner(now: bool) -> std::io::Result<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return };
+    let Some(dir) = DIR.get() else { return Ok(0) };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1187,7 +1364,7 @@ pub(crate) fn save(now: bool) {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
         }
     };
     let every = if crate::residency::pressured() {
@@ -1196,10 +1373,16 @@ pub(crate) fn save(now: bool) {
         save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
     };
     let quiet = save_quiet_ms();
-    if !now && (last.is_some_and(|t| t.elapsed() < every)
-        || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
-    {
-        return;
+    if !now {
+        let quiet_left = (LOADED_AT.load(Ordering::Relaxed) + quiet).saturating_sub(crate::host::now_ms());
+        let held = held_back(last.map(|t| t.elapsed()), every, (quiet > 0).then_some(std::time::Duration::from_millis(quiet_left)));
+        if !held.is_zero() {
+            // Pipelines wait to be saved: once the interval is over.
+            if library().is_some_and(|library| library.added.load(Ordering::Relaxed) > 0) {
+                follow_up(held);
+            }
+            return Ok(0);
+        }
     }
     *last = Some(std::time::Instant::now());
     let library = library();
@@ -1209,16 +1392,20 @@ pub(crate) fn save(now: bool) {
     let saved = library.map_or(Ok(0), |library| save_library(library, now));
     if let Some(library) = library {
         store_waiting(library);
+        // Made while it wrote (stored after it): one interval from now.
+        if !now && library.added.load(Ordering::Relaxed) > 0 {
+            follow_up(every);
+        }
     }
-    let bytes = match saved {
-        Ok(bytes) => bytes,
+    let bytes = match &saved {
+        Ok(bytes) => *bytes,
         Err(error) => {
             tracing::warn!(%error, "host pipeline library not saved");
             0
         }
     };
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
-        return;
+        return saved;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1242,6 +1429,93 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+    saved
+}
+
+/// How long [`save`] holds a save back: what is left of the interval since the
+/// last one (`since`, `None`: none yet) or of the quiet time after the
+/// library's load (`quiet_left`, `None`: no quiet time), the longer.
+fn held_back(since: Option<std::time::Duration>, every: std::time::Duration, quiet_left: Option<std::time::Duration>) -> std::time::Duration {
+    let interval = since.map_or(std::time::Duration::ZERO, |since| every.saturating_sub(since));
+    interval.max(quiet_left.unwrap_or_default())
+}
+
+/// `NVRT_LIBRARY_SAVE_FOLLOW=0`: no follow-up saves ([`follow_up`]), as
+/// before. On by default.
+fn follow_up_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_LIBRARY_SAVE_FOLLOW").is_none_or(|v| v != "0"))
+}
+
+/// When the follow-up save is due ([`follow_up`]), and its thread's wake-up.
+static FOLLOW_UP: (Mutex<Option<std::time::Instant>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// When a follow-up save asked for at `at` is due, given the one already due
+/// (`due`): the earlier. (When the earlier finds its save held back again, it
+/// asks for the next.)
+fn follow_up_at(due: Option<std::time::Instant>, at: std::time::Instant) -> std::time::Instant {
+    due.map_or(at, |due| due.min(at))
+}
+
+/// A save that its interval held back while pipelines wait to be saved is
+/// made once the interval is over (`after`), on a thread of its own: not left
+/// for the next pipeline. The workers save when their queue runs dry, at most
+/// once an interval (20 s; about 100 s for a library of 1.3 GB, 6 min at 4.78
+/// GB), so the pipelines of a burst inside the interval (a cutscene, a new
+/// street) waited for the end of the next burst, maybe minutes later. A run
+/// that ended without its save at exit (a crash, a device lost, the process
+/// ended) lost them, and the next made them again at their first draws: the
+/// same holds at the same cutscene. Not while pipelines are being made or a
+/// load is in the driver: the save when the workers run dry follows then, or
+/// it is tried again a second later.
+fn follow_up(after: std::time::Duration) {
+    if !follow_up_on() {
+        return;
+    }
+    let (due, wake) = &FOLLOW_UP;
+    {
+        let mut due = due.lock().unwrap_or_else(|e| e.into_inner());
+        *due = Some(follow_up_at(*due, std::time::Instant::now() + after));
+    }
+    wake.notify_all();
+    static SAVER: std::sync::Once = std::sync::Once::new();
+    SAVER.call_once(|| {
+        let spawned = std::thread::Builder::new().name("Nova-pipelines-save-due".into()).spawn(|| {
+            let (due, wake) = &FOLLOW_UP;
+            loop {
+                {
+                    let mut due = due.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let at = *due;
+                        match at {
+                            None => due = wake.wait(due).unwrap_or_else(|e| e.into_inner()),
+                            Some(at) => {
+                                let now = std::time::Instant::now();
+                                if at <= now {
+                                    *due = None;
+                                    break;
+                                }
+                                due = wake.wait_timeout(due, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                            }
+                        }
+                    }
+                }
+                if super::make::waiting() > 0 {
+                    // (The save when they run dry.)
+                    continue;
+                }
+                if loads_running() {
+                    follow_up(std::time::Duration::from_secs(1));
+                    continue;
+                }
+                tracing::info!("host pipeline library: the save its interval held back (NVRT_LIBRARY_SAVE_FOLLOW=0: not)");
+                save(false);
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no follow-up pipeline library saves");
+        }
+    });
 }
 
 fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
@@ -1347,15 +1621,18 @@ fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
 }
 
 /// The library is rebuilt at the end of a title's run once it is larger
-/// than this (`NVRT_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
-/// before). The host's library has no way to take a pipeline out, and
+/// than this (`NVRT_LIBRARY_KEEP_MB`, 3072; 0: never, it grows as
+/// before). Not 1024: a library made whole by PRELOAD SHADERS is about
+/// 1.2 GB, and rebuilt at the first exit from the pipelines that run used it
+/// went to some 170 MB, so the next run made 200-400 pipelines again in play
+/// (#4620: the preload undone at every exit). The host's library has no way to take a pipeline out, and
 /// every change of a translation stores its pipelines under new names
 /// beside the old ones: the library of an RTX run of 2026-11-28 held
 /// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("NVRT_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+        std::env::var("NVRT_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3072) << 20
     })
 }
 
@@ -1364,10 +1641,23 @@ fn keep_bytes() -> u64 {
 /// world's. That RTX run used about 2,700.
 const COMPACT_LEAST: usize = 1000;
 
-/// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
-fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+/// A run shorter than this (`NVRT_LIBRARY_KEEP_MIN_S`, 600; 0: any)
+/// leaves the library as it is too. Loading the world alone uses some 4,000
+/// pipelines, so a run that looked at the world for half a minute passes
+/// [`COMPACT_LEAST`], and the library is rebuilt from that short run's set:
+/// on 2026-12-01 (a Nova run with the same rule and a 400 MB keep) 1.09
+/// → 0.22 GB, and the next run made ~300 pipelines again in the world.
+fn keep_least_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("NVRT_LIBRARY_KEEP_MIN_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600) * 1000
+    })
+}
+
+/// Whether a library of `bytes`, at the end of a run of `ran_ms` that used
+/// `used` pipelines, is rebuilt from those alone.
+fn compacts(bytes: u64, used: usize, keep: u64, ran_ms: u64, least_ms: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST && ran_ms >= least_ms
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1385,8 +1675,9 @@ fn rebuild(
     device: &ID3D12Device1,
     live: &[(HSTRING, Later)],
 ) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    // Through `make`, which passes a null pointer for no bytes: vkd3d-proton
+    // refuses an empty blob at any other pointer.
+    let fresh = make(device, &[])?;
     let mut seen = HashSet::new();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
@@ -1449,7 +1740,7 @@ fn compact_to_dir<T>(
 /// whole. The early list still names the title's other pipelines, so the
 /// next run starts them at their creation, as before; those no longer in
 /// the library are compiled then, which the driver's own cache on disk
-/// makes quick where it holds them (`nova warm` fills it).
+/// makes quick where it holds them (`Nova warm` fills it).
 fn compact() {
     let (Some(library), Some(host)) = (library(), crate::host::host()) else {
         return;
@@ -1461,12 +1752,15 @@ fn compact() {
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
-    if !compacts(before, live.len(), keep_bytes()) {
+    let ran_ms = crate::host::now_ms();
+    if !compacts(before, live.len(), keep_bytes(), ran_ms, keep_least_ms()) {
         if keep_bytes() != 0 && before > keep_bytes() {
             tracing::info!(
                 bytes = before,
                 used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
+                ran_s = ran_ms / 1000,
+                least_s = keep_least_ms() / 1000,
+                "host pipeline library not rebuilt: this run used too few pipelines or was shorter than NVRT_LIBRARY_KEEP_MIN_S"
             );
         }
         return;
@@ -1505,7 +1799,7 @@ fn compact() {
 }
 
 /// At the end of a title's run: [`compact`], then [`save`] what is left.
-/// (Not for the tools that fill the library, `nova preload`: their few
+/// (Not for the tools that fill the library, `Nova preload`: their few
 /// pipelines would take the place of the whole.)
 pub(crate) fn finish() {
     compact();
@@ -1573,10 +1867,15 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<bool> {
     let next = dir.join(NEXT_FILE);
     // An existing pending save would take precedence over the primary file.
-    if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
-        return Ok(true);
-    }
-    std::fs::rename(tmp, next).map(|()| false)
+    let in_place = if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+        true
+    } else {
+        std::fs::rename(tmp, next).map(|()| false)?
+    };
+    // Which translator wrote it ([`made_by_another_build`]); a failure only
+    // costs the next start an empty library.
+    let _ = write_atomically(&dir.join(TRANSLATOR_FILE), crate::shader_cache::translator_id().as_bytes());
+    Ok(in_place)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1687,22 +1986,65 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Whether `key` is on the early list itself (`NVRT_EARLY_ALL` aside).
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The early list's entry for the sample-mask variant of the title pipeline with `key`
+/// ([`super::make::masked_drawn`]).
+pub(crate) fn masked_entry(key: &str) -> String {
+    format!("{key}+mask")
+}
+
 /// The keys of the early list: the pipelines earlier runs drew with.
 pub(crate) fn early_keys() -> HashSet<String> {
     used().clone().unwrap_or_default()
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
+/// A draw or dispatch requested the title pipeline with `key`: whether it
+/// was new to the early list (no earlier run, nor this one, drew with it).
+pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
+    if set.contains(key) {
+        return false;
+    }
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
+    /// A crash names the pipeline being made, on the crashing thread.
+    #[test]
+    fn a_crash_names_the_pipeline_being_made() {
+        label("[vertex 1, pixel 2]".to_owned());
+        let made = call("make", "crash-test-pipeline");
+        let note = running_calls_at_crash();
+        assert!(note.contains("make of crash-test-pipeline") && note.contains("(this thread)"), "{note}");
+        drop(made);
+        assert!(!running_calls_at_crash().contains("crash-test-pipeline"));
+    }
+
+    /// A page that reads as zeros in the view is read again from the file:
+    /// zeros there count as the library's own, data there as lost.
+    #[test]
+    fn zero_pages_are_read_again_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library");
+        let mut bytes = vec![0u8; 3 * 4096];
+        bytes[4096 + 17] = 5;
+        std::fs::write(&path, &bytes).unwrap();
+        *VIEW_FILE.lock().unwrap() = Some(std::fs::File::open(&path).unwrap());
+        assert_eq!(file_pages_with_data(&[0, 2]), Some((0, 2)));
+        assert_eq!(file_pages_with_data(&[0, 1, 2]), Some((1, 3)));
+        *VIEW_FILE.lock().unwrap() = None;
+        assert_eq!(file_pages_with_data(&[0]), None);
+    }
+
     use super::*;
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
@@ -1728,10 +2070,13 @@ mod tests {
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
         let gb = 1u64 << 30;
-        assert!(compacts(5 * gb, 2700, gb));
-        assert!(!compacts(gb / 2, 2700, gb), "small enough");
-        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
-        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+        let (long, least) = (20 * 60_000, 600_000);
+        assert!(compacts(5 * gb, 2700, gb, long, least));
+        assert!(!compacts(gb / 2, 2700, gb, long, least), "small enough");
+        assert!(!compacts(5 * gb, 200, gb, long, least), "a run that ended at the menu");
+        assert!(!compacts(5 * gb, 2700, 0, long, least), "switched off");
+        assert!(!compacts(5 * gb, 4000, gb, 90_000, least), "half a minute in the world");
+        assert!(compacts(5 * gb, 4000, gb, 90_000, 0), "no least time");
     }
 
     /// A rebuilt library holds what it was given, each name once, and
@@ -1766,12 +2111,22 @@ mod tests {
         // SAFETY: a live pipeline; the name is there already, so refused.
         assert!(unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.is_err());
         let dir = tempfile::tempdir().unwrap();
-        let tmp = dir.path().join("rebuilt.bin");
+        let tmp = dir.path().join(NEXT_FILE);
         // SAFETY: a plain query.
         let size = unsafe { fresh.GetSerializedSize() };
         serialise(&fresh, &tmp, size).unwrap();
-        let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
-        assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
+        let scoped = device_adapter(&host.device).map(|adapter| adapter_dir(dir.path(), &adapter));
+        let (legacy, save_to, loaded_scoped) = load_cache(dir.path(), scoped.clone(), true);
+        assert_eq!(save_to, scoped);
+        assert!(!loaded_scoped);
+        let reopened = open(&device, legacy).expect("a library");
+        assert!(reopened.warm, "the rebuilt library was refused");
+        let (empty, save_to, loaded_scoped) = load_cache(dir.path(), scoped.clone(), false);
+        assert_eq!(save_to, scoped);
+        assert!(!loaded_scoped);
+        assert!(!open(&device, empty).expect("an empty library").warm);
+        assert_eq!(std::fs::read(&tmp).unwrap(), reopened._blob.bytes());
+        eprintln!("checked a D3D12 library of {size} bytes in the legacy root");
     }
 
     #[test]
@@ -1952,7 +2307,7 @@ mod tests {
             (&warp, &warp_path, &warp_bytes),
             (&hardware, &hardware_path, &hardware_bytes),
         ] {
-            let (blob, save_to, scoped) = load_cache(root.path(), Some(path.clone()));
+            let (blob, save_to, scoped) = load_cache(root.path(), Some(path.clone()), false);
             assert_eq!(blob.bytes(), contents.as_slice());
             assert_eq!(save_to.as_ref(), Some(path));
             assert!(scoped);
@@ -1970,27 +2325,108 @@ mod tests {
         let pending = root.path().join(NEXT_FILE);
         std::fs::write(&legacy, b"old").unwrap();
         std::fs::write(&pending, b"pending").unwrap();
+        let translator = crate::shader_cache::translator_id();
+        std::fs::write(root.path().join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
         let scoped = root.path().join("adapters/hardware");
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert_eq!(blob.bytes(), b"pending");
         assert_eq!(save_to.as_ref(), Some(&scoped));
         assert!(!found);
         assert_eq!(std::fs::read(&legacy).unwrap(), b"old");
         assert_eq!(std::fs::read(&pending).unwrap(), b"pending");
-        assert!(load_cache(root.path(), None).1.is_none());
+        assert!(load_cache(root.path(), None, false).1.is_none());
 
         std::fs::create_dir_all(scoped.join(LIBRARY_FILE)).unwrap();
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        std::fs::write(scoped.join(TRANSLATOR_FILE), translator.as_bytes()).unwrap();
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert!(blob.bytes().is_empty());
         assert!(save_to.is_none());
         assert!(!found);
 
         std::fs::remove_dir(scoped.join(LIBRARY_FILE)).unwrap();
         std::fs::write(scoped.join(LIBRARY_FILE), b"").unwrap();
-        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()));
+        let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), false);
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_replace_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"primary").unwrap();
+        std::fs::write(&next, b"").unwrap();
+
+        let writer = writer(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        assert!(next.exists());
+        drop(writer);
+
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        assert_eq!(std::fs::read(&path).unwrap(), b"primary");
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_empty_pending_legacy_file_does_not_hide_the_primary() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(LIBRARY_FILE), b"legacy").unwrap();
+        let pending = root.path().join(NEXT_FILE);
+        std::fs::write(&pending, b"").unwrap();
+
+        let (blob, _, loaded_scoped) = load_cache(root.path(), None, true);
+        assert_eq!(blob.bytes(), b"legacy");
+        assert!(!loaded_scoped);
+        assert!(pending.exists());
+    }
+
+    #[test]
+    fn an_unmarked_or_old_legacy_library_is_not_read() {
+        for file in [NEXT_FILE, LIBRARY_FILE] {
+            let root = tempfile::tempdir().unwrap();
+            let scoped = root.path().join("adapters/hardware");
+            let old = root.path().join(file);
+            std::fs::write(&old, b"old library").unwrap();
+            let marker_path = root.path().join(TRANSLATOR_FILE);
+            for marker in [None, Some("another translator")] {
+                if let Some(marker) = marker {
+                    std::fs::write(&marker_path, marker).unwrap();
+                }
+                for path in [None, Some(scoped.clone())] {
+                    let (blob, save_to, found) = load_cache(root.path(), path.clone(), false);
+                    assert!(matches!(blob, Blob::None));
+                    assert_eq!(save_to, path);
+                    assert!(!found);
+                }
+            }
+            let (blob, save_to, found) = load_cache(root.path(), Some(scoped.clone()), true);
+            assert_eq!(blob.bytes(), b"old library");
+            assert_eq!(save_to, Some(scoped));
+            assert!(!found);
+            drop(blob);
+            assert_eq!(std::fs::read(&old).unwrap(), b"old library");
+        }
+    }
+
+    #[test]
+    fn a_library_from_another_builds_translator_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build(dir.path(), false));
+        // A library from a build before the translator file.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        assert!(made_by_another_build(dir.path(), false));
+        // Another translator.
+        std::fs::write(dir.path().join(TRANSLATOR_FILE), b"another 1").unwrap();
+        assert!(made_by_another_build(dir.path(), false));
+        // A replacement writes ours beside it.
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(replace_library(dir.path(), &tmp).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.path().join(TRANSLATOR_FILE)).unwrap(), crate::shader_cache::translator_id());
+        assert!(!made_by_another_build(dir.path(), false));
     }
 
     #[test]
@@ -2035,6 +2471,49 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    #[test]
+    fn a_busy_primary_does_not_hide_the_pending_library() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&next, b"latest").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path).unwrap();
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"latest");
+        assert!(next.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        drop(reader);
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"latest");
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_hide_the_busy_primary() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&next, b"").unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let (blob, _, _) = load_cache(dir.path(), Some(dir.path().to_owned()), true);
+        assert_eq!(blob.bytes(), b"old");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
@@ -2170,6 +2649,53 @@ mod tests {
         assert_eq!(Arc::strong_count(&pso_c), 1);
     }
 
+    /// What a run that ended while saving left (it was sized to the whole
+    /// library) goes once the writer lock is taken; other files stay.
+    #[test]
+    fn the_writer_lock_removes_unfinished_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["host-pipelines.tmp-1234", "host-pipelines.tmp", LIBRARY_FILE, "early-pipelines.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let _lock = writer(dir.path(), std::time::Duration::ZERO).expect("acquire writer lock");
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["early-pipelines.txt", LIBRARY_FILE, LOCK_FILE]);
+    }
+
+    #[test]
+    fn preload_requires_the_final_library_entries_to_be_saved() {
+        assert!(check_preload_save(Ok(0), 0).is_ok(), "an already warm library needs no write");
+        assert!(check_preload_save(Ok(0), 2).is_err(), "a skipped write still has pending entries");
+        assert!(check_preload_save(Ok(4096), 1).is_err(), "an entry deferred during the write still needs saving");
+    }
+
+    #[test]
+    fn preload_can_retry_a_failed_library_publication() {
+        let Some(device) = crate::host::host().and_then(|host| host.device.cast::<ID3D12Device1>().ok()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let cache = blocked.join("adapter");
+        let mut library = open(&device, Blob::None).expect("an empty library");
+        library.cache = Some(cache.clone());
+        library.added.store(1, Ordering::Relaxed);
+
+        let failed = save_library(&library, true);
+        let kind = failed.as_ref().unwrap_err().kind();
+        let pending = library.added.load(Ordering::Relaxed);
+        assert_eq!(pending, 1);
+        assert_eq!(check_preload_save(failed, pending).unwrap_err().kind(), kind);
+
+        std::fs::remove_file(&blocked).unwrap();
+        let saved = save_library(&library, true);
+        assert!(check_preload_save(saved, library.added.load(Ordering::Relaxed)).is_ok());
+        assert!(cache.join(LIBRARY_FILE).is_file());
+    }
+
     #[test]
     fn compact_skips_cleanly_when_writer_lock_is_held() {
         let dir = tempfile::tempdir().unwrap();
@@ -2222,5 +2748,35 @@ mod tests {
         assert!(!compacted.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
         assert!(!library_path.with_extension("tmp").exists());
+    }
+
+    /// A save is held back for what is left of its interval or of the quiet
+    /// time after the load, the longer; never before the first save.
+    #[test]
+    fn a_save_is_held_back_for_the_rest_of_its_interval() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(held_back(None, s(20), None), s(0), "none saved yet");
+        assert_eq!(held_back(Some(s(5)), s(20), None), s(15));
+        assert_eq!(held_back(Some(s(25)), s(20), None), s(0));
+        assert_eq!(held_back(Some(s(25)), s(20), Some(s(3))), s(3), "the quiet time");
+        assert_eq!(held_back(Some(s(18)), s(20), Some(s(1))), s(2));
+    }
+
+    /// A follow-up save asked for while one is due keeps the earlier time.
+    #[test]
+    fn the_earlier_follow_up_save_wins() {
+        let now = std::time::Instant::now();
+        let (soon, later) = (now + std::time::Duration::from_secs(2), now + std::time::Duration::from_secs(90));
+        assert_eq!(follow_up_at(None, later), later);
+        assert_eq!(follow_up_at(Some(soon), later), soon);
+        assert_eq!(follow_up_at(Some(later), soon), soon);
+    }
+
+    /// A key is new to the early list once.
+    #[test]
+    fn a_used_key_is_new_once() {
+        assert!(note_used("a-used-key-is-new-once"));
+        assert!(!note_used("a-used-key-is-new-once"));
+        assert!(wanted_early("a-used-key-is-new-once"));
     }
 }

@@ -17,12 +17,12 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use nvrt_formats::gfx;
 use nvrt_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, font::Fonts, key_caps};
+use super::{HookOffsets, Refusal, Style, font::Fonts};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
 const TEXT_BUFFER_BYTES: usize = 512;
-/// The largest movie copied: the icon movie is 28 KB, and
+/// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
 /// The most distinct icon movies redrawn in one run; the title has one.
@@ -30,7 +30,7 @@ const MOST_DRAWN: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
-/// (seen in the strings the title passes).
+/// (seen in the strings the title passes, Series 1.0.2.1).
 const STRING_FLAG_MASK: usize = 3;
 /// Where the text starts in a string's block, after a size and a count
 /// (seen there too).
@@ -53,7 +53,7 @@ struct Location {
 const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
 
 /// The requests the hook acts on, by the kind the record names (seen in the
-/// title's requests while its first screen loads).
+/// title's requests while its first screen loads, Series 1.0.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     /// Kind 0: the streaming store has just read the movie into memory.
@@ -84,6 +84,10 @@ struct Title {
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
+
+/// What the icon movie is redrawn as, set once with the hook; key caps
+/// until then.
+static STYLE: OnceLock<Style> = OnceLock::new();
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -155,15 +159,19 @@ pub enum Refused {
     Slot(#[from] SlotError),
 }
 
-/// Replaces the title's movie address pointer with [`movie_address`]. The
-/// pointer is read and checked, and the title's functions kept, before it
-/// is written.
+/// Replaces the title's movie address pointer with [`movie_address`], which
+/// answers with the icon movie redrawn in `style`. The pointer is read and
+/// checked, and the title's functions kept, before it is written.
 ///
 /// # Safety
 ///
 /// `image` is the mapped and bound image of the build `offsets` belong to,
 /// and no title thread runs yet.
-pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<(), Refused> {
+pub unsafe fn install(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    style: Style,
+) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -185,6 +193,7 @@ pub unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<(), R
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -218,7 +227,7 @@ impl<'a> InMemory<'a> {
 
 /// The address text for one of our movies, tagged with the name the movie
 /// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (measured).
+/// title's screen stayed black (Series 1.0.2.1, measured).
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     CString::new(format!(
         "memory:${:016X},{},0:Nova:{name}",
@@ -322,7 +331,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match key_caps(&original, &glyph) {
+    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
+    let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -332,10 +342,16 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            tracing::info!(
-                bytes = redrawn.len(),
-                "prompts: key caps drawn into the icon movie"
-            );
+            match style {
+                Style::KeyCaps => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: key caps drawn into the icon movie"
+                ),
+                Style::PlayStation => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: PlayStation symbols drawn into the icon movie"
+                ),
+            }
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -402,7 +418,14 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!("prompts: the title loads the icon movie with key caps");
+        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+            Style::KeyCaps => {
+                tracing::info!("prompts: the title loads the icon movie with key caps");
+            }
+            Style::PlayStation => {
+                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+            }
+        }
     }
 }
 

@@ -1662,6 +1662,91 @@ mod tests {
         }
     }
 
+    /// A valid 512-sample stereo frame exercising the tile header, scale
+    /// factors, vec4 and coefficient codes, the stereo transform and the
+    /// IMDCT: the decoder for it, the frame and its bits.
+    fn stereo_frame() -> (Decoder, Vec<u8>, usize) {
+        let c = codes();
+        let mut frame = vec![0u8; 512];
+        let mut bw = 0usize;
+        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
+            set_bits(buf, *pos, n, bits);
+            *pos += n as usize;
+        };
+        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
+        put_at(&mut frame, &mut bw, 1, 1); // fixed
+        put_at(&mut frame, &mut bw, 0, 1); // 512
+        put_at(&mut frame, &mut bw, 0, 1); // post_proc_transform=false
+        put_at(&mut frame, &mut bw, 0, 8); // drc
+        put_at(&mut frame, &mut bw, 0, 1); // trim
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 0, 1); // reserved
+        put_at(&mut frame, &mut bw, 0, 1); // chan_xform outer
+        put_at(&mut frame, &mut bw, 0, 1); // transform=true
+        put_at(&mut frame, &mut bw, 1, 1); // transform_band all true
+        put_at(&mut frame, &mut bw, 1, 1); // ch0 transmit_coefs
+        put_at(&mut frame, &mut bw, 1, 1); // ch1 transmit_coefs
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs=true
+        put_at(&mut frame, &mut bw, 16, 8); // ch0 num_vec_coeffs = 64
+        put_at(&mut frame, &mut bw, 16, 8); // ch1 num_vec_coeffs = 64
+        put_at(&mut frame, &mut bw, 0, 6); // quant_step delta=0
+        put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
+        put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
+        put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
+        let decoder = Decoder::new(2, 48_000);
+        let bands = decoder.num_sfb[0];
+        // Scale factors: 2 channels x `bands` bands, code 1 is delta=0.
+        put_at(&mut frame, &mut bw, 0, 2); // ch0 sf step=1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
+        put_at(&mut frame, &mut bw, 0, 2); // ch1 sf step=1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
+        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
+        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 > 1).unwrap();
+        let &(v4_nz, v4_nz_len, v4_sym) = c.vec4.codes.iter().find(|c| c.2 > 0).unwrap();
+        let nz_v4: u32 = [0, 4, 8, 12].into_iter().filter(|sh| (v4_sym >> sh) & 0xf != 0).count() as u32;
+        for _ in 0..2 {
+            put_at(&mut frame, &mut bw, 0, 1); // table=0
+            for _ in 0..16 {
+                put_at(&mut frame, &mut bw, v4_nz >> (32 - v4_nz_len), v4_nz_len as u32);
+                put_at(&mut frame, &mut bw, 0xA & ((1 << nz_v4) - 1), nz_v4);
+            }
+            for _ in 0..16 {
+                put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
+                put_at(&mut frame, &mut bw, 1, 1);
+            }
+            put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
+        }
+        let total_bits = bw + 8;
+        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+        (decoder, frame, total_bits)
+    }
+
+    /// What a hand-built stereo frame decodes to, pinned in source: the
+    /// other decode tests check sizes and that noise does not panic, so a
+    /// wrong scale, quantiser step or stereo transform still passed them.
+    /// The second decode of the frame is a whole one (the first overlaps
+    /// silence). Its channels are compared by their energy and a few
+    /// samples, with room for float rounding.
+    #[test]
+    fn a_stereo_frame_decodes_to_its_pinned_samples() {
+        let (mut decoder, frame, bits) = stereo_frame();
+        let mut pcm = Vec::new();
+        decoder.decode(&frame, bits, &mut pcm).unwrap();
+        pcm.clear();
+        decoder.decode(&frame, bits, &mut pcm).unwrap();
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
+        let energy = |ch: usize| pcm.iter().skip(ch).step_by(2).map(|&s| i64::from(s).pow(2)).sum::<i64>();
+        // The two channels carry the same coefficients: the stereo transform
+        // (`(l - r, l + r)`) leaves the first silent and doubles the second.
+        assert_eq!(energy(0), 0);
+        let (got, want) = (energy(1), 1_250_019_378i64);
+        assert!((got - want).abs() <= want / 1000, "energy {got}, pinned {want}");
+        for (i, want) in [(0, -5), (1, 9), (64, -10), (255, 1645), (256, 3816), (511, 12)] {
+            let got = pcm[2 * i + 1];
+            assert!((i32::from(got) - want).abs() <= 2, "sample {i}: {got}, pinned {want}");
+        }
+    }
+
     /// Baseline/comparison benchmark for XMA frame extraction, VLC lookups,
     /// and valid stereo frame decoding:
     /// `cargo test --release -p nvrt-formats xma_throughput -- --ignored --nocapture`.
@@ -1711,58 +1796,7 @@ mod tests {
             best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
         }
 
-        // Valid 512-sample stereo frame exercising tile header, scale factors, vec4+coef, and IMDCT.
-        let mut frame = vec![0u8; 512];
-        let mut bw = 0usize;
-        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
-            set_bits(buf, *pos, n, bits);
-            *pos += n as usize;
-        };
-        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
-        put_at(&mut frame, &mut bw, 1, 1); // fixed
-        put_at(&mut frame, &mut bw, 0, 1); // 512
-        put_at(&mut frame, &mut bw, 0, 1); // post_proc_transform=false
-        put_at(&mut frame, &mut bw, 0, 8); // drc
-        put_at(&mut frame, &mut bw, 0, 1); // trim
-        put_at(&mut frame, &mut bw, 0, 1); // ext fill
-        put_at(&mut frame, &mut bw, 0, 1); // reserved
-        put_at(&mut frame, &mut bw, 0, 1); // chan_xform outer
-        put_at(&mut frame, &mut bw, 0, 1); // transform=true
-        put_at(&mut frame, &mut bw, 1, 1); // transform_band all true
-        put_at(&mut frame, &mut bw, 1, 1); // ch0 transmit_coefs
-        put_at(&mut frame, &mut bw, 1, 1); // ch1 transmit_coefs
-        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs=true
-        put_at(&mut frame, &mut bw, 16, 8); // ch0 num_vec_coeffs = 64
-        put_at(&mut frame, &mut bw, 16, 8); // ch1 num_vec_coeffs = 64
-        put_at(&mut frame, &mut bw, 0, 6); // quant_step delta=0
-        put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
-        put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
-        put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
-        let mut decoder = Decoder::new(2, 48_000);
-        let bands = decoder.num_sfb[0];
-        // Scale factors: 2 channels x `bands` bands, code 1 is delta=0.
-        put_at(&mut frame, &mut bw, 0, 2); // ch0 sf step=1
-        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
-        put_at(&mut frame, &mut bw, 0, 2); // ch1 sf step=1
-        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
-        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
-        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 > 1).unwrap();
-        let &(v4_nz, v4_nz_len, v4_sym) = c.vec4.codes.iter().find(|c| c.2 > 0).unwrap();
-        let nz_v4: u32 = [0, 4, 8, 12].into_iter().filter(|sh| (v4_sym >> sh) & 0xf != 0).count() as u32;
-        for _ in 0..2 {
-            put_at(&mut frame, &mut bw, 0, 1); // table=0
-            for _ in 0..16 {
-                put_at(&mut frame, &mut bw, v4_nz >> (32 - v4_nz_len), v4_nz_len as u32);
-                put_at(&mut frame, &mut bw, 0xA & ((1 << nz_v4) - 1), nz_v4);
-            }
-            for _ in 0..16 {
-                put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
-                put_at(&mut frame, &mut bw, 1, 1);
-            }
-            put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
-        }
-        let total_bits = bw + 8;
-        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+        let (mut decoder, frame, total_bits) = stereo_frame();
         let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
         decoder.decode(&frame, total_bits, &mut pcm).unwrap();
 
@@ -2199,6 +2233,108 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    /// `n` bits from bit `pos`, MSB first, one at a time; bits past the data read as 0.
+    fn bits_one_by_one(data: &[u8], pos: usize, n: u32) -> u32 {
+        (pos..pos + n as usize).fold(0, |v, at| {
+            let bit = data.get(at / 8).map_or(0, |byte| (byte >> (7 - at % 8)) & 1);
+            (v << 1) | u32::from(bit)
+        })
+    }
+
+    /// Bytes holding the bits of `pattern` ('0' and '1', MSB first), padded with zeros.
+    fn from_bit_string(pattern: &str, bytes: usize) -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        for (i, c) in pattern.chars().enumerate() {
+            if c == '1' {
+                out[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        out
+    }
+
+    /// Every width from 0 to 32 bits, from every bit position up to a byte past the
+    /// data: the 8-byte path, the tail path and past the end (zeros) all read what a
+    /// bit-by-bit reader does, and `overread` is set exactly when the read passes `end`.
+    #[test]
+    fn bit_reads_match_a_bit_by_bit_reader_up_to_and_past_the_end() {
+        let data: Vec<u8> = (0..23u32).map(|i| (i * 73 + 29) as u8).collect();
+        let end = data.len() * 8;
+        for pos in 0..=end + 8 {
+            for n in 0..=32 {
+                let mut b = Bits { data: &data, pos, end };
+                assert_eq!(b.read(n), bits_one_by_one(&data, pos, n), "bit {pos}, {n} bits");
+                assert_eq!(b.consumed(), pos + n as usize);
+                assert_eq!(b.overread(), pos + n as usize > end, "bit {pos}, {n} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_reads_take_the_top_bit_as_the_sign() {
+        // 101011 011111 100000 1, read as the 6-bit step size is.
+        let data = from_bit_string("1010110111111000001", 3);
+        let mut b = Bits { data: &data, pos: 0, end: 24 };
+        assert_eq!(b.signed(6), -21);
+        assert_eq!(b.signed(6), 31);
+        assert_eq!(b.signed(6), -32);
+        assert_eq!(b.signed(1), -1);
+        assert_eq!(b.consumed(), 19);
+    }
+
+    /// `ff_wma_get_large_val`: a prefix of 0, 10, 110 or 111 picks 8, 16, 24 or 31 value bits.
+    #[test]
+    fn large_values_read_8_16_24_or_31_bits_after_their_prefix() {
+        let ones = |n: usize| "1".repeat(n);
+        let cases = [
+            (format!("0{}", "10110011"), 0b1011_0011, 9),
+            (format!("10{}", "1000000000000001"), 0x8001, 18),
+            (format!("110{}", ones(24)), 0x00ff_ffff, 27),
+            (format!("111{}", ones(31)), 0x7fff_ffff, 34),
+            (format!("1111{}", "0".repeat(30)), 0x4000_0000, 34),
+        ];
+        for (pattern, value, consumed) in cases {
+            let data = from_bit_string(&pattern, 16);
+            let mut b = Bits { data: &data, pos: 0, end: 128 };
+            assert_eq!(large_value(&mut b), value, "{pattern}");
+            assert_eq!(b.consumed(), consumed, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn log2_is_the_floor_and_zero_counts_as_one() {
+        let cases = [(0, 0), (1, 0), (2, 1), (3, 1), (127, 6), (128, 7), (511, 8), (512, 9)];
+        for (v, expected) in cases {
+            assert_eq!(log2(v), expected, "log2({v})");
+        }
+        // The width of the start and end trim fields `frame` skips.
+        assert_eq!(log2(FRAME_SAMPLES * 2), 10);
+    }
+
+    /// Samples scale by 32768, round half away from zero and clamp to i16; NaN is silence.
+    #[test]
+    fn samples_round_and_clamp_to_sixteen_bits() {
+        let step = 1.0 / 32768.0;
+        let cases = [
+            (0.0, 0),
+            (0.5, 16384),
+            (-0.5, -16384),
+            (0.5 * step, 1),
+            (-0.5 * step, -1),
+            (0.49 * step, 0),
+            (32767.0 * step, 32767),
+            (1.0, 32767),
+            (-1.0, -32768),
+            (4.0, 32767),
+            (-4.0, -32768),
+            (f32::INFINITY, 32767),
+            (f32::NEG_INFINITY, -32768),
+            (f32::NAN, 0),
+        ];
+        for (v, expected) in cases {
+            assert_eq!(to_i16(v), expected, "to_i16({v})");
         }
     }
 }

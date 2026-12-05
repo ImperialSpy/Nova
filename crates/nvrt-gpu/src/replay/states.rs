@@ -8,11 +8,15 @@ use std::collections::HashMap;
 use super::wire::{ALL, Barrier, Cmd, Loc};
 
 pub const COMMON: u32 = 0;
+#[cfg(feature = "diagnostics")]
 pub const RENDER_TARGET: u32 = 0x4;
+#[cfg(any(feature = "diagnostics", test))]
 pub const UNORDERED_ACCESS: u32 = 0x8;
+#[cfg(feature = "diagnostics")]
 pub const DEPTH_WRITE: u32 = 0x10;
 pub const COPY_DEST: u32 = 0x400;
 pub const COPY_SOURCE: u32 = 0x800;
+#[cfg(feature = "diagnostics")]
 pub const RESOLVE_DEST: u32 = 0x1000;
 
 /// A change of state a list makes, to apply when it runs.

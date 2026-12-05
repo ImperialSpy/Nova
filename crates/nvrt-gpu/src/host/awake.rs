@@ -4,7 +4,7 @@
 //! driver takes that for a light load and lowers the clocks, and what comes
 //! next starts slow: a captured frame whose lists take 30 ms sent in one go
 //! takes 38-40 ms with waits of 1.2-2.4 ms between its submissions
-//! (`nova replay --pace`).
+//! (`Nova replay --pace`).
 //!
 //! One group of 64 threads counts on a compute queue, over and
 //! over: it takes one or two of the card's few thousand wave slots, and the
@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, WAIT_FAILED, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
@@ -157,13 +157,22 @@ impl Drop for Awake {
 }
 
 /// Keeps the card of `device` busy while `wanted`.
-pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
+#[cfg(feature = "diagnostics")]
+pub(crate) fn replay(device: &ID3D12Device) -> Option<Awake> {
+    start_with_drain(device, || true, 1000)
+}
+
+fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
+    start_with_drain(device, wanted, INFINITE)
+}
+
+fn start_with_drain(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static, drain_ms: u32) -> Option<Awake> {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()
         .name("Nova-card-awake".into())
         .spawn(move || {
-            if let Err(e) = run(&device, &wanted, &ended) {
+            if let Err(e) = run(&device, &wanted, &ended, drain_ms) {
                 tracing::warn!(error = %e, "the card is not kept awake");
             }
         })
@@ -174,7 +183,7 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     })
 }
 
-fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
+fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool, drain_ms: u32) -> windows::core::Result<()> {
     let code = super::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
     // SAFETY: plain object creation; the code lives through the calls, the
     // root signature is inside it. Two closed lists, sent in turn, whose
@@ -217,6 +226,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             &mut sum,
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
+        crate::cardledger::made(device, &sum, crate::cardledger::Kind::OtherLocal);
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
         for _ in 0..2 {
@@ -250,8 +260,17 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             value += 1;
             result = queue.Signal(&fence, value);
         }
-        if result.is_ok() && fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        if result.is_ok() && fence.GetCompletedValue() < value {
+            result = fence.SetEventOnCompletion(value, event).and_then(|()| {
+                match WaitForSingleObject(event, drain_ms) {
+                    WAIT_TIMEOUT => Err(windows::core::Error::new(
+                        windows::core::HRESULT::from_win32(WAIT_TIMEOUT.0),
+                        "the replay card-awake queue did not finish within 1000 ms",
+                    )),
+                    WAIT_FAILED => Err(windows::core::Error::from_thread()),
+                    _ => device.GetDeviceRemovedReason(),
+                }
+            });
         }
         let _ = CloseHandle(event);
         result

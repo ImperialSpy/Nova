@@ -16,9 +16,9 @@ fn main() {
     let f=File::open(&path).unwrap();let native=Arc::new(native_dstorage::NativeFile::open(&f).unwrap());
     let wide:Vec<u16>="Nova-dstorage-bridge.dll\0".encode_utf16().collect();
     let module=unsafe{GetModuleHandleW(wide.as_ptr())};assert!(!module.is_null());
-    let slots:unsafe extern "system" fn()->u32=unsafe{function(module,c"NVRT_ds_test_slot_limit")};
-    let wait:unsafe extern "system" fn()->u32=unsafe{function(module,c"NVRT_ds_test_wait_ms")};
-    let peak:unsafe extern "system" fn()->u64=unsafe{function(module,c"NVRT_ds_test_peak_bytes")};
+    let slots:unsafe extern "system" fn()->u32=unsafe{function(module,c"nova_ds_test_slot_limit")};
+    let wait:unsafe extern "system" fn()->u32=unsafe{function(module,c"nova_ds_test_wait_ms")};
+    let peak:unsafe extern "system" fn()->u64=unsafe{function(module,c"nova_ds_test_peak_bytes")};
     let expected_slots:u32=std::env::args().nth(1).unwrap().parse().unwrap();
     let expected_wait:u32=std::env::args().nth(2).unwrap().parse().unwrap();
     assert_eq!(unsafe{slots()},expected_slots);assert_eq!(unsafe{wait()},expected_wait);

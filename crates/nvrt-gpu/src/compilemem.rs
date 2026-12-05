@@ -251,7 +251,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
     let gated = on();
-    let worker = std::thread::current().name().is_some_and(|n| n.starts_with("nvrt-pipelines-"));
+    let worker = std::thread::current().name().is_some_and(|n| n.starts_with("Nova-pipelines-"));
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
     let mut waited = false;
@@ -303,7 +303,7 @@ pub(crate) struct Process {
 }
 
 pub(crate) fn process_memory() -> Process {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use crate::memcalls::ps::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure (the extended one starts

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Runs the title unattended with the diagnostics build (through `nova play`,
+Runs the title unattended with the diagnostics build (through `Nova play`,
 the launcher's own settings), drives the menus into the world and summarises
 frame times, so runs on different machines or with different switches can be
 compared.
@@ -10,8 +10,8 @@ Each run gets a folder of its own (default: <cache_dir's parent>\bench\<time>-<l
 holding the log, frames captured every -CaptureEvery seconds, the load
 sampled every -SampleEvery seconds (samples.csv), the run's copy of the
 title's data, summary.md and summary.json. The summary gives medians and
-means of the frame lines, the p99 frame time (99th percentile of every
-frame's time) and fps by draws per frame (median, interquartile range and
+means of the frame lines, the p99 frame time (99th percentile of complete intervals
+inside the window) and fps by draws per frame (median, interquartile range and
 frame lines of each band). With a switch set to alt* the summary mixes the
 two regimes: compare them band by band from the log instead.
 
@@ -22,14 +22,28 @@ showed, and -FrameGen off, the default, keeps it off). The frame log
 (`nvrt_gpu::framelog: frame times`) is a line every 5 s with every frame's
 length in tenths of a millisecond, written by diagnostics builds only.
 
-The title is started as `nova play <exe> --dlss .. --set ..`: the
+Smoothness and flicker, for what frame times do not show (a run with a good
+median and p99 can still stop for 300 ms twice a minute, or show a wrong
+frame on time). Diagnostics builds write a `smoothness:` line a second
+(host/smooth.rs: every present we issue stamped, gaps over 150 ms counted as
+pauses, over 50 ms and twice the running median as hitches, the mean
+frame-to-frame change, and DXGI's own statistics of when frames reached the
+screen); the summary gives pauses and hitches per minute, the longest gap,
+the variability and the ten worst gaps (seconds into the run, to line up
+with the log). With -Flicker (NVRT_FLICKER_DETECT=1) every presented
+frame is also shrunk on the card and judged (host/flicker.rs): A-B-A
+flicker, black flashes and frozen frames per minute, the ten worst events,
+and their frames as PGMs in the run folder's flicker\.
+
+The title is started as `Nova play <exe> --dlss .. --set ..`: the
 launcher's settings (ray tracing, the pipeline book, ...) with the options
 below on top. `play` clears every other NVRT_* variable, so the run's own
 (keys file, capture folder) go through --set. The F1 menu's saved choices
-(%LOCALAPPDATA%\Nova\Nova-settings.txt) would override --dlss, the
-frame generation options and the resolution: the script stops when they
-differ from what it was asked for (-AllowMenuFile runs anyway); other saved
-switches are listed in the summary's notes. What `play` finally used (its log
+(Nova-settings.txt in NVRT_HOME, else in %LOCALAPPDATA%\Nova) would
+override --dlss, the frame generation options and the resolution: the script
+stops when they differ from what it was asked for (-AllowMenuFile runs
+anyway); other saved switches are listed in the summary's notes. What `play`
+finally used (its log
 file's header) is in summary.json as `effective`.
 
 Every run starts from the same saves: the title's data folder (the configured
@@ -82,21 +96,25 @@ param(
     # (several as a list), which also passes through `powershell -File`.
     # A comma after a value, with no '=' in what follows, is part of the value ('A=1,2,3');
     # ';' always separates.
-    # They go to `nova play --set`, after the options below (they win).
+    # They go to `Nova play --set`, after the options below (they win).
     [object]$Switches = @{},
     # The title's own ray tracing (NVRT_BVH_BUILDER=1/0); default: as
-    # `play` has it (on).
+    # `play` has it (off, unless the F1 menu's file or -Switches turns it on).
     [ValidateSet('default', 'on', 'off')][string]$RayTracing = 'default',
     # DLSS in place of the title's upscaling (`play --dlss`); off or quality
-    # for the baseline. Needs NVIDIA's files (`nova get-dlss`) unless off.
+    # for the baseline. Needs NVIDIA's files (`Nova get-dlss`) unless off.
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     # DLSS frame generation: off (not even made ready: `--no-framegen-ready`),
     # ready (made ready, off: `play`'s own start), or 2 to 6 (frames shown for
     # each one rendered; the fps reported stay the rendered ones).
     [ValidateSet('off', 'ready', '2', '3', '4', '5', '6')][string]$FrameGen = 'off',
     # NVRT_PIPELINE_BOOK: write down the pipelines the title makes (for
-    # `nova warm`).
+    # `Nova warm`).
     [ValidateSet('on', 'off')][string]$PipelineBook = 'on',
+    # Flicker detection (NVRT_FLICKER_DETECT=1): each presented frame shrunk
+    # on the card and judged for flicker, black flashes and frozen frames; the
+    # frames of the first events go to the run folder's flicker\.
+    [switch]$Flicker,
     # Run although the F1 menu's saved choices differ from these options.
     [switch]$AllowMenuFile,
     # Seconds measured, after -Warmup, from the world's first frame.
@@ -169,19 +187,24 @@ $metrics = @(
 )
 $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropped', 'making'
 # The 5-second frame line (nvrt_gpu::host, Meter::frame; its numbers are those of the last
-# second's frames, and its text goes on after "being made)").
+# second's frames, and its text goes on after "being made)"). Builds since the Nova rename
+# say "dropped N draws or dispatches", older ones "dropped N without a host pipeline".
 $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO nvrt_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
     '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
-    'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
+    'dropped (?<dropped>\d+) (?:without a host pipeline|draws or dispatches) \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
-# (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
-$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO nvrt_gpu::framelog: frame times: .*?; each \(0\.1 ms\): (?<each>[\d ]+)'
+# FrameTimes::line prints the batch after its last present. Its lengths are rounded up.
+$timesRe = [regex]'^(?<ts>\S+Z)\s+INFO nvrt_gpu::framelog: frame times: (?<count>\d+) frames in (?<span>[\d.]+) s \((?<lost>\d+) not kept\): .*?; each \(0\.1 ms\): (?<each>[\d ]+)\s*$'
 # DLSS and frame generation, once a second (streamline.rs `line`): to check the run had what was asked.
 $dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO nvrt_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
 $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO nvrt_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
     '(?<off>\d+) off, (?<shown>\d+) frames shown by it')
+# Smoothness and flicker, about once a second (host/smooth.rs, host/flicker.rs): `name=value` fields,
+# `t` the seconds since the first present, `events` a list of `<t>:<ms or kind>:<p|h or tiles>`.
+$smoothRe = [regex]'^(?<ts>\S+Z)\s+INFO \S+: smoothness: (?<kv>t=.*)$'
+$flickerRe = [regex]'^(?<ts>\S+Z)\s+INFO \S+: flicker: (?<kv>t=.*)$'
 # Frame lines are grouped by draws: scenes of different weight differ more
 # than switches do, so runs are compared band by band.
 $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [int]::MaxValue))
@@ -208,11 +231,19 @@ function Show-Compare([string[]]$dirs) {
         ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
             (Format-Number $r.load.vram_mb) + ' (' + (Format-Number $r.load.vram_peak_mb) + ') | ' +
-            $r.untranslated + ' | ' + $r.refused + ' | ' + $r.crashes + ' |')
+            $r.untranslated + ' | ' + $r.refused + ' | ' + (Format-Number $r.crashes) + ' |')
     }
     ''
     'Medians of the 5-second frame lines in each run''s window; the ms columns are per frame; fps are frames the title renders.'
-    'p99 frame time: the 99th percentile of every frame''s time in the window (frame log); 1 % low fps = 1000 / p99 ms.'
+    'p99 frame time is the 99th percentile of the selected frame intervals; 1 % low fps = 1000 / p99 ms.'
+    foreach ($r in $runs) {
+        if ($null -ne $r.p99_ms -and -not $r.frame_time_selection) {
+            ('- ' + $r.label + ': older percentile summary used entire log batches; use -From to recalculate.')
+        }
+        foreach ($note in @($r.notes) -match '^frame (?:log|percentiles) ') {
+            ('- ' + $r.label + ': ' + $note)
+        }
+    }
     'GPU busy % and VRAM: window means of nvidia-smi samples (a busy share says nothing about the limit by itself).'
     ''
     # The same runs band by band: fps of the median frame line in each.
@@ -250,12 +281,170 @@ function Get-Percentile([double[]]$values, [double]$p) {
     return $sorted[[int][math]::Min($sorted.Count - 1, [math]::Ceiling($p * $sorted.Count) - 1)]
 }
 
+# Only intervals wholly inside the requested window. The previous report happened before the
+# first present of this batch finished, and this report happened after the last one finished.
+# A printed interval of n tenths lasted between max(0,n-1) and n tenths. Those bounds let us
+# keep even short windows between reports without putting a boundary frame on the wrong side.
+function Get-WindowFrameTimes($batches, [datetime]$worldAt, [datetime]$from, [datetime]$to, $notes) {
+    $kept = [Collections.Generic.List[double]]::new()
+    $width = ($to - $from).TotalMilliseconds
+    $uncertain = 0
+    for ($i = 1; $i -lt $batches.Count; $i++) {
+        $batch = $batches[$i]
+        $previous = $batches[$i - 1].at
+        # A batch following the cutoff report ends its first frame after the window.
+        # Keep scanning in case a later stamp crosses back.
+        if ($previous -ge $to -and $batch.at -gt $to) { continue }
+        $span = ($batch.at - $previous).TotalMilliseconds
+        if ($span -le 0) {
+            $notes.Add('frame percentiles unavailable: frame-log timestamps went backwards or repeated')
+            return
+        }
+        if ($batch.at -lt $worldAt) { continue }
+        # The producer prints its monotonic batch duration to 0.1 s. A missing report or
+        # a change of wall clock can put its frame times in a different window.
+        # Allow 50 ms for rounding and 1 ms for printing. If the clocks disagree during
+        # warmup, the window is ambiguous too: its bounds were set from the first world line.
+        if ([math]::Abs($span - $batch.spanMs) -gt 51) {
+            $notes.Add('frame percentiles unavailable: missing frame-log batch or inconsistent clocks')
+            return
+        }
+        if ($batch.at -lt $from) { continue }
+        if ($batch.lost -ne 0 -or $batch.count -ne $batch.each.Length) {
+            $notes.Add('frame percentiles unavailable: missing frame times in the window')
+            return
+        }
+        $firstEnd = ($previous - $from).TotalMilliseconds
+        $earliestStart = $firstEnd - $batch.each[0]
+        $latestEnd = ($batch.at - $from).TotalMilliseconds
+        foreach ($ms in $batch.each) { $latestEnd -= [math]::Max(0.0, $ms - 0.1) }
+        for ($j = 0; $j -lt $batch.each.Length; $j++) {
+            $ms = $batch.each[$j]
+            $shortest = [math]::Max(0.0, $ms - 0.1)
+            $latestEnd += $shortest
+            if ($earliestStart -ge 0 -and $latestEnd -le $width) {
+                $kept.Add($ms)
+            } elseif ($latestEnd - $shortest -ge 0 -and $earliestStart + $shortest -le $width) {
+                $uncertain++
+            }
+            if ($j -eq 0) { $earliestStart = $firstEnd } else { $earliestStart += $shortest }
+        }
+    }
+    if ($batches.Count -and ($batches[0].at -gt $from -or $batches[-1].at -lt $to)) {
+        $notes.Add('frame log does not bracket the entire window; frame percentiles cover only the recorded part')
+    }
+    if ($uncertain) {
+        $notes.Add("frame percentiles omit boundary intervals with ambiguous times at frame-log precision (count: $uncertain)")
+    }
+    return $kept
+}
+
+# A smoothness or flicker line's `name=value` fields.
+function Read-Fields([string]$text) {
+    $kv = @{}
+    foreach ($token in ($text.Trim() -split '\s+')) {
+        $k, $v = $token -split '=', 2
+        if ($null -ne $v) { $kv[$k] = $v }
+    }
+    return $kv
+}
+
+# A field's number, or $null ('-': not known).
+function Get-Num($value) {
+    $d = 0.0
+    if ($null -ne $value -and [double]::TryParse("$value", [Globalization.NumberStyles]::Float, $invariant, [ref]$d)) { return $d }
+    return $null
+}
+
+# The sum of a field over lines, the fields not known left out.
+function Get-FieldSum($lines, [string]$name) {
+    $values = @($lines | ForEach-Object { Get-Num $_.f[$name] } | Where-Object { $null -ne $_ })
+    if (-not $values.Count) { return $null }
+    return ($values | Measure-Object -Sum).Sum
+}
+
+function Get-FieldMax($lines, [string]$name) {
+    $values = @($lines | ForEach-Object { Get-Num $_.f[$name] } | Where-Object { $null -ne $_ })
+    if (-not $values.Count) { return $null }
+    return ($values | Measure-Object -Maximum).Maximum
+}
+
+# Minutes the lines cover: from the first one's `t` to the last's, and the second before the first.
+function Get-Minutes($lines) {
+    if (-not $lines.Count) { return $null }
+    $t0 = Get-Num $lines[0].f['t']
+    $t1 = Get-Num $lines[-1].f['t']
+    if ($null -eq $t0 -or $null -eq $t1) { return $null }
+    return ($t1 - $t0 + 1) / 60
+}
+
+# The events a line names, each with its seconds into the run (from the log's first line): the line's
+# own time less its `t`, plus the event's.
+function Get-Events($lines, [datetime]$start) {
+    foreach ($l in $lines) {
+        $tl = Get-Num $l.f['t']
+        $list = $l.f['events']
+        if ($null -eq $tl -or -not $list -or $list -eq '-') { continue }
+        foreach ($e in ($list -split ',')) {
+            $p = $e -split ':'
+            if ($p.Count -lt 3) { continue }
+            $te = Get-Num $p[0]
+            if ($null -eq $te) { continue }
+            [pscustomobject]@{
+                s     = [math]::Round(($l.at.AddSeconds($te - $tl) - $start).TotalSeconds, 1)
+                raw   = $p[1]
+                value = Get-Num $p[1]
+                tag   = $p[2]
+            }
+        }
+    }
+}
+
+function Get-PerMinute($count, $minutes) {
+    if ($null -eq $count -or -not $minutes) { return $null }
+    return [math]::Round($count / $minutes, 2)
+}
+
 function Get-Median([double[]]$values) {
     if ($values.Count -eq 0) { return $null }
     $sorted = [double[]]($values | Sort-Object)
     $mid = [int][math]::Floor($sorted.Count / 2)
     if ($sorted.Count % 2) { return $sorted[$mid] }
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+}
+
+# The seed may already hold crashes from another run, even one with the same PID.
+# The play log's name gives the UTC start and PID; each crash record gives its UTC time and PID.
+function Get-RunCrashCount([string]$dir, [long]$observedUntil) {
+    $data = Join-Path $dir 'data'
+    if (-not (Test-Path -LiteralPath $data -PathType Container)) { return 0 }
+    $folders = @($data) + @(Get-ChildItem -LiteralPath $data -Directory |
+        Where-Object { $_.Name -match '^[0-9a-f]{8}$' } | ForEach-Object { $_.FullName })
+    $starts = @{}
+    $output = Join-Path $dir 'Nova.out.txt'
+    if (Test-Path -LiteralPath $output -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $output) {
+            if ($line -match '^Log: (?:.*[\\/])?(?:Nova-play|Nova-nvidia-play|play)-(\d{8}-\d{6})-(\d+)\.log\s*$') {
+                $started = [DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmss', $invariant,
+                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$started)) {
+                    $starts[$Matches[2]] = $started.ToUnixTimeSeconds()
+                }
+            }
+        }
+    }
+    $count = 0
+    foreach ($folder in $folders) {
+        $file = Join-Path $folder 'crashes.log'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        foreach ($line in Get-Content -LiteralPath $file) {
+            if ($line -notmatch '^unix time (\d+), process (\d+)\s*$') { continue }
+            if (-not $starts.Count) { return $null }
+            $time = [long]$Matches[1]
+            if ($starts.ContainsKey($Matches[2]) -and $time -ge $starts[$Matches[2]] -and $time -le $observedUntil) { $count++ }
+        }
+    }
+    return $count
 }
 
 # Reads a run folder's log and writes summary.json and summary.md.
@@ -268,8 +457,17 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
+    $smoothLines = New-Object System.Collections.Generic.List[object]
+    $flickerLines = New-Object System.Collections.Generic.List[object]
     $first = $null
-    foreach ($raw in [System.IO.File]::ReadLines($log)) {
+    # Opened sharing writes: a title that did not exit when stopped still holds
+    # its log open, and ReadLines then threw and the run had no summary (2 of
+    # 18 walking runs, 2026-11-30).
+    $stream = [System.IO.FileStream]::new($log, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+    $reader = [System.IO.StreamReader]::new($stream)
+    $logLines = New-Object System.Collections.Generic.List[string]
+    try { while ($null -ne ($l = $reader.ReadLine())) { $logLines.Add($l) } } finally { $reader.Dispose() }
+    foreach ($raw in $logLines) {
         # A log written with colours (no NO_COLOR) reads the same.
         $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
         if (-not $first -and $line -match '^(\S+Z)\s') { $first = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime() }
@@ -277,6 +475,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         if ($t.Success) {
             $times.Add([pscustomobject]@{
                 at   = [datetime]::Parse($t.Groups['ts'].Value, $invariant).ToUniversalTime()
+                count = [int]$t.Groups['count'].Value
+                lost = [int]$t.Groups['lost'].Value
+                spanMs = 1000 * [double]::Parse($t.Groups['span'].Value, $invariant)
                 # Tenths of a millisecond in the line.
                 each = [double[]]@($t.Groups['each'].Value.Trim() -split '\s+' | ForEach-Object { [double]::Parse($_, $invariant) / 10 })
             })
@@ -300,6 +501,22 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             })
             continue
         }
+        $s = $smoothRe.Match($line)
+        if ($s.Success) {
+            $smoothLines.Add([pscustomobject]@{
+                at = [datetime]::Parse($s.Groups['ts'].Value, $invariant).ToUniversalTime()
+                f  = Read-Fields $s.Groups['kv'].Value
+            })
+            continue
+        }
+        $fk = $flickerRe.Match($line)
+        if ($fk.Success) {
+            $flickerLines.Add([pscustomobject]@{
+                at = [datetime]::Parse($fk.Groups['ts'].Value, $invariant).ToUniversalTime()
+                f  = Read-Fields $fk.Groups['kv'].Value
+            })
+            continue
+        }
         $m = $lineRe.Match($line)
         if ($m.Success) {
             $row = [ordered]@{ at = [datetime]::Parse($m.Groups['ts'].Value, $invariant).ToUniversalTime() }
@@ -317,6 +534,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $window = @()
     $dlssWin = @()
     $fgWin = @()
+    $smoothWin = @()
+    $flickerWin = @()
     $frameTimes = [double[]]@()
     $load = [ordered]@{}
     if ($world) {
@@ -325,9 +544,11 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $window = @($rows | Where-Object { $_.at -ge $from -and $_.at -le $to })
         # Every frame of the window, for the p99 frame time (the 99th percentile
         # of frame times; the 5-second lines average the long frames away).
-        $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
+        $frameTimes = [double[]]@(Get-WindowFrameTimes $times $world.at $from $to $notes)
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $smoothWin = @($smoothLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $flickerWin = @($flickerLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $samplesPath = Join-Path $dir 'samples.csv'
         if (Test-Path -LiteralPath $samplesPath) {
             $samples = @(Import-Csv -LiteralPath $samplesPath | Where-Object {
@@ -387,6 +608,72 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $fgOn = ($fgWin | Measure-Object -Property on -Sum).Sum
     $fgOff = ($fgWin | Measure-Object -Property off -Sum).Sum
     $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    # Pauses, hitches and their variability (smoothness lines), flicker (flicker lines, with -Flicker).
+    $smooth = $null
+    if ($smoothWin.Count) {
+        $minutes = Get-Minutes $smoothWin
+        $presents = Get-FieldSum $smoothWin 'presents'
+        $pauses = Get-FieldSum $smoothWin 'pauses'
+        $hitches = Get-FieldSum $smoothWin 'hitches'
+        # The mean frame-to-frame change, weighed by each line's presents.
+        $weighed = ($smoothWin | ForEach-Object {
+            $v = Get-Num $_.f['var_ms']; $n = Get-Num $_.f['presents']
+            if ($null -ne $v -and $null -ne $n) { $v * $n }
+        } | Measure-Object -Sum).Sum
+        $displayWin = @($smoothWin | Where-Object { $_.f['display'] -eq 'dxgi' })
+        # Older logs report spans over possibly several presents. Their
+        # maxima cannot be used as consecutive-image gaps.
+        $displayGapWin = @($displayWin | Where-Object { $_.f.ContainsKey('display_gap_samples') })
+        $start = if ($first) { $first } else { $smoothWin[0].at }
+        $gaps = @(Get-Events $smoothWin $start | Sort-Object value -Descending | Select-Object -First 10 | ForEach-Object {
+            [ordered]@{ s = $_.s; ms = $_.value; kind = $(if ($_.tag -eq 'p') { 'pause' } else { 'hitch' }) } })
+        $smooth = [ordered]@{
+            lines              = $smoothWin.Count
+            minutes            = if ($minutes) { [math]::Round($minutes, 2) } else { $null }
+            presents           = $presents
+            title_frames       = Get-FieldSum $smoothWin 'title_frames'
+            repeated           = Get-FieldSum $smoothWin 'repeated'
+            generated          = Get-FieldSum $smoothWin 'generated'
+            pauses             = $pauses
+            pauses_per_min     = Get-PerMinute $pauses $minutes
+            hitches            = $hitches
+            hitches_per_min    = Get-PerMinute $hitches $minutes
+            longest_gap_ms     = Get-FieldMax $smoothWin 'longest_ms'
+            variability_ms     = if ($presents -and $null -ne $weighed) { [math]::Round($weighed / $presents, 2) } else { $null }
+            display_lines      = $displayWin.Count
+            display_gap_samples = Get-FieldSum $displayGapWin 'display_gap_samples'
+            display_gap_updates = Get-FieldSum $displayGapWin 'updates'
+            display_longest_ms = Get-FieldMax $displayGapWin 'display_longest_ms'
+            held_refreshes     = Get-FieldSum $displayWin 'held'
+            dropped_presents   = Get-FieldSum $displayWin 'dropped'
+            worst              = $gaps
+        }
+    }
+    $flicker = $null
+    if ($flickerWin.Count) {
+        $minutes = Get-Minutes $flickerWin
+        $start = if ($first) { $first } else { $flickerWin[0].at }
+        $kinds = @{ f = 'flicker'; b = 'black flash'; z = 'frozen' }
+        # The worst: most tiles first (a frozen frame names none).
+        $worst = @(Get-Events $flickerWin $start | Sort-Object @{ Expression = { [double]$_.tag }; Descending = $true }, s |
+            Select-Object -First 10 | ForEach-Object { [ordered]@{ s = $_.s; kind = $kinds[$_.raw]; tiles = [int]$_.tag } })
+        $counts = @{}
+        foreach ($n in 'frames', 'judged', 'skipped', 'flicker', 'black', 'frozen') { $counts[$n] = Get-FieldSum $flickerWin $n }
+        $flicker = [ordered]@{
+            lines          = $flickerWin.Count
+            minutes        = if ($minutes) { [math]::Round($minutes, 2) } else { $null }
+            frames         = $counts.frames
+            judged         = $counts.judged
+            skipped        = $counts.skipped
+            flicker        = $counts.flicker
+            flicker_per_min = Get-PerMinute $counts.flicker $minutes
+            black          = $counts.black
+            black_per_min  = Get-PerMinute $counts.black $minutes
+            frozen         = $counts.frozen
+            frozen_per_min = Get-PerMinute $counts.frozen $minutes
+            worst          = $worst
+        }
+    }
     $asked = $facts.config
     if ($asked -and $window.Count) {
         if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add('DLSS was asked off but the log shows it upscaling') }
@@ -403,7 +690,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             ms = $ms; ms_p25 = Get-Percentile $bandMs 0.25; ms_p75 = Get-Percentile $bandMs 0.75
         }
     }
-    $crashes = Join-Path $dir 'data\crashes.log'
+    $crashes = Get-RunCrashCount $dir $facts.crash_cutoff_unix
+    if ($null -eq $crashes) { $notes.Add('crash records found, but the play log name for this run is unknown') }
+    if ($crashes -and $facts.crash_cutoff_from_file) { $notes.Add('old run: crash attribution uses the saved summary file time as its upper bound') }
     $summary = [ordered]@{
         label           = $facts.label
         switches        = $facts.switches
@@ -419,6 +708,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         lines           = $window.Count
         median          = $median
         mean            = $mean
+        frame_time_selection = 'complete-intervals'
         frames          = $frameTimes.Count
         p99_ms          = $p99
         low1_fps        = if ($p99) { [math]::Round(1000 / $p99, 1) } else { $null }
@@ -426,11 +716,15 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         low01_fps       = if ($p999) { [math]::Round(1000 / $p999, 1) } else { $null }
         dlss_upscalings_per_frame = $dlssUp
         framegen        = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown }
+        smoothness      = $smooth
+        flicker         = $flicker
         bands           = @($bandRows)
         load            = $load
         untranslated    = $untranslated.Count
         refused         = $refused.Count
-        crashes         = if (Test-Path -LiteralPath $crashes) { @(Get-Content -LiteralPath $crashes).Count } else { 0 }
+        crashes         = $crashes
+        crash_cutoff_unix = $facts.crash_cutoff_unix
+        crash_cutoff_from_file = $facts.crash_cutoff_from_file
         notes           = $notes
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.json')
@@ -451,7 +745,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
     $md.Add('- shaders not translated: ' + $untranslated.Count + '; host pipelines refused: ' + $refused.Count +
-        '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
+        '; crash records: ' + (Format-Number $summary.crashes) + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
     $md.Add('')
     $md.Add('| | ' + $heads + ' |')
     $md.Add('|---|' + ('---|' * $metrics.Count))
@@ -462,12 +756,54 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
             ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
+    } else {
+        $md.Add('- p99 frame time: - (no usable complete frame intervals in the window)')
+    }
+    $telemetry = @(
+        if ($dlssWin.Count) { 'DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) }
         if ($fgWin.Count) {
-            $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
-                (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
+            'frame generation: ' + (Format-Number $fgOn) + ' presents on, ' +
+                (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it'
+        }
+    )
+    if ($telemetry.Count) { $md.Add('- ' + ($telemetry -join '; ')) }
+    if ($smooth) {
+        $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
+            (Format-Number $smooth.hitches_per_min) + ' hitches (over 50 ms and twice the median) a minute, longest gap ' +
+            (Format-Number $smooth.longest_gap_ms) + ' ms, frame-to-frame variability ' + (Format-Number $smooth.variability_ms) +
+            ' ms; ' + (Format-Number $smooth.presents) + ' presents (' + (Format-Number $smooth.title_frames) + ' title frames, ' +
+            (Format-Number $smooth.repeated) + ' repeated, ' + (Format-Number $smooth.generated) + ' generated by the swap chain)')
+        if ($smooth.display_lines) {
+            $gap = if ($null -eq $smooth.display_longest_ms) { 'no measured consecutive-image gap' } else {
+                'longest estimated gap between consecutive present IDs ' + (Format-Number $smooth.display_longest_ms) + ' ms'
+            }
+            if ($null -ne $smooth.display_gap_samples) {
+                $gap += ' (' + $smooth.display_gap_samples + ' of ' + $smooth.display_gap_updates + ' DXGI update pairs qualified in current-format lines)'
+            }
+            $md.Add('- on the screen (DXGI, ' + $smooth.display_lines + ' of ' + $smooth.lines + ' lines): ' + $gap + ', ' +
+                (Format-Number $smooth.held_refreshes) +
+                ' refreshes held, ' + (Format-Number $smooth.dropped_presents) + ' presents dropped')
+        } else {
+            $md.Add('- on the screen: - (DXGI gave no frame statistics)')
+        }
+        if ($smooth.worst.Count) {
+            $md.Add('- worst gaps (s into the run: ms): ' + (($smooth.worst | ForEach-Object {
+                (Format-Number $_.s) + ': ' + (Format-Number $_.ms) + ' (' + $_.kind + ')' }) -join ', '))
         }
     } else {
-        $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+        $md.Add('- smoothness: - (no smoothness lines; diagnostics builds write them unless NVRT_SMOOTHNESS=0)')
+    }
+    if ($flicker) {
+        $md.Add('- flicker: ' + (Format-Number $flicker.flicker_per_min) + ' A-B-A events a minute, ' +
+            (Format-Number $flicker.black_per_min) + ' black flashes a minute, ' + (Format-Number $flicker.frozen_per_min) +
+            ' frozen frames a minute (' + (Format-Number $flicker.frames) + ' frames read, ' + (Format-Number $flicker.judged) +
+            ' judged, ' + (Format-Number $flicker.skipped) + ' skipped)')
+        if ($flicker.worst.Count) {
+            $md.Add('- worst flicker (s into the run: kind, tiles of 144; frames in flicker\): ' + (($flicker.worst | ForEach-Object {
+                (Format-Number $_.s) + ': ' + $_.kind + ', ' + $_.tiles }) -join '; '))
+        }
+    } elseif ($facts.config -and $facts.config.flicker_detect -eq 'on') {
+        $md.Add('- flicker: - (asked for, but no flicker lines in the window)')
     }
     $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
         (($bandRows | Where-Object { $_.lines } | ForEach-Object {
@@ -496,12 +832,19 @@ if ($Compare) {
 }
 
 if ($From) {
-    $old = Get-Content -Raw -LiteralPath (Join-Path $From 'summary.json') | ConvertFrom-Json
+    $oldSummary = Get-Item -LiteralPath (Join-Path $From 'summary.json')
+    $old = Get-Content -Raw -LiteralPath $oldSummary.FullName | ConvertFrom-Json
     $switchTable = @{}
     if ($old.switches) { $old.switches.PSObject.Properties | ForEach-Object { $switchTable[$_.Name] = $_.Value } }
     $facts = @{
         label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
         exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
+        crash_cutoff_unix = $old.crash_cutoff_unix; crash_cutoff_from_file = $old.crash_cutoff_from_file
+    }
+    if ($null -eq $facts.crash_cutoff_unix) {
+        # Older runs recorded no process-exit time. Keep this upper bound stable across later -From calls.
+        $facts.crash_cutoff_unix = ([DateTimeOffset]$oldSummary.LastWriteTimeUtc).ToUnixTimeSeconds()
+        $facts.crash_cutoff_from_file = $true
     }
     if (-not (Write-Summary $From $facts)) { exit 1 }
     return
@@ -518,13 +861,13 @@ if (-not (Test-Path $Nova)) {
     throw "no diagnostics build at $Nova (cargo build --profile diag -p Nova --features diagnostics, or -Build)"
 }
 
-# The configuration as `nova config` resolves it (Nova.toml and the
+# The configuration as `Nova config` resolves it (Nova.toml and the
 # NVRT_*_DIR variables).
 Push-Location $root
 try { $config = & $Nova config } finally { Pop-Location }
 # A configured folder inside the repository (docs/asset-policy.md): stop.
 $violation = @($config | Where-Object { "$_" -match 'POLICY VIOLATION' })
-if ($violation.Count) { throw ('nova config: ' + ($violation -join '; ')) }
+if ($violation.Count) { throw ('Nova config: ' + ($violation -join '; ')) }
 function Get-ConfigPath([string]$name) {
     foreach ($line in $config) {
         if ($line -match "^$name\s*:\s*(.+?)(\s+\(does not exist\))?$") { return $Matches[1] }
@@ -570,7 +913,7 @@ if ($FirstBoot) {
     throw "the seed data folder $Seed does not exist (no saves yet? run once with -FirstBoot)"
 }
 
-# What `nova play` is asked: the options, then -Switches (a later --set wins). `play` clears the other
+# What `Nova play` is asked: the options, then -Switches (a later --set wins). `play` clears the other
 # NVRT_* variables, so the run's own go here (NVRT_DATA_DIR is one it keeps: set below).
 $playSet = [ordered]@{
     NVRT_KEYS_FILE     = $keys
@@ -582,6 +925,11 @@ if ($FrameGen -eq 'off') {
     # (Over what the F1 menu's file may hold; the file itself is checked below.)
     $playSet['NVRT_FRAMEGEN'] = '0'
     $playSet['NVRT_FRAMEGEN_X'] = '0'
+}
+if ($Flicker) {
+    $playSet['NVRT_FLICKER_DETECT'] = '1'
+    # (The run folder, checked above to be outside the repository: the frames are the game's.)
+    $playSet['NVRT_FLICKER_DIR'] = Join-Path $Out 'flicker'
 }
 $routeHash = $null
 if ($Route) {
@@ -602,16 +950,20 @@ if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
 $config = [ordered]@{
-    ray_tracing      = $(if ($RayTracing -eq 'default') { 'default (on)' } else { $RayTracing })
+    ray_tracing      = $RayTracing
     dlss             = $Dlss
     frame_generation = $FrameGen
     pipeline_book    = $PipelineBook
+    flicker_detect   = $(if ($Flicker) { 'on' } else { 'off' })
     route            = $(if (-not $Route) { $null } elseif (Test-Path -LiteralPath $Route -PathType Leaf) { "$(Split-Path -Leaf $Route) ($routeHash)" } else { "inline ($routeHash)" })
 }
 
+# Where `play` keeps its files (home() in play.rs). It starts in $root, so a relative NVRT_HOME is under that.
+# (Not Join-Path below: it stops the script when NVRT_HOME is on a drive that is not there.)
+$NovaHome = if ($env:NVRT_HOME) { [IO.Path]::Combine($root, $env:NVRT_HOME) } else { Join-Path $env:LOCALAPPDATA 'Nova' }
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'Nova\Nova-settings.txt'
+$menuFile = [IO.Path]::Combine($NovaHome, 'Nova-settings.txt')
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
@@ -646,9 +998,9 @@ if ($Dlss -ne 'off') {
     $sl = @()
     if ($env:NVRT_STREAMLINE_DIR) { $sl += $env:NVRT_STREAMLINE_DIR }
     $here = Split-Path -Parent $Nova
-    $sl += (Join-Path $env:LOCALAPPDATA 'Nova\nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
+    $sl += [IO.Path]::Combine($NovaHome, 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $here 'nvidia-sdk\Streamline\bin\x64'), $here
     if (-not ($sl | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') })) {
-        throw "no NVIDIA files (sl.interposer.dll) for -Dlss ${Dlss}: run 'nova get-dlss' first, or use -Dlss off"
+        throw "no NVIDIA files (sl.interposer.dll) for -Dlss ${Dlss}: run 'Nova get-dlss' first, or use -Dlss off"
     }
 }
 
@@ -882,8 +1234,8 @@ try {
         Watch-Log
         $t = ((Get-Date) - $launched).TotalSeconds
         if ($proc.HasExited) { $exit = $proc.ExitCode; break }
-        # The title runs in a process `nova run` starts: the largest one.
-        $title = Get-Process -Name nova -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1
+        # The title runs in a process `Nova run` starts: the largest one.
+        $title = Get-Process -Name Nova -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1
         $mem = if ($title) { $title.PrivateMemorySize64 } else { 0 }
         if ($mem -gt $peak) { $peak = $mem }
         if ($SampleEvery -gt 0 -and $t - $lastSample -ge $SampleEvery) { Add-Sample $title; $lastSample = $t }
@@ -920,7 +1272,7 @@ try {
     # Stopping the title must not keep the variables from being put back.
     try {
         if ($proc -and -not $proc.HasExited) {
-            Get-Process -Name nova -ErrorAction SilentlyContinue |
+            Get-Process -Name Nova -ErrorAction SilentlyContinue |
                 Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
                 Stop-Process -Force -ErrorAction SilentlyContinue
             if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
@@ -932,6 +1284,7 @@ try {
     }
 }
 
+$crashCutoff = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 # What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
 $effective = [ordered]@{}
 try {
@@ -966,6 +1319,8 @@ $facts = @{
     gpu             = ($cards | Select-Object -ExpandProperty Name) -join '; '
     driver          = ($cards | Select-Object -ExpandProperty DriverVersion) -join '; '
     exit            = $exit
+    crash_cutoff_unix = $crashCutoff
+    crash_cutoff_from_file = $false
     peak_private_gb = [math]::Round($peak / 1GB, 1)
     config          = $config
     effective       = $effective

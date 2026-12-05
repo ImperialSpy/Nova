@@ -82,11 +82,15 @@
 
 mod bitcode;
 #[cfg(test)]
+mod card_cost_tests;
+#[cfg(test)]
 mod census_tests;
 #[cfg(test)]
 mod folded_join_tests;
+#[cfg(test)]
+mod keep_old_tests;
 mod container;
-mod cost;
+pub(crate) mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
@@ -144,6 +148,7 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -186,6 +191,14 @@ pub fn particle_knee() -> Option<f32> {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NVRT_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program's guarded quad read (`quad_read_guarded`) takes a helper lane of
+/// the quad as present, as the console's whole-quad mode has it in EXEC
+/// (`NVRT_QUAD_HELPERS=0`: only the lanes `waveActiveBallot` names, which leaves helpers out).
+pub fn quad_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_QUAD_HELPERS").is_none_or(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -399,19 +412,6 @@ pub fn memory_near() -> bool {
 /// them, and a size in a structure's header that cannot be one counts as none
 /// (`NVRT_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
-/// Whether a program reads each heap slot's word of strides and format kinds
-/// ([`SLOT_STRIDES`]) once, in the block that loads the slot's descriptor, right
-/// after what the slot is computed from (`NVRT_STRIDE_HOIST=1`; off unless
-/// set). Otherwise each block that reads the buffer reads the word again, just
-/// before the data: two loads one after the other per read, the hottest
-/// wait of the frame's busiest programs (Nsight GPU Trace, 2026-12-01). The
-/// same word is read either way. Part of the translation: the shader cache
-/// keys on it.
-pub fn stride_hoist() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NVRT_STRIDE_HOIST").is_some_and(|v| v == "1"))
-}
-
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NVRT_BVH_BOUNDS").is_none_or(|v| v != "0"))
@@ -464,7 +464,7 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `NVRT_SHADER_OPT`:
-/// - unset: every pass except `WIDE` (`447`).
+/// - unset: every pass (`511`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -512,7 +512,8 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `NVRT_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset on RDNA, `0` none. On other hosts only
+/// explicitly selected [`rdna::NEUTRAL`] bits count.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -522,11 +523,12 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("NVRT_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
+    configured_rdna_float().unwrap_or(rdna::ALL) & rdna::ALL
+}
+
+fn configured_rdna_float() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("NVRT_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
 }
 
 /// The bits of [`rdna_float`].
@@ -544,18 +546,88 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// Bits that other hosts can opt into. [`LEGACY`] can change the sign of
+    /// zero, so it stays disabled by default on those hosts. On an
+    /// RTX 2080 Ti (house save, Series S 2560x1440 DLSS Performance, hardware
+    /// ray tracing) it took 2.9 ms off the card's frame (51.6 -> 48.9 ms).
+    pub const NEUTRAL: u32 = LEGACY;
+}
+
+/// Loop limits of single programs (`NVRT_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
+/// build): the 16 hex digits a run's log names a shader by (the start of the BLAKE3 hash of its
+/// container), and the limit of that program's loops in place of its stage's. For programs whose
+/// loops go round long past what they compute: the title's BVH rehydration programs
+/// (`caa78b8ca62bc3d6`, `28918b7150a7aad5`) go round a node's children as many times as the top
+/// byte of its header says, and the lanes past a structure's last node read that byte from
+/// whatever lies after it, up to 255 times; a real node has at most 4 children, and their other
+/// loops go round at most 24 times. Part of the translation: the shader cache keys the programs
+/// named on it. Unset, [`PROGRAM_LOOP_LIMITS_BY_DEFAULT`]; set empty, none.
+pub fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let value = std::env::var("NVRT_SHADER_LOOP_LIMIT_OF").ok();
+        parse_program_loop_limits(Some(value.as_deref().unwrap_or(PROGRAM_LOOP_LIMITS_BY_DEFAULT)))
+    })
+}
+
+/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
+/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
+/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
+/// 0.88 ms less, picture unchanged (2026-12-02).
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+
+/// The loop limit of its own `NVRT_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
+pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_loop_limits(), container)
+}
+
+/// `NVRT_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
+/// limit of at least 1 are left out. Pure, for testing.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_set(Some(limit), 0, u32::MAX);
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0).then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any). Pure, for testing.
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+}
+
+thread_local! {
+    /// The loop limit of its own [`translate`] found for the program it translates on this
+    /// thread ([`program_loop_limit`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own of the program being translated on this thread, if it has one.
+fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
+    value.and_then(parse_mask).map_or(unset, |n| n & all)
+}
+
+fn parse_mask(value: &str) -> Option<u32> {
+    let value = value.trim();
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 /// Every `NVRT_*` switch the translator's sources name (`build.rs`,
@@ -691,16 +763,28 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    match translate_plain(container) {
+    with_program_loop_limit(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
+}
+
+/// Runs `f`, which translates the program in `container` (stage by stage, as `Nova
+/// translate` does, or with [`translate`]), with the loop limit of its own
+/// `NVRT_SHADER_LOOP_LIMIT_OF` names for it.
+pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
 }
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -724,6 +808,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -947,6 +1032,17 @@ fn emit_strict(
                 false
             }
         };
+        // The reflections' and the screen probes' programs (`lower::wide_fallback_skipped`,
+        // `NVRT_WAVE_WIDE_FALLBACK_SKIP`) take only the exact forms that cost no barrier:
+        // not folded, not deep skips or wave-wide branches, not the approximate local waves.
+        // In those forms they left white specks on the walls and ceilings indoors and in the
+        // air, a grey wash on the ceilings and glitter in windows; left untranslated, as on
+        // 2026-11-28 when the skip list was made, their dispatches are dropped and the stand-in
+        // for the indirect light lights the rooms (`nvrt-gpu`'s `ambient`). Folding before
+        // the wave-wide forms (05d1c564, 2026-11-29) had brought them back. `NVRT_WAVE_WIDE=1`
+        // still widens them; `NVRT_WAVE_WIDE_FALLBACK_SKIP=` (empty) takes every form again.
+        let skipped =
+            lower::wide_fallback_skipped() && std::env::var_os("NVRT_WAVE_WIDE").is_none_or(|v| v != "1");
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |label: &str, p: Option<ir::Program>| {
@@ -1007,7 +1103,7 @@ fn emit_strict(
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, the game) are of that shape too: groups of 64,
+        // and `_Tiled_LocalLights`, the game, build 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
@@ -1068,6 +1164,44 @@ fn emit_strict(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped && lower::exact64() {
+                // `NVRT_EXACT64`: folded with its LDS in order, or left out as before
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (NVRT_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (NVRT_EXACT64): {e}"),
+                    }
+                }
+                if let Ok(shader) = r {
+                    return Ok(shader);
+                }
+            }
+            if !exact && skipped {
+                break;
+            }
+            if !exact && !skipped && !wide_on && pair_first(c) && lower::pair::pair_allowed() {
+                // `NVRT_PAIR_FIRST`: the pair form before folding, for the programs named
+                // ([`pair_first`]), on the same base as the pair form at the end of the ladder;
+                // a program it does not take goes on as without it.
+                let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+                let deep_on = std::env::var_os("NVRT_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep = if several && deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                if several && let Some(base) = bases.into_iter().flatten().next() {
+                    let again = widen(c, native, base, why, WidenMode::All, true);
+                    report("wave-wide branches, halves meeting on their own (NVRT_PAIR_FIRST)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
@@ -1103,7 +1237,9 @@ fn emit_strict(
                 // exact 64-lane semantics without wave-wide barrier transformations
                 // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
                 // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
-                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
+                if crate::fold::enabled()
+                    && fold_named(c)
+                    && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
                     return Ok(shader);
@@ -1163,7 +1299,7 @@ fn emit_strict(
                 }
             }
         }
-        if local_on && !exact_only {
+        if local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1192,7 +1328,7 @@ fn emit_strict(
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
-        if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
+        if several && !wide_on && !wide_off && !skipped && lower::pair::pair_allowed() {
             let deep_on = std::env::var_os("NVRT_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
             let bases = [
@@ -1209,7 +1345,7 @@ fn emit_strict(
                 }
             }
         }
-        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
+        if crate::fold::enabled() && !skipped && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {
             return Ok(shader);
@@ -1219,7 +1355,7 @@ fn emit_strict(
         // compute programs in v2026.11.29.02, and foliage flickered from an empty
         // shader cache). Those few are folded after all; `NVRT_WAVE_FOLDED=0`
         // leaves them out.
-        if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+        if !crate::fold::enabled() && crate::fold::last_resort() && !skipped && fold_named(c) {
             let r = folded(c, native, why);
             if why {
                 match &r {
@@ -1239,7 +1375,9 @@ fn emit_strict(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("NVRT_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("NVRT_WAVE_WIDE").is_none_or(|v| v != "0")
+                // (not the reflections' and screen probes' programs: see `skipped` above)
+                && (!lower::wide_fallback_skipped() || std::env::var_os("NVRT_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
             let again = widen(c, native, p, std::env::var_os("NVRT_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
@@ -1440,7 +1578,7 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
         [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
         [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6],
-        // Four more programs of that shape, refused on RTX runs
+        // Four more programs of that shape, refused on RTX runs of 1.0.2.1
         // ("no wave32 lowering", pipeline hashes 5e3dd99e0f067aee,
         // ae0deeafe219c15c, a10179ab7eda0dc3, 57f1b81de55c2842): groups of 64,
         // an LDS read and write in one lane-branch region; widened they
@@ -1537,7 +1675,7 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// [`UNFOLDED_BY_DEFAULT`]; set empty (`NVRT_WAVE_FOLDED_SKIP=`), nothing is skipped.
 ///
 /// The particle light atlas programs (`ptfx_CS_lightAtlas_Sprite` and `_Trail`, game
-/// release) are clustered-lighting loops: the wave takes the min and max of its
+/// build 1.0.2.1) are clustered-lighting loops: the wave takes the min and max of its
 /// lanes' light-grid cells, ORs its lanes' light masks one 32-light word at a time and
 /// walks the set bits (`s_ff1`), each lane taking only the lights of its own mask. Every
 /// wave operation is a union, so each 32-lane half doing it on its own (`local waves`)
@@ -1545,28 +1683,92 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// VGPRs a host lane (past the 255 an NVIDIA thread has, so they spill) and walk the
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
+///
+/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
+/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
+/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
+/// boat scene, picture unchanged (2026-12-02).
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
+
+/// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
+/// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
+/// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
+/// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
+const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
+
+/// The tiled shadow programs (`CS_ShadowRenderTiledCascades`, `...CascadesAlpha` and
+/// `...Misc`, groups of 256): folded by default, at twice the work per host lane.
+const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
+
+/// Programs given the pair form (wave-wide branches, each console wave's two host waves
+/// meeting on their own, [`lower::pair`]) before folding: `NVRT_PAIR_FIRST=1` names
+/// [`PAIR_FIRST_BY_DEFAULT`], `NVRT_PAIR_FIRST=<text>,...` the programs holding one of the
+/// texts; unset, `0` or empty: none (off). Part of the translation: the shader cache keys on it.
+fn pair_first(c: &Container) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIR_FIRST.get() {
+        return on && container_holds(c, &pair_first_texts(Some(vec!["1".into()])));
+    }
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| pair_first_texts(env_texts("NVRT_PAIR_FIRST")));
+    container_holds(c, first)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pair_first`] (on: the default programs), for its thread only.
+    pub(crate) static TEST_PAIR_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn pair_first_texts(set: Option<Vec<String>>) -> Vec<String> {
+    match set {
+        Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
+        Some(t) if t == ["0"] => Vec::new(),
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
+/// The texts of a comma-separated list in the environment variable `name`, if it is set.
+fn env_texts(name: &str) -> Option<Vec<String>> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+}
+
+/// Whether a part of `c` holds one of `texts` (a program name, `CS_ShadowRender`...).
+fn container_holds(c: &Container, texts: &[String]) -> bool {
+    texts.iter().any(|t| {
+        let t = t.as_bytes();
+        c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+    })
+}
 
 fn fold_named(c: &Container) -> bool {
     type Texts = std::sync::OnceLock<Option<Vec<String>>>;
     static ONLY: Texts = std::sync::OnceLock::new();
     static SKIP: Texts = std::sync::OnceLock::new();
-    let texts = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>())
-    };
-    let holds = |list: &Vec<String>| {
-        list.iter().any(|t| {
-            let t = t.as_bytes();
-            c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
-        })
-    };
-    let only = ONLY.get_or_init(|| texts("NVRT_WAVE_FOLDED_ONLY"));
+    let only = ONLY.get_or_init(|| env_texts("NVRT_WAVE_FOLDED_ONLY"));
     let skip = SKIP.get_or_init(|| {
-        texts("NVRT_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
+        env_texts("NVRT_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
     });
-    only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
+    only.as_ref().is_none_or(|l| container_holds(c, l)) && !skip.as_ref().is_some_and(|l| container_holds(c, l))
+}
+
+/// Programs folded before the wave-wide branches even past [`crate::fold::fits_host_regs`]:
+/// `NVRT_WAVE_FOLDED_FIRST=<text>,...`; unset, [`FOLDED_FIRST_BY_DEFAULT`]; set empty, none.
+fn fold_first(c: &Container) -> bool {
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| {
+        env_texts("NVRT_WAVE_FOLDED_FIRST")
+            .unwrap_or_else(|| FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect())
+    });
+    fold_first_in(c, first)
+}
+
+fn fold_first_in(c: &Container, first: &[String]) -> bool {
+    container_holds(c, first)
 }
 
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
@@ -1837,7 +2039,7 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
 /// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
 /// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, capture
+/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
 /// water2): the tiles with local lights never counted themselves in (the lanes without one
 /// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
 /// tiles of the water kept no light: dark rectangles beside lit objects.
@@ -2211,6 +2413,48 @@ mod tests {
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
+    /// `NVRT_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
+    /// folded, with barriers around their LDS that the plain fold has not. From
+    /// `NVRT_EXACT64_SHADERS` or the bench folder's `<hash>.compute.cdxil`; skipped without.
+    #[test]
+    fn refused_programs_fold_with_ordered_lds() {
+        let dir = std::env::var_os("NVRT_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Nova\target\bench\shaders"));
+        for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
+                eprintln!("no {hash}; skipped");
+                continue;
+            };
+            let c = crate::dxbc::Container::parse(&bytes).expect("container");
+            let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("part");
+            let native = crate::native_programs(part.data)
+                .expect("programs")
+                .into_iter()
+                .find(|p| p.stage == crate::native::HwStage::Cs)
+                .expect("compute");
+            let plain = super::with_program(hash, || super::folded(&c, &native, false)).expect("folded");
+            let exact = super::with_program(hash, || super::lower::with_exact_lds(|| super::folded(&c, &native, false)))
+                .unwrap_or_else(|e| panic!("{hash} folded exactly: {e}"));
+            eprintln!("{hash}: {} bytes of DXIL plain, {} exact", plain.dxil.len(), exact.dxil.len());
+            assert_ne!(plain.dxil, exact.dxil, "{hash}: no barrier added");
+        }
+    }
+
+    #[test]
+    fn the_waters_tiled_light_is_folded_first() {
+        use crate::dxbc::{Container, FourCC, Part};
+        let first: Vec<String> = super::FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect();
+        let holding = |data: &'static [u8]| Container {
+            digest: [0; 16],
+            version: (0, 0),
+            parts: vec![Part { fourcc: FourCC(*b"STAT"), offset: 0, data }],
+        };
+        assert!(super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights"), &first));
+        assert!(!super::fold_first_in(&holding(b"ptfx_CS_lightAtlas_Sprite"), &first));
+        assert!(!super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled"), &[]));
+    }
+
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
@@ -2338,12 +2582,12 @@ mod tests {
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(usual, all, "every pass, WIDE too");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("447")), usual);
+        assert_eq!(parse_shader_opt(Some("447")), all & !super::bitcode::opt::WIDE);
         assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
@@ -2358,6 +2602,26 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        use super::{parse_program_loop_limits, program_loop_limit_in};
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None, "unset, nothing is named");
+        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
+        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
+        // The default names CS_ShadowTileBalanceRTCost at 1,024.
+        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -3070,6 +3334,10 @@ mod tests {
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
         // value; ours works with older ones too.)
+        // vkd3d-proton does not check it, so under Wine there is nothing to see.
+        if super::host::on_wine() {
+            return;
+        }
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
         for digest in [&[0u8; 16][..], &wrong] {
@@ -4504,9 +4772,12 @@ mod tests {
         };
         let (before, after) = (lowered(false), lowered(true));
         assert_eq!(before.root_cbvs, vec![0]);
-        assert!(before.root_srvs.is_empty());
+        let title_srvs = |slots: &[u8]| -> Vec<u8> {
+            slots.iter().copied().filter(|&slot| slot != super::SLOT_TABLE_STRIDES).collect()
+        };
+        assert!(title_srvs(&before.root_srvs).is_empty());
         assert!(after.root_cbvs.is_empty());
-        assert_eq!(after.root_srvs, vec![0]);
+        assert_eq!(title_srvs(&after.root_srvs), vec![0]);
 
         let data: Vec<u32> = (0..16u32).map(|i| 0x0202_0202u32.wrapping_mul(i + 5) ^ 0x3000_0000).collect();
         let want: Vec<u32> = data[4..8].to_vec();
@@ -5453,5 +5724,97 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+
+    /// A wave64 mesh program of two console waves (128 threads) with one generic output and
+    /// `words` as its code, emitted with [`lower::mesh_counts_exact`] on and off: each
+    /// translation, validated, with how many times the requested counts were declared.
+    fn wave64_mesh_counts(words: &[u32]) -> [(HostShader, u32); 2] {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.usage = 1;
+        let mut position = element("SV_Position", 3, 1);
+        position.usage = 0xF;
+        let osg1 = container::signature(&[texcoord, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        [true, false].map(|on| {
+            let before = lower::TEST_MESH_COUNTS_EXACT.replace(Some(on));
+            lower::TEST_MESH_COUNTS_SET.set(0);
+            let ms = emit(&c, &native, &p, &st, &io, &res).expect("the mesh program translates");
+            lower::TEST_MESH_COUNTS_EXACT.set(before);
+            validate(&ms);
+            (ms, lower::TEST_MESH_COUNTS_SET.get())
+        })
+    }
+
+    /// The end of [`wave64_mesh_counts`]'s programs: a primitive (0, 1, 2) of every lane, `v8`
+    /// as its vertex's generic output, a position.
+    const MESH_EXPORTS: [u32; 13] = [
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        1 << 10 | 2 << 20, // triangle (0, 1, 2)
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_0201, // exp param0 v8, off, off, off
+        0x0000_0008,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// The console compiler's request for a mesh group's outputs: thread 0 sends the counts
+    /// (here 3 vertices, 1 primitive) and, on that path, exports one culled primitive; then a
+    /// barrier every thread passes, and the exports. `NVRT_MESH_COUNTS=exact` declares the
+    /// requested counts after that barrier (`MS_VS_LinearDepthPreSkin`'s device losses on the
+    /// Arc A770, 2026-12-04); off, the declared maxima at the start. Both validate.
+    #[test]
+    fn a_mesh_request_gives_the_counts_with_the_switch() {
+        let mut words = vec![
+            0xBE80_047E, // s_mov_b64 s[0:1], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBF88_0007, // s_cbranch_execz past the request's path
+            0xBEFC_03FF, // s_mov_b32 m0, 3 | 1 << 12
+            3 | 1 << 12,
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            0xBF8C_0000, // s_waitcnt 0
+            0x7E12_7081, // v_bfrev_b32 v9, 1 (a culled primitive)
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xBF8C_FF0F, // s_waitcnt expcnt(0)
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF8A_0000, // s_barrier
+        ];
+        words.extend(MESH_EXPORTS);
+        let [(exact, set), (maxima, unset)] = wave64_mesh_counts(&words);
+        assert_eq!(set, 1, "with the switch, the counts follow the barrier");
+        assert_eq!(unset, 0, "without it, the declared maxima at the start");
+        assert_ne!(exact.dxil, maxima.dxil);
+        // A program without a request keeps the maxima, switch or not.
+        let [(_, plain), _] = wave64_mesh_counts(&MESH_EXPORTS);
+        assert_eq!(plain, 0);
     }
 }

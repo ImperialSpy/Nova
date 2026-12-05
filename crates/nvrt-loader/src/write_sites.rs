@@ -1,6 +1,7 @@
 //! Places in the title's code that write what is nearly always there already, changed at load to
-//! look first (`DEFAULT_SITES`, and `NVRT_WRITE_SITES=<file>`; `off`: none): flags that are set, registers and
-//! constants moved to memory, 16 and 32 bytes of the vector registers.
+//! look first (`NVRT_WRITE_SITES=<file>`, or `auto` for the known build's places; off without
+//! it): flags that are set, registers and constants moved to memory, 16 and 32 bytes of the vector
+//! registers.
 //!
 //! The title's threads raise flags in their objects at every use ("drawn this frame"): `or byte
 //! [object+n], bit`. The objects lie in memory that copies for the card are kept of, and each such
@@ -238,7 +239,14 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        // The offset comes from a text file, so it can be any `usize`; a plain
+        // `offset + 16` wrapped for one in `usize::MAX - 15 ..= usize::MAX`,
+        // passed the bound and read sixteen bytes below the image. The site
+        // tables of `heap_sites` bound theirs the same way.
+        if !image.eq_ignore_ascii_case(name)
+            || offset.checked_add(16).is_none_or(|end| end > size)
+            || !seen.insert(offset)
+        {
             continue;
         }
         let at = base + offset;
@@ -280,45 +288,79 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// The places that look first without a file, in the image of build b99f876b (whatever suffix
-/// the prepared image's name has): the title's "drawn this frame" flags, `or byte [r9+9eh], 1`
-/// (FUN_144e9d290, a drawable) and `or byte [r9+31h], 80h` (FUN_144e9d800, each model of its LOD
-/// lists), raised again at nearly every use, in streamed pages whose GPU side is another view of
-/// the same pages: each was a fault and a refresh. Measured on bare-metal (2026-11-30): write
-/// faults above 4 GiB 53-63k -> 16-23k per 10 s, the submitting thread 33.8 -> 31.6 ms a frame.
-const DEFAULT_BUILD: &str = "Nova-image-b99f876b74d4a77f";
-const DEFAULT_SITES: [&str; 2] = ["4e9d2ae", "4e9d821"];
+/// The list [`apply`] takes for the image `name`: one line a place of `known` (offsets in the
+/// image, the known build's two "drawn this frame" flag stores).
+fn known_list(name: &str, known: &[u32]) -> String {
+    known.iter().map(|offset| format!("{name} {offset:x}\n")).collect()
+}
 
-/// [`apply`] with [`DEFAULT_SITES`] and the file `NVRT_WRITE_SITES` names, if any
-/// (`NVRT_WRITE_SITES=off`: none).
+/// [`apply`] with the file `NVRT_WRITE_SITES` names, or with `auto` the places `known` (the
+/// known build's, from `nvrt-game`; none for another build). Unset: nothing, as before.
+///
+/// Measured by the change's author on an RTX 5080 / i9-13900K with the known build's two
+/// places: write faults above 4 GiB 53-63k -> 16-23k per 10 s, the submitting thread 33.8 ->
+/// 31.6 ms a frame.
 ///
 /// # Safety
 /// As [`apply`].
-pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
-    let asked = std::env::var_os("NVRT_WRITE_SITES");
-    if asked.as_ref().is_some_and(|v| v == "off" || v == "0") {
+pub unsafe fn apply_asked(name: &str, base: usize, size: usize, known: &[u32]) {
+    let Some(file) = std::env::var_os("NVRT_WRITE_SITES") else {
         return;
-    }
-    let mut list = String::new();
-    if name.to_ascii_lowercase().starts_with(DEFAULT_BUILD) {
-        for site in DEFAULT_SITES {
-            list.push_str(&format!("{name} {site}\n"));
-        }
-    }
-    if let Some(file) = asked {
-        list.push_str(&std::fs::read_to_string(Path::new(&file)).unwrap_or_default());
-    }
+    };
+    let list = if file == "auto" {
+        known_list(name, known)
+    } else {
+        let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
+            return;
+        };
+        list
+    };
     if list.is_empty() {
+        tracing::info!(image = name, "NVRT_WRITE_SITES=auto: no places known for this build");
         return;
     }
     // SAFETY: by the caller.
     let places = unsafe { apply(name, base, size, &list) };
-    tracing::info!(image = name, places, "writes of the title's that look first (NVRT_WRITE_SITES=off: none)");
+    tracing::info!(image = name, places, "writes of the title's that look first (NVRT_WRITE_SITES)");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_places_become_lines_of_the_list() {
+        let list = known_list("Nova-image-0123.exe", &[0x4e9_d2ae, 0x10]);
+        assert_eq!(list, "Nova-image-0123.exe 4e9d2ae\nNova-image-0123.exe 10\n");
+        // Read back as `apply` reads its lines.
+        let offsets: Vec<usize> = list
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(1))
+            .map(|o| usize::from_str_radix(o, 16).unwrap())
+            .collect();
+        assert_eq!(offsets, [0x4e9_d2ae, 0x10]);
+        assert!(known_list("x", &[]).is_empty());
+    }
+
+    /// An offset near the top of the address space is not read. In the release
+    /// profiles `offset + 16` wrapped to a small value, so the `> size` guard
+    /// passed and sixteen bytes were read one byte below the image.
+    #[test]
+    fn an_offset_past_the_end_of_the_address_space_is_not_read() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: fresh memory of ours, and every line of the list is refused
+        // before anything is read from it.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let list = "t.dll ffffffffffffffff\nt.dll fffffffffffffff8\n";
+            // Nothing is patched: both offsets are outside the image, and
+            // neither is read.
+            assert_eq!(apply("t.dll", place, 0x10000, list), 0);
+        }
+    }
 
     #[test]
     fn what_can_be_looked_at_first() {

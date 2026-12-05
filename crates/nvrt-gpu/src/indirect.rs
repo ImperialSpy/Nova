@@ -531,7 +531,7 @@ fn record_clamp(
     #[cfg(feature = "diagnostics")]
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
-    let waits = crate::list::barrier_test() & 2 == 0;
+    let waits = true;
     let wait = wait && waits;
     let uavs: [&ID3D12Resource; 3] = match count {
         Some((buf, _)) => [src, buf, budget_buf],

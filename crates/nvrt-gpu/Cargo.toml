@@ -15,7 +15,9 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
+nvrt-core.workspace = true
 nvrt-formats.workspace = true
+nvrt-simd.workspace = true
 nvrt-pipeline.workspace = true
 nvrt-shader = { workspace = true, features = ["host"] }
 
@@ -27,13 +29,21 @@ blake3.workspace = true
 diagnostics = []
 # The A/B switches (`NVRT_AB`, crate::ab) without the rest of diagnostics.
 ab = []
+# The benchmark kit's remote block (`NVRT_REMOTE`, crate::remote): an outside
+# tool reads and writes the game's state through it. A benchmark tool only, off by
+# default: without this feature the switch is not read and no block is opened.
+bench-remote = []
+# The frame recorder (`NVRT_RECORD`, crate::replay::record) without the rest of diagnostics:
+# the offline player stays in diagnostics builds.
+record = []
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Wdk_Graphics_Direct3D", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Dxc",
     "Win32_Graphics_Direct3D_Fxc",

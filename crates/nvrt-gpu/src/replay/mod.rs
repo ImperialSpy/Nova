@@ -6,9 +6,11 @@
 //! capture holds, `pso` pipeline descriptions, `states` the states textures
 //! are in, `edit` the experiments, `gpu` helpers.
 
+#[cfg(feature = "diagnostics")]
 mod edit;
 mod gpu;
 mod hook;
+#[cfg(feature = "diagnostics")]
 pub mod play;
 mod pso;
 pub mod record;

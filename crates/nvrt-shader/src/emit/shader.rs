@@ -34,7 +34,20 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_START_SHIFT) - 1;
+/// Byte remainder of a structured view made raw from the preceding 16-byte boundary.
+pub const VIEW_START_SHIFT: u32 = 26;
+pub const VIEW_START_MASK: u32 = 15 << VIEW_START_SHIFT;
+/// Outside every widened view, with space for a subword access's second dword.
+pub const VIEW_START_OUTSIDE: u32 = !15;
+
+/// 2026-11-29: structured views at dword-aligned starts between two multiples
+/// of 16 are raw on the original buffer, with the start remainder added by
+/// the shader. NVRT_VIEW_START_REMAINDER=0 restores both old paths.
+pub fn view_start_remainder() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVRT_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
+}
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After Nova 4243a96a.)
@@ -93,7 +106,7 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 /// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
 /// views (250 and up), above any title root parameter.
 /// (Ported from Leslie-d-a/Nova-HWRT 570a7f7c; original by
-/// dakisback2/Nova-Linux 85b0b11b, which used `t240..=t251`.)
+/// dakisback2/Nova-Nvidia-Linux 85b0b11b, which used `t240..=t251`.)
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
@@ -190,8 +203,11 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // DXIL.rst / DxilConstants.h: both candidate matrices (186, 187), then both committed
+    // ones (188, 189). These two were swapped, so a committed hit's object-to-world rows read
+    // the candidate's world-to-object matrix (interior light flicker with hardware RT, #214).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -349,6 +365,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Whether any descriptor-heap UAV handle (`props.0 & 0x1000 != 0`) was created.
+    pub has_heap_uav: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -408,6 +426,7 @@ impl Shader {
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            has_heap_uav: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -786,6 +805,9 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        if !sampler && props.0 & 0x1000 != 0 {
+            self.has_heap_uav = true;
+        }
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(

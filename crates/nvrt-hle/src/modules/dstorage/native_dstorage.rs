@@ -21,11 +21,11 @@ fn api() -> Option<&'static Api> {
         // deliberately retained for process lifetime, including thread locals.
         let lib = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x100 | 0x1000) };
         if lib.is_null() { return None; }
-        let open = unsafe { GetProcAddress(lib, c"NVRT_ds_open".as_ptr()) };
-        let read = unsafe { GetProcAddress(lib, c"NVRT_ds_read".as_ptr()) };
-        let close = unsafe { GetProcAddress(lib, c"NVRT_ds_close".as_ptr()) };
+        let open = unsafe { GetProcAddress(lib, c"nova_ds_open".as_ptr()) };
+        let read = unsafe { GetProcAddress(lib, c"nova_ds_read".as_ptr()) };
+        let close = unsafe { GetProcAddress(lib, c"nova_ds_close".as_ptr()) };
         if open.is_null() || read.is_null() || close.is_null() { return None; }
-        let limits = unsafe { GetProcAddress(lib, c"NVRT_ds_get_limits".as_ptr()) };
+        let limits = unsafe { GetProcAddress(lib, c"nova_ds_get_limits".as_ptr()) };
         Some(Api {
             open: unsafe { std::mem::transmute::<*const c_void, Open>(open) },
             read: unsafe { std::mem::transmute::<*const c_void, Read>(read) },

@@ -25,6 +25,10 @@ pub(crate) const FORMAT: u32 = 1;
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations that were not kept: the cache write failed, or there is no cache.
+static UNSTORED: AtomicU64 = AtomicU64::new(0);
+/// The prune thread of `use_shader_cache`, for [`wait_for_prune`].
+static PRUNE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
 
 /// Keeps translated shaders in `dir` from now on.
 /// `NVRT_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
@@ -39,11 +43,13 @@ pub fn use_shader_cache(dir: PathBuf) {
             if let Some(days) = days.filter(|&d| d > 0) {
                 let cache = cache.clone();
                 let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
-                let _ = std::thread::Builder::new()
+                let handle = std::thread::Builder::new()
                     .name("shader cache prune".into())
                     .spawn(move || {
                         cache.prune(max_age);
-                    });
+                    })
+                    .ok();
+                let _ = PRUNE.set(Mutex::new(handle));
             }
             let _ = CACHE.set(cache);
         }
@@ -51,11 +57,44 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Waits for the prune `use_shader_cache` started (`NVRT_SHADER_CACHE_DAYS`), if any, so
+/// that [`cache_generation`] is read after it. `NVRT_PRECOMPILE_SKIP_DONE` does.
+pub fn wait_for_prune() {
+    let handle = PRUNE.get().and_then(|h| h.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// Which generation of entries the cache folder holds: it changes whenever a prune removed
+/// some ([`Cache::pruned_at`]). `None` without a cache. A list that vouches for stored
+/// entries must be made and read under one generation.
+pub fn cache_generation() -> Option<String> {
+    CACHE.get().map(Cache::pruned_at)
+}
+
+/// How many translations since the start were not kept in the cache (the write failed, or
+/// there is no cache): the caller stored nothing for them.
+pub fn unstored() -> u64 {
+    UNSTORED.load(Ordering::Relaxed)
+}
+
 /// What this build translates shaders with: the hash of the translator's
 /// sources and the entry form. A cache made under another one holds nothing
 /// this build reads (every key differs), so play mode clears it at the start.
 pub fn translator_id() -> String {
     format!("{} {FORMAT}", env!("NVRT_TRANSLATOR"))
+}
+
+/// The key every stored translation of this run is made under, before its
+/// container: the translator, the switches that pick the form of a translation
+/// and what the host told it (`build`), as hex. `Nova shaders` stamps the
+/// files it finished with it (`NVRT_PRECOMPILE_SKIP_DONE`), so a stamp from
+/// other switches, another translator or another GPU never counts.
+pub fn build_key() -> String {
+    // (The host's view limit is part of it: probed once the host is up.)
+    let _ = crate::host::host();
+    blake3::Hash::from_bytes(build()).to_hex().to_string()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -71,7 +110,11 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `NVRT_HDR_CLAMP=0`, `NVRT_SAMPLED_MARKS=1` or `NVRT_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 48] = [
+const KEYED: [&str; 62] = [
+    "NVRT_QUAD_HELPERS",
+    "NVRT_EXACT64",
+    "NVRT_HWRT_MIN_T",
+    "NVRT_VIEW_START_REMAINDER",
     "NVRT_WAVE_WIDE",
     "NVRT_WATER_VOLUME_PORTALS",
     "NVRT_WAVE_DEEP_SKIPS",
@@ -79,6 +122,7 @@ const KEYED: [&str; 48] = [
     "NVRT_WAVE_LOCAL",
     "NVRT_LDS_WRITE_ONLY_OK",
     "NVRT_LDS_LAST_RESORT",
+    "NVRT_LDS_ISOLATED_ADD",
     "NVRT_WAVE_WIDE_FALLBACK",
     "NVRT_WAVE_WIDE_FALLBACK_SKIP",
     "NVRT_F16_NEAREST",
@@ -95,7 +139,6 @@ const KEYED: [&str; 48] = [
     "NVRT_SHADOW_RAYS_LIT",
     "NVRT_NAN_SCRUB",
     "NVRT_MEMORY_NEAR",
-    "NVRT_STRIDE_HOIST",
     "NVRT_MESH_LINK",
     "NVRT_QUAD_DIVERGENT",
     "NVRT_THREAD_TICKET",
@@ -115,11 +158,21 @@ const KEYED: [&str; 48] = [
     "NVRT_WAVE_FOLDED",
     "NVRT_WAVE_FOLDED_ONLY",
     "NVRT_WAVE_FOLDED_SKIP",
+    "NVRT_WAVE_FOLDED_FIRST",
     "NVRT_WAVE_PAIR",
     "NVRT_WAVE_PAIR_NOT",
     "NVRT_MINMAX_NONZERO",
     "NVRT_MED3_CLAMP",
     "NVRT_VMEM_ALIGN4",
+    "NVRT_LEGACY_MUL_FORMS",
+    "NVRT_GUARD_LIVENESS",
+    "NVRT_LDS_BATCH",
+    "NVRT_PAIR_FIRST",
+    "NVRT_LEGACY_FINITE",
+    "NVRT_LEGACY_MIN",
+    "NVRT_MOVREL_WATERFALL",
+    "NVRT_LICM_CBUF",
+    "NVRT_MESH_COUNTS",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -151,7 +204,7 @@ fn build() -> [u8; 32] {
         }
         // `NVRT_BVH_MISS` is in that list by its value, but whether rays
         // miss every node is that and the title's builder being off
-        // (`nvrt_shader::emit::bvh_miss`). `nova play` sets the switch
+        // (`nvrt_shader::emit::bvh_miss`). `Nova play` sets the switch
         // always and the menu's RAY TRACING sets the builder: under one key
         // a run with the builder was served the translations of the runs
         // without it, and a run without it those of a run with. Keyed only
@@ -184,6 +237,11 @@ fn build() -> [u8; 32] {
         if nvrt_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"NVRT_SAMPLED_MARKS=1");
             bytes.push(0);
+        }
+        // (Programs with loop limits of their own are keyed apart, `host_shader`.)
+        let named = nvrt_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::warn!(programs = ?named, "NVRT_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&nvrt_shader::emit::shader_opt().to_le_bytes());
@@ -240,7 +298,7 @@ pub(crate) fn translation() -> [u8; 32] {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`nova shaders`): whether it was there already, or why it does
+/// for it (`Nova shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
@@ -293,7 +351,7 @@ impl Drop for Turn<'_> {
 /// and `NVRT_TRANSLATE_JOBS` asks for a limit.
 fn worker_turn() -> Option<Turn<'static>> {
     static TURNS: OnceLock<Option<Turns>> = OnceLock::new();
-    if !std::thread::current().name().is_some_and(|n| n.starts_with("nvrt-pipelines-")) {
+    if !std::thread::current().name().is_some_and(|n| n.starts_with("Nova-pipelines-")) {
         return None;
     }
     let turns = TURNS.get_or_init(|| {
@@ -372,9 +430,50 @@ fn variant_key(
     key
 }
 
+/// The PostFX effects left out of the translations: `NVRT_NO_VIGNETTE=1`,
+/// `NVRT_NO_SCREEN_OVERLAY=1`, `NVRT_NO_SCREEN_GRADIENT=1`,
+/// `NVRT_NO_DOF=1` (`nvrt_shader::emit::Strips`).
+fn postfx_asked() -> nvrt_shader::emit::Strips {
+    static ASKED: OnceLock<nvrt_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = nvrt_shader::emit::Strips {
+            vignette: on("NVRT_NO_VIGNETTE"),
+            overlay: on("NVRT_NO_SCREEN_OVERLAY"),
+            gradient: on("NVRT_NO_SCREEN_GRADIENT"),
+            dof: on("NVRT_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// The key of a program translated without some of its effects: apart from
+/// the plain one, which stays as it was. No other shader's key changes.
+fn postfx_key(key: [u8; 32], strips: nvrt_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.overlay), u8::from(strips.gradient)]);
+    // (only when set, so the keys made before it stay as they were)
+    if strips.dof {
+        hasher.update(b"dof");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use nvrt_shader::emit;
+    let strips = emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::debug!(?strips, "a program translated without PostFX effects");
+    }
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -385,7 +484,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -401,10 +500,24 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
-        None => translate(container),
+        // A program with a loop limit of its own (`NVRT_SHADER_LOOP_LIMIT_OF`) has its own
+        // key, the variant's with the limit; every other program keeps the one it had.
+        Some(cache) => match nvrt_shader::emit::program_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&key);
+                named.update(b"NVRT_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &key, container, translate),
+        },
+        None => {
+            UNSTORED.fetch_add(1, Ordering::Relaxed);
+            translate(container)
+        }
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
@@ -412,8 +525,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     Ok(shader)
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out, retaining the shader for the caller.
+/// Encodes the translated container, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
     produced: Mutex<Option<HostShader>>,
@@ -428,7 +540,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let encoded = encode(&shader);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
@@ -441,12 +553,11 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
+    let key = CacheKey::from_parts(&converter, &[build, container]);
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !nvrt_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&nvrt_shader::emit::SLOT_SAMPLED) {
@@ -463,12 +574,15 @@ fn cached(
         }
     }
 
-    let published = cache.convert_and_store(&key, &converter, &input);
+    let published = cache.convert_and_store(&key, &converter, container);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
             Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
-            Err(error) => tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed"),
+            Err(error) => {
+                UNSTORED.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed");
+            }
         }
         return Ok(shader);
     }
@@ -844,13 +958,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_shader_cache_entries_written_with_concatenated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = [0x5a; 2048];
+        let translate = |_: &[u8]| -> Result<HostShader, String> {
+            panic!("an existing entry should not be translated");
+        };
+        let converter = Translate { translate, produced: Mutex::new(None) };
+        let legacy_input = [&build[..], &container[..]].concat();
+        let path = cache.path_for(&CacheKey::new(&converter, &legacy_input));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, encode(&shader())).unwrap();
+
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert_eq!(input, container);
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
@@ -1037,6 +1170,22 @@ mod tests {
         assert_ne!(default_key, opt_in_on, "NVRT_BVH_NO_HIT=1 must use a distinct key");
     }
 
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        use nvrt_shader::emit::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+        ];
+        assert!(keys[..3].iter().all(|&k| k != keys[3] && k != [7; 32]));
+        assert!(keys.iter().all(|&k| k != [7; 32]));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+    }
+
     /// Every switch the translator reads (`nvrt_shader::emit::SWITCHES`,
     /// gathered from its sources at build time) is in the key by name
     /// ([`KEYED`]), in it another way, or changes no translation. A new one
@@ -1056,6 +1205,8 @@ mod tests {
             "NVRT_RDNA_FLOAT",
             // #404: keyed only when on, beside NVRT_BVH_NO_HIT.
             "NVRT_PORT_CBV",
+            // Keyed only when set, as above (program_loop_limit: the named programs' own key).
+            "NVRT_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "NVRT_PARTICLE_KNEE",
             // Hardware ray tracing: keyed only when on, as NVRT_PORT_CBV.
@@ -1087,6 +1238,10 @@ mod tests {
             "NVRT_SHADER_SOURCE_HASH",
             "NVRT_SHADER_SWITCHES",
             "NVRT_REQUIRE_HW_GPU",
+            // (the lane-exact model's tests: where the console programs are)
+            "NVRT_EXACT64_SHADERS",
+            // (a ray query test's: where a console program is)
+            "NVRT_HWRT_SHADER",
         ];
         let read: Vec<&str> = nvrt_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"NVRT_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
@@ -1124,7 +1279,40 @@ mod tests {
 
     const KEY_CHILD: &str = "NVRT_CACHE_KEY_CHILD";
 
-    /// `nova play` sets `NVRT_BVH_MISS=1` in every run, and the menu's
+    #[test]
+    fn view_start_remainder_changes_the_shader_cache_key() {
+        const ME: &str = "view_start_remainder_changes_the_shader_cache_key";
+        const SWITCH: &str = "NVRT_VIEW_START_REMAINDER";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let default = key_with(ME, &[SWITCH], &[]);
+        let disabled = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
+        assert_ne!(default, disabled);
+    }
+
+    /// `NVRT_PRECOMPILE_SKIP_DONE` keys its list by `build`: one keyed switch, and the loop
+    /// limit, must each move it.
+    #[test]
+    fn the_key_a_preload_list_is_made_under_follows_the_switches() {
+        const ME: &str = "the_key_a_preload_list_is_made_under_follows_the_switches";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("
+cache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["NVRT_WAVE_WIDE", "NVRT_SHADER_LOOP_LIMIT"];
+        let plain = key_with(ME, &clear, &[]);
+        assert_eq!(plain, key_with(ME, &clear, &[]), "the same run makes the same key");
+        assert_ne!(plain, key_with(ME, &clear, &[("NVRT_WAVE_WIDE", "0")]));
+        // (Only a build with diagnostics reads the limit from the switch.)
+        if cfg!(feature = "diagnostics") {
+            assert_ne!(plain, key_with(ME, &clear, &[("NVRT_SHADER_LOOP_LIMIT", "77")]));
+        }
+    }
+
+    /// `Nova play` sets `NVRT_BVH_MISS=1` in every run, and the menu's
     /// RAY TRACING sets `NVRT_BVH_BUILDER=1` beside it, which turns the
     /// misses off in the translator. The two runs had one key: each was
     /// served the other's translations.
