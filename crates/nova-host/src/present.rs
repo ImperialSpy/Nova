@@ -497,6 +497,7 @@ struct HostTexture {
     /// title gave it (its views' when they name none).
     format: u32,
     view: u32,
+    vram_bytes: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -504,6 +505,14 @@ unsafe impl Send for HostTexture {}
 
 static TEXTURES: Mutex<Option<HashMap<usize, HostTexture>>> = Mutex::new(None);
 static TEXTURES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_TEX_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_TEX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(live_host_texture_count, live_host_texture_mb)` for render targets, depth, and UAV host textures.
+pub fn host_texture_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (HOST_TEX_COUNT.load(Relaxed), HOST_TEX_BYTES.load(Relaxed) >> 20)
+}
 
 /// The host texture of a title texture (made on first use), as the title described it.
 fn host_texture(resource: This) -> Option<HostTexture> {
@@ -565,12 +574,17 @@ fn host_texture(resource: This) -> Option<HostTexture> {
     };
     match (made, texture) {
         (Ok(()), Some(texture)) => {
+            // SAFETY: valid D3D12 device and resource desc.
+            let alloc_bytes = unsafe { g.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+            let vram_bytes = if alloc_bytes == u64::MAX { 0 } else { alloc_bytes };
             let n = TEXTURES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(target: "nova", n, width = d.width, height = d.height, format = d.format, flags = d.flags, "nova: host texture made");
             }
-            let t = HostTexture { texture, format: desc.Format.0 as u32, view: wanted };
+            let t = HostTexture { texture, format: desc.Format.0 as u32, view: wanted, vram_bytes };
             all.insert(resource as usize, t.clone());
+            HOST_TEX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            HOST_TEX_BYTES.fetch_add(vram_bytes, std::sync::atomic::Ordering::Relaxed);
             Some(t)
         }
         (r, _) => {
@@ -660,6 +674,8 @@ pub fn forget(resource: usize) {
     if let Some(all) = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         && let Some(t) = all.remove(&resource)
     {
+        HOST_TEX_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        HOST_TEX_BYTES.fetch_sub(t.vram_bytes, std::sync::atomic::Ordering::Relaxed);
         crate::twin::forget(&t.texture);
         crate::draw::forget_writers(&t.texture);
         crate::states::forget(&t.texture);
@@ -1227,22 +1243,18 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
     let t_em = prof.then(std::time::Instant::now);
     // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty), ~0 ns when empty).
     crate::mem::refresh_dirty_mirrors();
-    // When mirrored page count is small (menu / Bink video playback, ~4k pages), sweep CPU mirrors once per frame
-    // right BEFORE `placed::record()` and execution so Y/Cb/Cr video planes are detiled in the same frame they are
-    // drawn (and `present()` skips the duplicate sweep for that frame).
-    // NOVA_SWEEP_EACH_SUBMIT=1 (local test): the CPU mirror sweep before every submission, so constants the title
-    // writes after recording and before submitting reach the card before the constant copies read it.
+    // Never run a full CPU mirror scan inside `execute()` during active rendering (scanning thousands of mirrored
+    // pages stalled submissions by 50+ ms/frame): placed textures sync their own mirrors on demand in
+    // `placed::record_for_submit()`, and `present()` runs a small time-budgeted slice each frame.
+    // NOVA_SWEEP_EACH_SUBMIT=1 (local test): full CPU mirror sweep before every submission.
     static SWEEP_EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SWEEP_EACH.get_or_init(|| std::env::var("NOVA_SWEEP_EACH_SUBMIT").is_ok_and(|v| v == "1")) {
-        crate::mem::refresh_cpu_mirrors();
-    } else if crate::mem::mirrored_page_count() <= 8192 {
         let f = PRESENT_FRAME.load(Relaxed);
-        if MIRROR_SWEEP_FRAME.swap(f, Relaxed) != f {
-            crate::mem::refresh_cpu_mirrors();
-        }
+        MIRROR_SWEEP_FRAME.store(f, Relaxed);
+        crate::mem::refresh_cpu_mirrors();
     } else {
-        // During loading screens (when `present()` is not being called), still run a periodic CPU mirror scan so
-        // CPU-VA DirectStorage writes land before draws; during active rendering, `present()` runs it once per frame.
+        // During loading screens (when `present()` is not being called), run a small time-budgeted CPU mirror slice
+        // periodically so CPU-VA writes still land without stalling submission.
         static LAST_FALLBACK_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let no_recent_present = LAST_PRESENT
             .lock()
@@ -1259,7 +1271,7 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
                 }
             };
             if due {
-                crate::mem::refresh_cpu_mirrors();
+                crate::mem::refresh_cpu_mirrors_budgeted(512, 1_500);
             }
         }
     }
@@ -1726,9 +1738,18 @@ fn update_title_hud(hwnd: HWND, frame: u64) {
                 let building_shaders = shaders_done + shaders_refused < shaders_total;
                 let pending_psos = crate::pso::pending_count();
                 let building_psos = pending_psos > 0 || psos > prev_psos || no_pso > prev_no_pso;
+                let vram_str = if let Some((used, budget, _, _)) = gpu().and_then(|g| g.vram_info()) {
+                    format!(
+                        "VRAM {:.2}/{:.2} GB (Tex {:.2} GB)",
+                        used as f64 / (1024.0 * 1024.0 * 1024.0),
+                        budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                        vram_mb as f64 / 1024.0
+                    )
+                } else {
+                    format!("Tex VRAM {:.2} GB", vram_mb as f64 / 1024.0)
+                };
                 let mut title = format!(
-                    "Nova  |  {fps:.1} FPS ({frame_ms:.1} ms)  |  Exec {exec_ms:.1} ms  |  Tex VRAM {:.2} GB",
-                    vram_mb as f64 / 1024.0
+                    "Nova  |  {fps:.1} FPS ({frame_ms:.1} ms)  |  Exec {exec_ms:.1} ms  |  {vram_str}"
                 );
                 if building_shaders {
                     title.push_str(&format!("  |  Shaders {shaders_done}/{shaders_total}"));
@@ -2475,6 +2496,56 @@ pub static PRESENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Frame number for which `execute()` already ran `refresh_cpu_mirrors()` (avoids triple-sweeping in menu/video).
 static MIRROR_SWEEP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Periodic (5 s) VRAM telemetry log emitted when `NOVA_PROFILE=1`: DXGI local/shared usage vs budget,
+/// placed textures, host render-target/depth textures, detile staging pool, and mirrored pages.
+fn log_vram_profile(frame: u64) {
+    if !crate::draw::profiling() {
+        return;
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let due = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            *last = Some(std::time::Instant::now());
+            true
+        } else {
+            false
+        }
+    };
+    if !due {
+        return;
+    }
+    let (vram_used_mb, vram_budget_mb, vram_pct, shared_used_mb) =
+        if let Some((used, budget, shared, _)) = gpu().and_then(|g| g.vram_info()) {
+            let pct = if budget > 0 { used as f64 * 100.0 / budget as f64 } else { 0.0 };
+            (used >> 20, budget >> 20, pct, shared >> 20)
+        } else {
+            (0, 0, 0.0, 0)
+        };
+    let (placed_tex, placed_mb) = crate::placed::live_stats();
+    let (host_tex, host_mb) = host_texture_stats();
+    let (detile_slots, detile_pool_mb) = crate::placed::detile_pool_stats();
+    let mirrored_pages = crate::mem::mirrored_page_count();
+    let mirrored_mb = mirrored_pages >> 4;
+    tracing::warn!(
+        target: "nova",
+        frame,
+        vram_used_mb,
+        vram_budget_mb,
+        vram_pct = format_args!("{vram_pct:.1}"),
+        shared_used_mb,
+        placed_tex,
+        placed_mb,
+        host_tex,
+        host_mb,
+        detile_slots,
+        detile_pool_mb,
+        mirrored_pages,
+        mirrored_mb,
+        "nova profile: VRAM"
+    );
+}
+
 pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     // Ensure all async-queued submissions for this frame have landed on `g.queue` before present composes.
     flush_submit_queue();
@@ -2482,14 +2553,12 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
     *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     // Pages shaders found empty in memory by address, there from the next frame on (memdir.rs).
     crate::memdir::service();
-    // Refresh GPU mirror tiles for any CPU-written mirrored pages (skip if `execute()` already swept this frame;
-    // in heavy 3D scenes with 55k+ mirrored pages, sweep every 16th frame since DirectStorage writes already go
-    // through O(dirty) `refresh_dirty_mirrors()` every submission and dynamic placed textures sync on demand).
-    if MIRROR_SWEEP_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame
-        && (cur_frame % 16 == 0 || crate::mem::mirrored_page_count() <= 8192)
-    {
+    // Refresh a small time-budgeted slice of CPU-mirrored pages each frame (skip if `NOVA_SWEEP_EACH_SUBMIT=1`
+    // already ran a full sweep in `execute()`; DirectStorage writes go through O(dirty) `refresh_dirty_mirrors()`
+    // every submission and placed textures sync on demand before detile).
+    if MIRROR_SWEEP_FRAME.load(std::sync::atomic::Ordering::Relaxed) != cur_frame {
         let t_mir = std::time::Instant::now();
-        crate::mem::refresh_cpu_mirrors();
+        crate::mem::refresh_cpu_mirrors_budgeted(1024, 1_500);
         TIMING[1].fetch_add(t_mir.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     // Check live DXGI VRAM budget periodically during active 3D gameplay (skip menus/loading screens with few draws
@@ -2502,6 +2571,11 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
             crate::placed::evict_vram_budget();
         }
     }
+    // Shrink oversized detile staging/table pools once post-burst idle window passes.
+    if cur_frame % 60 == 0 {
+        crate::placed::shrink_detile_pools();
+    }
+    log_vram_profile(frame);
     // Refresh CPU-rewritten single-mip placed textures (Bink video planes, UI/glyph atlases) at frame end so
     // multi-buffered video frames stay strictly in order.
     {
@@ -2590,7 +2664,7 @@ pub fn present(back: Option<(This, ResourceDesc)>, frame: u64) {
         width = d.Width as u32;
         height = d.Height;
         format = swap;
-        texture = Some(HostTexture { texture: t.clone(), format: d.Format.0 as u32, view: d.Format.0 as u32 });
+        texture = Some(HostTexture { texture: t.clone(), format: d.Format.0 as u32, view: d.Format.0 as u32, vram_bytes: 0 });
     }
     let mut lock = PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
     if lock.as_ref().is_none_or(|p| p.width != width || p.height != height || p.format != format) {

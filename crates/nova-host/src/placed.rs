@@ -58,23 +58,31 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// (Nova-Kryogenik `host.rs::vram_keep`) Idle timeout (ms) and byte target to free given live DXGI VRAM budget
-/// and current usage: below 85% keep textures for 10 min; at 85â€“93% evict textures idle > 5 s down to 80%; above 93%
-/// evict textures idle > 3 s down to 84%.
+/// Tiered idle timeout (ms) and byte target to free given live DXGI VRAM budget and current usage:
+/// - <= 8.5 GiB budget (8 GB cards): start evicting at 78% (3 s idle, target 75%), escalate at 88% (1.5 s, target 70%).
+/// - 8.5-12 GiB budget (10 GB cards): 85% (5 s, target 80%), escalate at 93% (3 s, target 84%).
+/// - >= 12 GiB budget (12/16/24 GB cards): 88% (5 s, target 82%), escalate at 94% (3 s, target 85%).
 fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 3_000;
+    const TIER_8G_MAX: u64 = (8 << 30) + (512 << 20);
+    const TIER_12G_MIN: u64 = 12 << 30;
     if budget == 0 {
-        return (IDLE_MS, u64::MAX);
+        return (5_000, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(85) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(93) {
-        (IDLE_MS, used.saturating_sub(share(80)))
+    let (warn_pct, crit_pct, warn_target, crit_target, idle_ms, short_ms) = if budget <= TIER_8G_MAX {
+        (78, 88, 75, 70, 3_000, 1_500)
+    } else if budget < TIER_12G_MIN {
+        (85, 93, 80, 84, 5_000, 3_000)
     } else {
-        (SHORT_MS, used.saturating_sub(share(84)))
+        (88, 94, 82, 85, 5_000, 3_000)
+    };
+    if used < share(warn_pct) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(crit_pct) {
+        (idle_ms, used.saturating_sub(share(warn_target)))
+    } else {
+        (short_ms, used.saturating_sub(share(crit_target)))
     }
 }
 
@@ -164,10 +172,17 @@ pub fn evict_vram_budget() {
         crate::present::after_gpu(Box::new(move || drop(keep)));
     }
 }
-/// Detile pool reuse hits, pool buffer allocations, and already-detiled mips skipped.
+/// Detile pool reuse hits, pool buffer allocations, already-detiled mips skipped, and live pool bytes/slots.
 pub static DETILE_POOL_HITS: AtomicU64 = AtomicU64::new(0);
 pub static DETILE_POOL_ALLOCS: AtomicU64 = AtomicU64::new(0);
 pub static DETILE_MIPS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static DETILE_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+static DETILE_POOL_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(detile_slot_count, detile_pool_mb)` currently resident in `LISTS` staging + table buffers.
+pub fn detile_pool_stats() -> (u64, u64) {
+    (DETILE_POOL_SLOTS.load(Relaxed), DETILE_POOL_BYTES.load(Relaxed) >> 20)
+}
 
 fn evict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2135,6 +2150,15 @@ fn buffer(heap: D3D12_HEAP_TYPE, bytes: u64, unordered: bool) -> Option<ID3D12Re
     r
 }
 
+const DETILE_STAGING_STEADY_CAP: u64 = 32 << 20;
+const DETILE_TABLES_STEADY_CAP: u64 = 8 << 20;
+const DETILE_POOL_SHRINK_IDLE_MS: u64 = 15_000;
+const DETILE_POOL_KEEP_SLOTS: usize = 2;
+
+fn should_shrink_pool_buf(cap: u64, steady_cap: u64, last_large_ms: u64, now: u64) -> bool {
+    cap > steady_cap && now.saturating_sub(last_large_ms) >= DETILE_POOL_SHRINK_IDLE_MS
+}
+
 struct DetileSlot {
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -2143,6 +2167,58 @@ struct DetileSlot {
     tables: Option<(ID3D12Resource, *mut u8, u64, u64)>,
     /// DEFAULT UAV buffer reused sequentially for every job's detile staging in a submission: (res, gpu_va, cap).
     staging: Option<(ID3D12Resource, u64, u64)>,
+    last_used_ms: u64,
+    last_large_staging_ms: u64,
+    last_large_tables_ms: u64,
+}
+
+/// Releases oversized detile staging/table pool buffers (and buffers on extra idle burst slots) once their
+/// GPU fence has completed and they have not been needed above steady-state thresholds for `DETILE_POOL_SHRINK_IDLE_MS`.
+pub fn shrink_detile_pools() {
+    let Some(g) = gpu() else {
+        return;
+    };
+    let done = g.done();
+    let now = now_ms();
+    let mut dropped: Vec<ID3D12Resource> = Vec::new();
+    let mut freed_bytes: u64 = 0;
+    {
+        let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, l) in lists.iter_mut().enumerate() {
+            if l.fence > done {
+                continue;
+            }
+            let extra_idle = idx >= DETILE_POOL_KEEP_SLOTS
+                && now.saturating_sub(l.last_used_ms) >= DETILE_POOL_SHRINK_IDLE_MS;
+            if l.staging
+                .as_ref()
+                .is_some_and(|s| extra_idle || should_shrink_pool_buf(s.2, DETILE_STAGING_STEADY_CAP, l.last_large_staging_ms, now))
+                && let Some((old, _, old_cap)) = l.staging.take()
+            {
+                DETILE_POOL_BYTES.fetch_sub(old_cap, Relaxed);
+                freed_bytes += old_cap;
+                dropped.push(old);
+            }
+            if l.tables
+                .as_ref()
+                .is_some_and(|t| extra_idle || should_shrink_pool_buf(t.3, DETILE_TABLES_STEADY_CAP, l.last_large_tables_ms, now))
+                && let Some((old, _, _, old_cap)) = l.tables.take()
+            {
+                DETILE_POOL_BYTES.fetch_sub(old_cap, Relaxed);
+                freed_bytes += old_cap;
+                dropped.push(old);
+            }
+        }
+    }
+    drop(dropped);
+    if freed_bytes > 0 {
+        tracing::info!(
+            target: "nova",
+            freed_mb = freed_bytes >> 20,
+            pool_mb = DETILE_POOL_BYTES.load(Relaxed) >> 20,
+            "nova textures: shrank idle detile staging pool"
+        );
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `tables` pointer stays valid for the lifetime of its `ID3D12Resource`
@@ -2489,6 +2565,7 @@ fn record_detile_batch(mut jobs: Vec<Job>, copies: Vec<CbCopy>, pool_ns: Option<
     let done = g.done();
     let total_tables: u64 = jobs.iter().map(|j| (j.tables.len() as u64 * 4).next_multiple_of(256)).sum();
     let max_staging: u64 = jobs.iter().map(|j| j.staging).max().unwrap_or(0);
+    let now = now_ms();
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match lists.iter().position(|l| l.fence <= done) {
         Some(i) => i,
@@ -2499,13 +2576,30 @@ fn record_detile_batch(mut jobs: Vec<Job>, copies: Vec<CbCopy>, pool_ns: Option<
                 let alloc: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
                 let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
                 list.Close().ok()?;
-                lists.push(DetileSlot { alloc, list, fence: 0, tables: None, staging: None });
+                lists.push(DetileSlot {
+                    alloc,
+                    list,
+                    fence: 0,
+                    tables: None,
+                    staging: None,
+                    last_used_ms: now,
+                    last_large_staging_ms: 0,
+                    last_large_tables_ms: 0,
+                });
+                DETILE_POOL_SLOTS.store(lists.len() as u64, Relaxed);
             }
             lists.len() - 1
         }
     };
     // (Not reused before the submission notes its fence value.)
     lists[slot].fence = u64::MAX;
+    lists[slot].last_used_ms = now;
+    if max_staging > DETILE_STAGING_STEADY_CAP {
+        lists[slot].last_large_staging_ms = now;
+    }
+    if total_tables > DETILE_TABLES_STEADY_CAP {
+        lists[slot].last_large_tables_ms = now;
+    }
     // Grow this slot's reusable tables/staging buffers only if needed (0 CreateCommittedResource on steady state!).
     let mut keep = Vec::new();
     let mut commits = Vec::with_capacity(jobs.len());
@@ -2519,8 +2613,13 @@ fn record_detile_batch(mut jobs: Vec<Job>, copies: Vec<CbCopy>, pool_ns: Option<
                 if unsafe { res.Map(0, None, Some(&mut at)) }.is_ok() && !at.is_null() {
                     let va = unsafe { res.GetGPUVirtualAddress() };
                     DETILE_POOL_ALLOCS.fetch_add(1, Relaxed);
-                    if let Some((old, ..)) = lists[slot].tables.replace((res, at.cast::<u8>(), va, cap)) {
+                    DETILE_POOL_BYTES.fetch_add(cap, Relaxed);
+                    if let Some((old, _, _, old_cap)) = lists[slot].tables.replace((res, at.cast::<u8>(), va, cap)) {
+                        DETILE_POOL_BYTES.fetch_sub(old_cap, Relaxed);
                         keep.push(old);
+                    }
+                    if cap > DETILE_TABLES_STEADY_CAP {
+                        lists[slot].last_large_tables_ms = now;
                     }
                 }
             }
@@ -2537,8 +2636,13 @@ fn record_detile_batch(mut jobs: Vec<Job>, copies: Vec<CbCopy>, pool_ns: Option<
                 // SAFETY: freshly created DEFAULT UAV buffer.
                 let va = unsafe { res.GetGPUVirtualAddress() };
                 DETILE_POOL_ALLOCS.fetch_add(1, Relaxed);
-                if let Some((old, ..)) = lists[slot].staging.replace((res, va, cap)) {
+                DETILE_POOL_BYTES.fetch_add(cap, Relaxed);
+                if let Some((old, _, old_cap)) = lists[slot].staging.replace((res, va, cap)) {
+                    DETILE_POOL_BYTES.fetch_sub(old_cap, Relaxed);
                     keep.push(old);
+                }
+                if cap > DETILE_STAGING_STEADY_CAP {
+                    lists[slot].last_large_staging_ms = now;
                 }
             }
         }
@@ -2877,5 +2981,28 @@ mod tests {
         );
         // Job 2 stays in pending for the next submission; stale job 99 gen 1 was removed.
         assert_eq!(pending, vec![FakeJob { key: 2, staging: 150 << 20, generation: 1 }]);
+    }
+
+    #[test]
+    fn tiered_vram_keep_evicts_earlier_on_8gb_budget() {
+        let b8 = (7 << 30) + (512 << 20); // 7.5 GiB DXGI budget (8 GB card)
+        let b16 = 15 << 30; // 15 GiB DXGI budget (16 GB card)
+        // 80% of 7.5 GiB triggers eviction on 8 GB tier (78% threshold, 3 s idle, target 75%).
+        let (idle8, target8) = vram_keep(b8, b8 / 100 * 80);
+        assert_eq!(idle8, 3_000);
+        assert!(target8 > 0 && target8 < u64::MAX);
+        // Same 80% on 16 GB tier stays in comfortable keep window (10 min, no target).
+        assert_eq!(vram_keep(b16, b16 / 100 * 80), (600_000, u64::MAX));
+        // 90% on 16 GB tier evicts with 5 s idle down to 82%.
+        let (idle16, target16) = vram_keep(b16, b16 / 100 * 90);
+        assert_eq!(idle16, 5_000);
+        assert_eq!(target16, b16 / 100 * 90 - b16 / 100 * 82);
+    }
+
+    #[test]
+    fn detile_pool_shrink_only_triggers_when_oversized_and_idle() {
+        assert!(!should_shrink_pool_buf(16 << 20, DETILE_STAGING_STEADY_CAP, 0, 100_000));
+        assert!(!should_shrink_pool_buf(128 << 20, DETILE_STAGING_STEADY_CAP, 95_000, 100_000));
+        assert!(should_shrink_pool_buf(128 << 20, DETILE_STAGING_STEADY_CAP, 80_000, 100_000));
     }
 }

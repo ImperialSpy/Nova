@@ -748,7 +748,7 @@ fn sample_page_hash(at: u64, dense: bool) -> u64 {
 }
 
 static MIRROR_HASHES: Mutex<Option<crate::states::FastMap<u64, u64>>> = Mutex::new(None);
-static MIRROR_SCAN: Mutex<()> = Mutex::new(());
+static MIRROR_SCAN: Mutex<(usize, usize)> = Mutex::new((0, 0));
 static MIRROR_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIRROR_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -876,8 +876,8 @@ fn mirrors_mode() -> u8 {
     *M.get_or_init(|| {
         let m = match std::env::var("NOVA_MIRRORS").as_deref() {
             Ok("off") | Ok("0") => 0,
-            Ok("dirty") => 1,
-            _ => 2,
+            Ok("dirty") | Ok("1") => 1,
+            _ => 2, // "all", "2", or default
         };
         tracing::warn!(target: "nova", mode = m, "nova memory: NOVA_MIRRORS (0 off, 1 dirty, 2 all)");
         m
@@ -922,25 +922,43 @@ pub fn has_mirrored_page(pages: &[u64]) -> bool {
     !pages.is_empty() && with_read(|x| x.has_mirrored_page(pages))
 }
 
-/// Periodic / per-frame scan of mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes / recycled
-/// Bink video planes) that bypassed `write_physical`. Hashes pages **outside** the global `MEM` write lock (and
-/// slices large mirror sets 1/4 per frame, since `placed::record()` already syncs texture mirrors on demand).
+/// Full (unbounded) scan of mirrored pages to catch CPU writes that bypassed `write_physical`.
+/// Used only by explicit `NOVA_SWEEP_EACH_SUBMIT=1` debugging; normal frames use `refresh_cpu_mirrors_budgeted`.
 pub fn refresh_cpu_mirrors() -> u64 {
+    refresh_cpu_mirrors_budgeted(usize::MAX, u64::MAX)
+}
+
+/// Time- and page-budgeted scan of mirrored pages to catch CPU writes (and CPU-VA DirectStorage writes /
+/// recycled video planes) that bypassed `write_physical`, without stalling submission or present frames.
+/// Hashes pages **outside** the global `MEM` write lock, advancing a persistent `(shard, offset)` cursor across
+/// `MIRROR_SCAN_SHARDS` shards and capping per-call tile copies so WC VRAM writes never cause frame spikes.
+pub fn refresh_cpu_mirrors_budgeted(max_pages: usize, max_us: u64) -> u64 {
     if mirrors_mode() < 2 {
         return 0;
     }
     // Serialize global scans so overlapping sweeps never detach and clobber `MIRROR_HASHES`.
-    let Ok(_scan) = MIRROR_SCAN.try_lock() else {
+    let Ok(mut cursor) = MIRROR_SCAN.try_lock() else {
         return 0;
     };
-    static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unbounded = max_pages == usize::MAX && max_us == u64::MAX;
+    let started = (!unbounded).then(std::time::Instant::now);
     let (dense, candidates) = with_read(|x| {
-        let dense = x.report.mirrored_pages <= 8192;
-        let scan = SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let shard = (!dense).then_some(scan % MIRROR_SCAN_SHARDS);
+        let dense = x.report.mirrored_pages <= 2048;
+        let shard = if unbounded {
+            let s = (!dense).then_some(cursor.0 % MIRROR_SCAN_SHARDS);
+            cursor.0 = cursor.0.wrapping_add(1);
+            cursor.1 = 0;
+            s
+        } else {
+            Some(cursor.0 % MIRROR_SCAN_SHARDS)
+        };
         (dense, x.collect_mirrors_slice(shard))
     });
     if candidates.is_empty() {
+        if !unbounded {
+            cursor.0 = (cursor.0 + 1) % MIRROR_SCAN_SHARDS;
+            cursor.1 = 0;
+        }
         return 0;
     }
     let prev_dense = MIRROR_DENSE.swap(dense, std::sync::atomic::Ordering::Relaxed);
@@ -953,8 +971,23 @@ pub fn refresh_cpu_mirrors() -> u64 {
             h.take().unwrap_or_default()
         }
     };
+    let start = if unbounded || cursor.1 >= candidates.len() { 0 } else { cursor.1 };
+    const MAX_BUDGETED_COPIES: usize = 32;
     let mut due = Vec::new();
-    for (page, at, block, tile, is_dirty) in candidates {
+    let mut scanned = 0usize;
+    let mut next_idx = start;
+    for (idx, &(page, at, block, tile, is_dirty)) in candidates.iter().enumerate().skip(start) {
+        if !unbounded {
+            if scanned >= max_pages || due.len() >= MAX_BUDGETED_COPIES {
+                break;
+            }
+            if scanned > 0
+                && (scanned & 63) == 0
+                && started.is_some_and(|t| t.elapsed().as_micros() as u64 >= max_us)
+            {
+                break;
+            }
+        }
         if is_dirty {
             due.push((page, at, block, tile));
         } else {
@@ -966,6 +999,16 @@ pub fn refresh_cpu_mirrors() -> u64 {
             if changed {
                 due.push((page, at, block, tile));
             }
+        }
+        scanned += 1;
+        next_idx = idx + 1;
+    }
+    if !unbounded {
+        if next_idx >= candidates.len() {
+            cursor.0 = (cursor.0 + 1) % MIRROR_SCAN_SHARDS;
+            cursor.1 = 0;
+        } else {
+            cursor.1 = next_idx;
         }
     }
     let changed = if !due.is_empty() {
