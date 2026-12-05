@@ -7853,6 +7853,41 @@ impl<'a> Lower<'a> {
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
         let picked = match kind {
+            None if super::shader::constants_raw()
+                && super::shader::raw_views() != 0
+                && self.is_resource_heap(src) =>
+            {
+                // Both buffer views and CBV raw twins are read as raw bytes
+                // here; still register `SLOT_STRIDES` so the host readies the
+                // heap views without emitting a stride load or dual-path CFG.
+                self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+                let h = self.handle(site, src, false, (11, 0))?;
+                if Self::wide_loads() {
+                    for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                } else {
+                    let b = self.cur;
+                    for k in 0..count {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(b, Bin::Add, addr, off);
+                        let mask = self.s.m.i8(1);
+                        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                        let r = self.s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, a, u, mask, al],
+                        );
+                        let x = self.s.m.extract(b, r, 0);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                }
+                return Ok(());
+            }
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
@@ -8172,21 +8207,23 @@ impl<'a> Lower<'a> {
         let aligned = self.s.m.bin(c, Bin::And, byte, not3);
         let shift = self.s.m.bin(c, Bin::Shl, within, three);
         let low = dword(self, aligned);
-        let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+        let mut x = self.s.m.bin(self.cur, Bin::LShr, low, shift);
         if bits == 16 {
-            // Address the dword containing the last byte. This also stays in
-            // bounds for a halfword wholly inside the final dword of a CBV.
-            let one = self.s.m.i32(1);
-            let last = self.s.m.bin(c, Bin::Add, byte, one);
-            let last = self.s.m.bin(c, Bin::And, last, not3);
-            let high = dword(self, last);
-            let eight = self.s.m.i32(8);
-            let high = self.s.m.bin(c, Bin::Shl, high, eight);
-            let crosses = self.s.m.cmp(c, pred::EQ, within, three);
+            // Only a halfword starting at byte 3 of a dword straddles into
+            // the next dword; guard the second load so non-straddling loads
+            // issue a single dword load and stay in bounds of the final dword.
+            let crosses = self.s.m.cmp(self.cur, pred::EQ, within, three);
             let zero = self.s.m.i32(0);
-            let high = self.s.m.select(c, crosses, high, zero);
-            x = self.s.m.bin(c, Bin::Or, x, high);
+            let at = self.begin_guarded(Some(crosses));
+            let four = self.s.m.i32(4);
+            let next = self.s.m.bin(self.cur, Bin::Add, aligned, four);
+            let high = dword(self, next);
+            let eight = self.s.m.i32(8);
+            let high = self.s.m.bin(self.cur, Bin::Shl, high, eight);
+            let high = self.end_guarded(at, &[(high, zero)])[0];
+            x = self.s.m.bin(self.cur, Bin::Or, x, high);
         }
+        let c = self.cur;
         if signed {
             let extend = self.s.m.i32(32 - bits);
             let x = self.s.m.bin(c, Bin::Shl, x, extend);
@@ -9113,6 +9150,19 @@ impl<'a> Lower<'a> {
         Ok(phi)
     }
 
+    /// Whether `src` is a descriptor loaded from the bindless resource heap.
+    fn is_resource_heap(&self, src: &Source) -> bool {
+        matches!(
+            src,
+            Source::Loaded { load, .. }
+                if self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+        )
+    }
+
     /// The bytes per element of the buffer view `src` names, if the program
     /// picks it from the view heap at an index it computes (root type
     /// `ResourceHeap`): read from the host's table by heap slot in the
@@ -9123,6 +9173,19 @@ impl<'a> Lower<'a> {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
+    }
+
+    /// Whether the typed buffer view `src` names is one of an integer format
+    /// (`ResourceHeap` or `Table`).
+    fn is_integer_view(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+        let x = self.s.m.bin(c, Bin::And, word, bit);
+        Ok(Some(self.s.m.cmp(c, pred::NE, x, zero)))
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
@@ -13724,14 +13787,16 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
-            && let Some(element) = index
+        if let Some(element) = index
             && !typed
             && used.is_none()
+            && let Some(stride) = self.slot_stride(src)?
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
+        } else if self.is_resource_heap(src) {
+            self.s.root_srv_handle(super::shader::SLOT_STRIDES);
         }
         // A structured buffer by its used-resource entry's stride: raw
         // bytes too. The host makes its buffer views raw (a raw read
@@ -13838,15 +13903,16 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
+                    let b = l.cur;
                     let r = l.s.op(
-                        c,
+                        b,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
                 let x = self.load_subword(byte, bits, signed, dword);
@@ -13979,21 +14045,29 @@ impl<'a> Lower<'a> {
                 let integer = if typed { self.integer_view(src)? } else { None };
                 let mut wide = Vec::new();
                 for k in 0..count {
-                    let mut x = vals[(k / 2) as usize];
-                    if k % 2 == 1 {
+                    let v = vals[(k / 2) as usize];
+                    let odd = k % 2 == 1;
+                    let x = if odd {
                         let k16 = self.s.m.i32(16);
-                        x = self.s.m.bin(c, Bin::LShr, x, k16);
-                    }
+                        self.s.m.bin(c, Bin::LShr, v, k16)
+                    } else {
+                        v
+                    };
                     let f32t = self.s.t.f32;
                     let f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
-                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                        let zero_ext = self.s.m.bin(c, Bin::And, x, low);
-                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
-                        let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
+                        let k16 = self.s.m.i32(16);
+                        let (zero_ext, sign_ext) = if odd {
+                            (x, self.s.m.bin(c, Bin::AShr, v, k16))
+                        } else {
+                            let low = self.s.m.i32(0xFFFF);
+                            let zero_ext = self.s.m.bin(c, Bin::And, x, low);
+                            let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                            (zero_ext, self.s.m.bin(c, Bin::AShr, up, k16))
+                        };
                         let n = self.s.m.select(c, signed, sign_ext, zero_ext);
                         w = self.s.m.select(c, int, n, w);
                     }
@@ -14135,7 +14209,7 @@ impl<'a> Lower<'a> {
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); the low
             // 16 bits of an integer view's (see the stores above).
-            let integer = if typed { self.integer_view(src)? } else { None };
+            let integer = if typed { self.is_integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
@@ -14145,10 +14219,14 @@ impl<'a> Lower<'a> {
                     let mut h = self
                         .s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-                    if let Some((int, _)) = integer {
+                    if let Some(int) = integer {
                         let bits = self.as_int(f);
-                        let low = self.s.m.i32(0xFFFF);
-                        let low = self.s.m.bin(c, Bin::And, bits, low);
+                        let low = if ch == 2 * k + 1 {
+                            bits
+                        } else {
+                            let mask = self.s.m.i32(0xFFFF);
+                            self.s.m.bin(c, Bin::And, bits, mask)
+                        };
                         h = self.s.m.select(c, int, low, h);
                     }
                     x = Some(match x {
