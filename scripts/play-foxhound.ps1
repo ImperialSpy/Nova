@@ -91,39 +91,25 @@ if ($menu.Contains('NVRT_MENU_FRAMEGEN')) {
 }
 if ($menu['NVRT_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['NVRT_MENU_FG_TYPE'] }
 if ($menu['NVRT_MENU_FPS'] -match '^\d+$' -and [int]$menu['NVRT_MENU_FPS'] -ge 1 -and [int]$menu['NVRT_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['NVRT_MENU_FPS'] }
-$settings = @{
-    # Submission and copy machinery
-    NVRT_THIN = '1'; NVRT_JOIN_PARTS = '8'; NVRT_RELAY = '2'; NVRT_RELAY_COPY = '1'; NVRT_WIDE_BACK = '1'
-    NVRT_CARD_REHASH_RUNS = '1'; NVRT_JOIN_COPIES = '1'; NVRT_CARD_STEPS = '2'
-    # Not NVRT_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
-    # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{NVRT_CARD_AWAKE='1'} turns it on.
-    NVRT_CARD_BUFFERS_MIN_KB = '64'; NVRT_INDIRECT_WINDOW = '1'; NVRT_INDIRECT_BATCH = '2'
-    NVRT_UPLOAD_AHEAD = '1'; NVRT_SHOW_AFTER = '1'; NVRT_MAP_THREADS = '1'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
-    NVRT_WC_NO_BACK = '1'; NVRT_WC_NO_BACK_MIN_KB = '1024'
-    # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
-    NVRT_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
-    NVRT_TEXTURE_POOL = '1'; NVRT_RIPE_BLOCKS = '0'; NVRT_TEXTURE_NO_WAIT = '1'; NVRT_TEXTURE_CATCHUP = '0'
-    NVRT_TEXTURE_STAGE_MS = '16'; NVRT_LEVELS_ON_DEMAND = '0'
-    NVRT_PRELUDE_UPLOADS = '1'; NVRT_SHOW_NEW_LATER = '1'; NVRT_POOL_SMALL = '1'; NVRT_TABLED_REREAD = '1'
-    NVRT_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records
-    NVRT_HEAP_SYNC_FIRST = '1'; NVRT_SYNC_IN_PLACE = '1'; NVRT_SPANS_QUICK = '1'; NVRT_SYNC_FINE = '1'
-    NVRT_HEAP_SYNC_AT_SUBMIT = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    NVRT_AMBIENT = '0.8'; NVRT_AMBIENT_AIR = '1.5'; NVRT_AMBIENT_SPECULAR = '1'
-    # Pixel programs keep the console's early depth test
-    NVRT_EARLY_DEPTH = '1'
-    # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
-    NVRT_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down, so `nova warm` can make them ahead
-    NVRT_PIPELINE_BOOK = '1'
-    # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    NVRT_SLOT_EVICT = '1'
-    NVRT_ALLOCATOR_TRIM = '1'
-    NVRT_BUDGET_PACK = '1'
+$Nova = Join-Path $repo "target\$Build\nova.exe"
+if (-not (Test-Path $Nova)) {
+    # Not built yet: built here, once.
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $Nova, and no cargo to build it with: install Rust (README), then start this again."; return }
+    Write-Host 'Building the layer (a few minutes the first time) ...'
+    Push-Location $repo
+    try {
+        if ($Build -eq 'diag') { cargo build --locked --profile diag -p Nova --features diagnostics }
+        else { cargo build --release --locked -p Nova }
+    } finally { Pop-Location }
+    if (-not (Test-Path $Nova)) { Write-Host "The build did not make $Nova."; return }
 }
+# The base set: play mode's own defaults (`nova play-defaults`, play.rs's list), as `nova play` and
+# build-nova.ps1 start with, so the starts cannot drift apart. The options and the F1 menu go over them.
+$settings = @{}
+foreach ($line in @(& $Nova play-defaults 2>$null)) {
+    if ("$line" -match '^(NVRT_[A-Z0-9_]+)=(.*)$') { $settings[$Matches[1]] = $Matches[2] }
+}
+if ($settings.Count -eq 0) { Write-Host "$Nova play-defaults gave no settings: rebuild nova.exe (cargo build --release --locked -p Nova)."; return }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.NVRT_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.NVRT_RENDER_1080P = '1' }
@@ -182,18 +168,6 @@ $settings.NVRT_MENU_FILE = $menuFile
 $settings.NVRT_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.NVRT_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build -MenuRestart$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($RayTracingOff) { ' -RayTracingOff' })"
 
-$Nova = Join-Path $repo "target\$Build\nova.exe"
-if (-not (Test-Path $Nova)) {
-    # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $Nova, and no cargo to build it with: install Rust (README), then start this again."; return }
-    Write-Host 'Building the layer (a few minutes the first time) ...'
-    Push-Location $repo
-    try {
-        if ($Build -eq 'diag') { cargo build --locked --profile diag -p Nova --features diagnostics }
-        else { cargo build --release --locked -p Nova }
-    } finally { Pop-Location }
-    if (-not (Test-Path $Nova)) { Write-Host "The build did not make $Nova."; return }
-}
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # Clear leftover gameplay switches, keeping paths and explicit logging and compiler settings.
 $paths = 'NVRT_CONFIG', 'NVRT_GAME_DIR', 'NVRT_CACHE_DIR', 'NVRT_DATA_DIR', 'NVRT_STREAMLINE_DIR', 'NVRT_FIDELITYFX_DIR', 'NVRT_LOG', 'NVRT_PRELOAD_JOBS'

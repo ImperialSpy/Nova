@@ -138,6 +138,7 @@ $measured = @{
     NVRT_READONLY_BAR = '1'    # read-only host copies in BAR memory: 32.1 -> 35.8 fps, worst frame 2,236 -> 307 ms
     NVRT_PLACED_READS = '1'    # small fills read from an earlier copy's source on the card, not waited for
     NVRT_PLACED_ORDER = '0'    # as measured: a copy inside a list holds back the whole submission
+    NVRT_ALIAS_SHARE = '1'     # HDR alias pairs share one texture: 260 copies and 2.0 ms of card time a frame less
 }
 if ($DataDir) {
     $env:NVRT_CACHE_DIR = Join-Path $DataDir 'cache'
@@ -145,7 +146,7 @@ if ($DataDir) {
 }
 Write-Host ''
 Write-Host 'Defaults: Series X profile, 2560x1440 native, no DLSS, ray tracing off, frame generation off,'
-Write-Host '          read-only BAR copies and placed reads on.'
+Write-Host '          read-only BAR copies, placed reads and shared HDR alias textures on.'
 Write-Host 'The first start of a new build makes its shaders and stutters; later starts are smooth.'
 Write-Host 'F1 in the game opens the settings menu. Saved choices apply on restart and future launches.'
 if ($Check) {
