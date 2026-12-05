@@ -926,7 +926,7 @@ mod tests {
         }
         curl_slist_free_all(list);
 
-        assert_eq!(taken(curl_easy_escape(std::ptr::null_mut(), c"a b/Ã©".as_ptr(), 0)), "a%20b%2F%C3%A9");
+        assert_eq!(taken(curl_easy_escape(std::ptr::null_mut(), c"a b/é".as_ptr(), 0)), "a%20b%2F%C3%A9");
         let mut n = 0;
         assert_eq!(taken(curl_easy_unescape(std::ptr::null_mut(), c"a%20b%2f".as_ptr(), 0, &mut n)), "a b/");
         assert_eq!(n, 4);

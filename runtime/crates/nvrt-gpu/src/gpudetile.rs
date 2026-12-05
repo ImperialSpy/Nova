@@ -1,4 +1,4 @@
-﻿//! Texture detiling on the card (`nvrt_GPU_DETILE`).
+﻿//! Texture detiling on the card (`NVRT_GPU_DETILE`).
 //!
 //! Without it a title texture's memory is detiled on the PC into its
 //! staging buffer (`crate::texture`, `Staging::detile`): every changed
@@ -32,13 +32,13 @@ use std::sync::OnceLock;
 use nvrt_formats::texture::Layout;
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// `nvrt_GPU_DETILE`: 0 (unset) off; 1 on; `alt` twenty seconds with,
+/// `NVRT_GPU_DETILE`: 0 (unset) off; 1 on; `alt` twenty seconds with,
 /// twenty without, in turn, each change said in the log. Asked when a
 /// texture's staging is made: a texture keeps the way it was made with.
 pub(crate) fn on() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("nvrt_GPU_DETILE").as_deref() {
+    match *MODE.get_or_init(|| match std::env::var("NVRT_GPU_DETILE").as_deref() {
         Ok("1") => 1,
         Ok("alt") => 2,
         _ => 0,
@@ -51,7 +51,7 @@ pub(crate) fn on() -> bool {
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
                 tracing::info!(
-                    "title textures made from now on are detiled {} (nvrt_GPU_DETILE=alt)",
+                    "title textures made from now on are detiled {} (NVRT_GPU_DETILE=alt)",
                     if on { "ON THE CARD" } else { "on the PC, as usual" }
                 );
             }
@@ -223,11 +223,11 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
         let host = crate::host::host()?;
         match make(&host.device) {
             Ok(d) => {
-                tracing::info!("title textures are detiled on the card (nvrt_GPU_DETILE)");
+                tracing::info!("title textures are detiled on the card (NVRT_GPU_DETILE)");
                 Some(d)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "nvrt_GPU_DETILE: the detile shader could not be made; textures are detiled on the PC");
+                tracing::warn!(error = %e, "NVRT_GPU_DETILE: the detile shader could not be made; textures are detiled on the PC");
                 None
             }
         }

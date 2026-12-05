@@ -15,7 +15,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn find_nvrt_shader(here: &Path) -> PathBuf {
-    if let Some(p) = std::env::var_os("NOVA_nvrt_SHADER") {
+    if let Some(p) = std::env::var_os("NOVA_NVRT_SHADER") {
         let p = PathBuf::from(p);
         if p.join("src").is_dir() {
             return p;
@@ -53,7 +53,7 @@ fn main() {
     let source = shader.join("src");
     assert!(
         source.is_dir(),
-        "nvrt-shader not found at {} (set NOVA_nvrt_SHADER or place the Nova checkout beside Nova)",
+        "nvrt-shader not found at {} (set NOVA_NVRT_SHADER or place the Nova checkout beside Nova)",
         source.display()
     );
     println!("cargo:rerun-if-changed={}", source.display());

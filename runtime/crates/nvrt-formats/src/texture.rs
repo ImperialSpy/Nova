@@ -1005,7 +1005,7 @@ impl Layout {
 
     /// What a shader needs to detile one subresource exactly as
     /// [`Layout::detile`] does (`nvrt-gpu`'s card detiling,
-    /// `nvrt_GPU_DETILE`): the same checks, and the numbers its address
+    /// `NVRT_GPU_DETILE`): the same checks, and the numbers its address
     /// arithmetic takes. The pattern tables it reads are
     /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
     /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).

@@ -125,7 +125,7 @@ impl Config {
             );
         }
         Ok(Config {
-            game_dir: env_path("nvrt_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("NVRT_GAME_DIR").or(file.game_dir),
             physical_pages_dir,
             cache_dir,
             data_dir,
@@ -137,7 +137,7 @@ impl Config {
     /// The game directory, or a helpful error if it is not configured.
     pub fn require_game_dir(&self) -> Result<&Path> {
         self.game_dir.as_deref().context(
-            "no game directory configured: set nvrt_GAME_DIR or [paths].game_dir in \
+            "no game directory configured: set NVRT_GAME_DIR or [paths].game_dir in \
              Nova.toml (see Nova.example.toml)",
         )
     }
@@ -348,7 +348,7 @@ mod tests {
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "nvrt_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| (k == "NVRT_GAME_DIR").then(|| OsString::from("from-env"));
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
@@ -360,7 +360,7 @@ mod tests {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "nvrt_GAME_DIR").then(OsString::new);
+        let env = |k: &str| (k == "NVRT_GAME_DIR").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }

@@ -1851,7 +1851,7 @@ mod tests {
         use windows_sys::Win32::Globalization::{
             CP_ACP, GetACP, MultiByteToWideChar, WideCharToMultiByte,
         };
-        let line = command_line(r"C:\Nova.exe", &["-name=ZoÃ«".into(), "æ—¥æœ¬".into()]);
+        let line = command_line(r"C:\Nova.exe", &["-name=Zoë".into(), "日本".into()]);
         let wide = w(&line);
         let narrow = host::ansi(&wide);
         let (mut expected, mut defaulted) = (vec![0u8; 256], 0);

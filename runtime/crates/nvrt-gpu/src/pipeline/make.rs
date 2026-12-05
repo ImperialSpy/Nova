@@ -552,7 +552,7 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("nvrt_PIPELINE_WAIT_MS")
+        let millis = std::env::var("NVRT_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(500);
@@ -586,7 +586,7 @@ fn character_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("NVRT_CHARACTER_WAIT").is_some_and(|v| v == "1"))
 }
 
-/// `nvrt_PIPELINE_WAIT_ALL` (on; `0` off): every draw waits for its
+/// `NVRT_PIPELINE_WAIT_ALL` (on; `0` off): every draw waits for its
 /// pipeline as passes over the screen do ([`screen_budget`], 10 s a frame),
 /// instead of being dropped once the frame's half second of budget is spent.
 /// Dropped, a draw is missing from the picture until a worker has made its
@@ -597,7 +597,7 @@ fn character_wait() -> bool {
 /// once a frame is held 20 s ([`held_limit`]), under the title's 30 s watchdog.
 fn wait_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
 }
 
 /// Skinned pipelines seen ([`character_wait`]).
@@ -693,7 +693,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// The pipelines a frame's draws were dropped for, logged when the next
-/// frame drops one (at most 4 lines a second, `nvrt_PIPELINE_DROP_LOG=0`:
+/// frame drops one (at most 4 lines a second, `NVRT_PIPELINE_DROP_LOG=0`:
 /// none). A scene can drop hundreds of draws a frame for many frames in a
 /// row; these say which pipelines they waited on.
 #[derive(Default)]
@@ -709,7 +709,7 @@ struct Dropped {
 
 fn dropped(p: &Arc<Pending>, frame: u64) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_DROP_LOG").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_DROP_LOG").is_none_or(|v| v != "0")) {
         return;
     }
     static DROPPED: Mutex<Option<Dropped>> = Mutex::new(None);
@@ -761,12 +761,12 @@ fn dropped(p: &Arc<Pending>, frame: u64) {
 /// before stayed blended over the whole picture for minutes (run 195).
 /// A wait of seconds once (the pipeline library has it on the next run)
 /// against a picture wrong until the scene ends.
-/// On by default; `nvrt_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
+/// On by default; `NVRT_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
 /// before.
 fn compute_waits_most() -> Duration {
     static MOST: OnceLock<Duration> = OnceLock::new();
     *MOST.get_or_init(|| {
-        let ms = std::env::var("nvrt_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+        let ms = std::env::var("NVRT_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
         Duration::from_millis(ms)
     })
 }
@@ -785,7 +785,7 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 
 /// Whether a dispatch of `frame` may still wait for its compute pipeline
 /// until it is made: after completed waits reach [`compute_waits_most`]
-/// (`nvrt_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
+/// (`NVRT_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
 /// budget. An inline call can still run over the remaining time. On a first
 /// run, with nothing in the pipeline library,
 /// one frame of the prologue met dozens of compute programs and made them
@@ -809,7 +809,7 @@ fn compute_spent(frame: u64, took: Duration) {
 
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -822,11 +822,11 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// `nvrt_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
+/// `NVRT_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
 /// when the title creates them, as before.
 fn prefetch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
 /// The early list's pipelines by key, made ready from the book of known
@@ -878,7 +878,7 @@ fn prefetch() {
                 described,
                 started,
                 ms = began.elapsed().as_millis() as u64,
-                "the early list's pipelines started from the book (nvrt_PIPELINE_PREFETCH=0: not)"
+                "the early list's pipelines started from the book (NVRT_PIPELINE_PREFETCH=0: not)"
             );
         });
     });
@@ -910,10 +910,10 @@ fn early_start(p: &Arc<Pending>) {
 /// frame with nothing counted yet and waited the whole half second, 2.5 s
 /// of waiting in every frame in which pipelines were being made (runs
 /// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `nvrt_PIPELINE_WAIT_SHARED=0` counts as before.
+/// On by default; `NVRT_PIPELINE_WAIT_SHARED=0` counts as before.
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
 /// Workers raised to the title's priority for a waiting draw, since the start.
@@ -921,22 +921,22 @@ static BOOSTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the worker making a pipeline a draw waits for runs at the title's
 /// own priority while the draw waits. Workers run at the lowest priority
-/// (`nvrt_PIPELINE_LOWEST`), below every title thread: at world entry the
+/// (`NVRT_PIPELINE_LOWEST`), below every title thread: at world entry the
 /// title keeps every core busy, and a recording thread waiting for a
-/// pipeline (up to `nvrt_PIPELINE_WAIT_MS` of its frame) can stall behind
+/// pipeline (up to `NVRT_PIPELINE_WAIT_MS` of its frame) can stall behind
 /// a starved worker for what a library load does in milliseconds. The waiting
 /// thread does nothing meanwhile, so the worker takes its share; the priority
 /// goes back when the wait ends, or at the worker's next pipeline. On by
-/// default; `nvrt_PIPELINE_BOOST=0`: as before.
+/// default; `NVRT_PIPELINE_BOOST=0`: as before.
 fn boosting() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_BOOST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_BOOST").is_none_or(|v| v != "0"))
 }
 
 /// A worker's own priority between boosts.
 fn base_priority(screens_only: bool) -> i32 {
     use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-    let lowest = !screens_only && std::env::var_os("nvrt_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+    let lowest = !screens_only && std::env::var_os("NVRT_PIPELINE_LOWEST").is_none_or(|v| v != "0");
     if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
 }
 
@@ -1036,10 +1036,10 @@ fn held_room() -> Option<Duration> {
 /// took the frame's whole 500 ms before its draws were dropped: 2 to 3 fps.
 /// Its draws are dropped from the first frame on, as they were after the
 /// wait. Passes over the screen keep waiting.
-/// `nvrt_PIPELINE_WAIT_FREE=1`: on. Off by default.
+/// `NVRT_PIPELINE_WAIT_FREE=1`: on. Off by default.
 fn wait_free_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_WAIT_FREE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_WAIT_FREE").is_some_and(|v| v == "1"))
 }
 
 /// Whether a pass over the screen whose wait ran out once is not waited for
@@ -1207,7 +1207,7 @@ const MAKING: u8 = 3;
 /// through the whole of the title's loading, 97 pipelines made in 20 s, and
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
-/// `nvrt_PIPELINE_SLOW=0`: in the order the title creates them, as before.
+/// `NVRT_PIPELINE_SLOW=0`: in the order the title creates them, as before.
 ///
 /// Not while a warm library serves the run ([`serving`]): the slow list only
 /// grows (a pipeline once slow to make stays on it), and from a library the
@@ -1216,12 +1216,12 @@ const MAKING: u8 = 3;
 /// pipelines spill into world entry, where draws wait up to 500 ms for them.
 /// The limit still holds for cold starts (no library or rejected library),
 /// until the library is open, and while the run makes many pipelines afresh.
-/// `nvrt_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
+/// `NVRT_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
 fn slow_limit() -> usize {
     static COLD: OnceLock<usize> = OnceLock::new();
     let cold = *COLD.get_or_init(|| (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1));
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var_os("nvrt_PIPELINE_SLOW") {
+    let asked = *ASKED.get_or_init(|| match std::env::var_os("NVRT_PIPELINE_SLOW") {
         Some(v) if v == "0" => Some(false),
         Some(v) if v == "1" => Some(true),
         _ => None,
@@ -1248,7 +1248,7 @@ fn slow_limit_for(asked: Option<bool>, warm: bool, cold: usize) -> usize {
     }
 }
 
-/// `nvrt_PIPELINE_KEEP_FREE=n`: early and slow pipelines, which no draw
+/// `NVRT_PIPELINE_KEEP_FREE=n`: early and slow pipelines, which no draw
 /// has asked for, take at most all workers but `n`, so a pipeline a draw asks
 /// for finds a free worker. On a cold driver cache early ones held every
 /// worker in the minute before the world, 6 s each, and the ones the world
@@ -1257,7 +1257,7 @@ fn slow_limit_for(asked: Option<bool>, warm: bool, cold: usize) -> usize {
 fn keep_free() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        let n = std::env::var("nvrt_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let n = std::env::var("NVRT_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         n.min(GENERAL_WORKERS.load(Ordering::Relaxed).saturating_sub(1))
     })
 }
@@ -1267,7 +1267,7 @@ fn keep_free() -> usize {
 const QUIET: Duration = Duration::from_secs(2);
 
 /// [`slow_limit`] while the title queues nothing else
-/// (`nvrt_PIPELINE_SLOW_QUIET`). `=all`: every worker; `=3/4`: three
+/// (`NVRT_PIPELINE_SLOW_QUIET`). `=all`: every worker; `=3/4`: three
 /// quarters of them; unset or `=0`: a quarter at all times, as before. Once
 /// the early list runs out, a quarter of the workers can sit on hundreds of
 /// slow ones while the rest idle, and a drive later asks for them all at once.
@@ -1275,7 +1275,7 @@ fn quiet_slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
-        quiet_limit(std::env::var("nvrt_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
+        quiet_limit(std::env::var("NVRT_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
     })
 }
 
@@ -1287,13 +1287,13 @@ fn quiet_limit(asked: Option<&str>, workers: usize, slow: usize) -> usize {
     }
 }
 
-/// `nvrt_PIPELINE_SLOW_FIRST=1`: the slow list's longest first (by the
+/// `NVRT_PIPELINE_SLOW_FIRST=1`: the slow list's longest first (by the
 /// longest each took before), and those of [`LONG_MS`] or more made at
 /// normal priority, so one that takes minutes to translate is not started
 /// last. Off by default: in the order queued.
 fn longest_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_SLOW_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_SLOW_FIRST").is_some_and(|v| v == "1"))
 }
 
 const LONG_MS: u64 = 10_000;
@@ -1469,7 +1469,7 @@ impl Queue {
 /// ahead of the graphics requests, the one the slow list says is made
 /// soonest first (in the order asked among equals). The long ray-tracing
 /// resolves ([`long_compute`]) keep their place in the order asked. With
-/// `nvrt_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
+/// `NVRT_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
 /// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
 /// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
 /// stayed black. Off by default.
@@ -1495,7 +1495,7 @@ fn compute_ahead(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) ->
     list.remove(at)
 }
 
-/// `nvrt_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// `NVRT_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
 /// one a draw of this frame or the one before asked for, else the oldest.
 /// In the order asked alone, a cold library had the world's requests waiting
 /// 10 to 175 s behind requests of scenes the title had already left, and the
@@ -1503,7 +1503,7 @@ fn compute_ahead(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) ->
 /// order asked, as before.
 fn now_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
 }
 
 fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
@@ -1518,14 +1518,14 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
     }
 }
 
-/// `nvrt_PIPELINE_HITS_FIRST=1`: the slow list is taken shortest first
+/// `NVRT_PIPELINE_HITS_FIRST=1`: the slow list is taken shortest first
 /// (by the longest each took before). A cold run puts on it library loads of
 /// 0.2-0.7 s beside driver compiles of 4-13 s; taken in the order queued, the
 /// loads waited 12-21 s behind the compiles while the game clock stood still.
 /// Off by default: in the order queued.
 fn hits_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_HITS_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_HITS_FIRST").is_some_and(|v| v == "1"))
 }
 
 /// The unclaimed entry of `list` that took least by `ms` (the first among
@@ -1536,7 +1536,7 @@ fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Opti
     list.remove(at)
 }
 
-/// `nvrt_PIPELINE_MOST_DROPPED=1`: of the requested pipelines, the one
+/// `NVRT_PIPELINE_MOST_DROPPED=1`: of the requested pipelines, the one
 /// most draws were dropped for so far is made first (in the order asked
 /// among equals). In the order asked, on a cold library the world's depth
 /// prepass and G-buffer pipelines were asked with some 600 others ahead,
@@ -1546,7 +1546,7 @@ fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Opti
 fn most_dropped_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("nvrt_PIPELINE_MOST_DROPPED").is_some_and(|v| v == "1")
+        std::env::var_os("NVRT_PIPELINE_MOST_DROPPED").is_some_and(|v| v == "1")
     })
 }
 
@@ -1556,7 +1556,7 @@ fn most_dropped(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
     list.remove(at)
 }
 
-/// `nvrt_PIPELINE_QUICK_FIRST=1`: when the next requested pipeline is a
+/// `NVRT_PIPELINE_QUICK_FIRST=1`: when the next requested pipeline is a
 /// compute one, the requested compute one the slow list says is made soonest
 /// goes instead (one not on it first; in the order asked among equals). In a
 /// cold run draws asked for 323 compute pipelines: 107 of them took the
@@ -1566,7 +1566,7 @@ fn most_dropped(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
 /// order. Off: in the order asked, as before.
 fn quick_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_QUICK_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_QUICK_FIRST").is_some_and(|v| v == "1"))
 }
 
 /// For [`quick_first`]: `p`, taken from `list`, or a quicker compute one
@@ -1635,7 +1635,7 @@ const SCREEN_WORKERS: usize = 2;
 static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static GENERAL_BUSY: AtomicUsize = AtomicUsize::new(0);
 
-/// `nvrt_PIPELINE_ASKED_WORKERS=n` (0 to 8, default 0): n workers more
+/// `NVRT_PIPELINE_ASKED_WORKERS=n` (0 to 8, default 0): n workers more
 /// that make only what a draw is waiting on (passes over the screen first,
 /// then the rest asked for), never the early or slow lists. A pass over the
 /// screen had waited 184.6 s behind 2,111 slow-list jobs that held every
@@ -1643,7 +1643,7 @@ static GENERAL_BUSY: AtomicUsize = AtomicUsize::new(0);
 fn asked_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("nvrt_PIPELINE_ASKED_WORKERS")
+        std::env::var("NVRT_PIPELINE_ASKED_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0)
@@ -1668,7 +1668,7 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: `asked` (`nvrt_PIPELINE_WORKERS`, 1 to
+/// How many workers make pipelines: `asked` (`NVRT_PIPELINE_WORKERS`, 1 to
 /// 64), else three quarters of the logical processors, 2 to 24. They run below
 /// the title's own threads, and a cold cache queues hundreds at once. The
 /// driver compiles each pipeline on one thread, so after a translator change
@@ -1693,7 +1693,7 @@ fn workers() -> bool {
         let mut running = false;
         crate::indirect::early();
         let workers = worker_count_for(
-            std::env::var("nvrt_PIPELINE_WORKERS")
+            std::env::var("NVRT_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
@@ -1718,7 +1718,7 @@ fn workers() -> bool {
                     };
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
-                    // (`nvrt_PIPELINE_LOWEST=0`: level with it, as before),
+                    // (`NVRT_PIPELINE_LOWEST=0`: level with it, as before),
                     // except while a draw waits ([`boost`]).
                     if !screens_only {
                         crate::cores::keep_off_the_frames_cores("nvrt-pipelines");
@@ -1867,13 +1867,13 @@ mod tests {
     }
 
     /// The slow limit is lifted once a warm library serves the run, unless
-    /// forced on (`nvrt_PIPELINE_SLOW=1`).
+    /// forced on (`NVRT_PIPELINE_SLOW=1`).
     #[test]
     fn the_slow_limit_is_lifted_with_a_warm_library() {
         assert_eq!(slow_limit_for(None, false, 3), 3, "cold: a quarter of the workers");
         assert_eq!(slow_limit_for(None, true, 3), usize::MAX, "warm: no limit");
-        assert_eq!(slow_limit_for(Some(true), true, 3), 3, "nvrt_PIPELINE_SLOW=1: as before");
-        assert_eq!(slow_limit_for(Some(false), false, 3), usize::MAX, "nvrt_PIPELINE_SLOW=0: none");
+        assert_eq!(slow_limit_for(Some(true), true, 3), 3, "NVRT_PIPELINE_SLOW=1: as before");
+        assert_eq!(slow_limit_for(Some(false), false, 3), usize::MAX, "NVRT_PIPELINE_SLOW=0: none");
         let new = || Arc::new(Pending::new(Vec::new(), None));
         let (a, b) = (new(), new());
         let mut queue = Queue::new();
@@ -2338,7 +2338,7 @@ mod tests {
         let r = ready(&p);
         if compute_waits() {
             // A compute pipeline is made on the asking thread (#243,
-            // `nvrt_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
+            // `NVRT_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
             // for the next launch.
             assert!(p.made.get().is_some());
             return;

@@ -1,5 +1,5 @@
 ﻿//! Every pipeline the title has ever created, kept on disk
-//! (`nvrt_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
+//! (`NVRT_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
 //! (`Nova warm`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
@@ -37,10 +37,10 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `nvrt_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// `NVRT_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
 /// The bytes a pipeline still owes to the shader and pipeline files.
@@ -913,7 +913,7 @@ mod tests {
     // --- Book::flush recovery ---
     //
     // These construct a `Book` directly, never through the process-wide
-    // `book()`/`BOOK` singleton (which depends on `nvrt_PIPELINE_BOOK`
+    // `book()`/`BOOK` singleton (which depends on `NVRT_PIPELINE_BOOK`
     // and a configured library folder, and can only ever be initialised
     // once per process). `Pending` entries below hold synthetic byte
     // patterns, not real shader containers or graphics state: the bug and

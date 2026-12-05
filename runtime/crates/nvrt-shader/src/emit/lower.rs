@@ -7738,7 +7738,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the dwords of one console load are read by one call for up
-    /// to four of them (`bitcode::opt::WIDE` of `nvrt_SHADER_OPT`), not
+    /// to four of them (`bitcode::opt::WIDE` of `NVRT_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
         super::shader_opt() & super::bitcode::opt::WIDE != 0

@@ -2371,7 +2371,7 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
-    /// With `nvrt_GPU_TIMING`: a GPU timestamp before each noted command
+    /// With `NVRT_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
@@ -3283,21 +3283,21 @@ fn close_lean() -> u8 {
 
 /// Whether each list of a submission runs and is timed on its own, slow
 /// ones logged with their commands and every command's time summed by
-/// pipeline (`nvrt_GPU_TIMING`, diagnostics builds).
+/// pipeline (`NVRT_GPU_TIMING`, diagnostics builds).
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("nvrt_GPU_TIMING"))
+    *ON.get_or_init(|| crate::switch::on("NVRT_GPU_TIMING"))
 }
 
 /// Whether every noted command is timed on the card with the submissions
 /// left as they are, summed by pipeline for the five-second report
-/// (`nvrt_GPU_TIMES`, diagnostics builds). `nvrt_GPU_TIMING` reads
+/// (`NVRT_GPU_TIMES`, diagnostics builds). `NVRT_GPU_TIMING` reads
 /// about ten times the real frame, as the card stands between its lists.
 #[cfg(feature = "diagnostics")]
 fn gpu_times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("nvrt_GPU_TIMES"))
+    *ON.get_or_init(|| crate::switch::on("NVRT_GPU_TIMES"))
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -4462,7 +4462,7 @@ impl CardPlan {
         }
     }
 
-    /// Verification mode (`nvrt_GPU_RO_CHECK=1`): warns if any compared
+    /// Verification mode (`NVRT_GPU_RO_CHECK=1`): warns if any compared
     /// 64 KiB piece that changed on the card overlaps a GPU-read-only region.
     fn check_gpu_ro(&self, differs: &[u32]) {
         if !crate::shadow::gpu_ro_check() {
@@ -4486,7 +4486,7 @@ impl CardPlan {
                             piece = format_args!("{at:#x}..{:#x}", at + len),
                             declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
                             shadow = format_args!("{base:#x}+{shadow_len:#x}"),
-                            "nvrt_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
+                            "NVRT_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
                         );
                     }
                 }
@@ -4762,7 +4762,7 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
-        if std::env::var_os("nvrt_GPU_TIMING").is_some() {
+        if std::env::var_os("NVRT_GPU_TIMING").is_some() {
             return 0;
         }
         match std::env::var("NVRT_LATE_WAIT").as_deref() {
@@ -10596,7 +10596,7 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`nvrt_GPU_TIMING`).
+        // Diagnostics: each list on its own, timed (`NVRT_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
             firsts
@@ -11127,7 +11127,7 @@ impl HostList {
     }
 
     /// Every noted command's time on the card to the sums by pipeline, once
-    /// the list's last submission ran (`nvrt_GPU_TIMES`). Of a list sent
+    /// the list's last submission ran (`NVRT_GPU_TIMES`). Of a list sent
     /// twice since its reset only the last run counts, and a list closed
     /// and never sent counts nothing: its first and last stamps are zeroed
     /// once read.
@@ -16202,7 +16202,7 @@ impl Meter {
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (NVRT_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (NVRT_WC_NO_BACK); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (nvrt_GPU_RO_SKIP)",
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (NVRT_GPU_RO_SKIP)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -16232,12 +16232,12 @@ impl Meter {
             if cpu_bytes + card_bytes > 0.0 {
                 tracing::info!(
                     "texture detiling per frame: on the PC {:.2} ms for {:.1} MB ({cpu_textures:.1} textures); on the card \
-                     (nvrt_GPU_DETILE={}) {card_textures:.1} textures in {card_dispatches:.0} dispatches, the PC copying \
+                     (NVRT_GPU_DETILE={}) {card_textures:.1} textures in {card_dispatches:.0} dispatches, the PC copying \
                      {:.1} MB as laid out in {:.2} ms, {card_made:.1} stagings made for the card, {card_refused:.1} refused; \
                      MB by swizzle mode: {}",
                     cpu_us / 1e3,
                     cpu_bytes / 1e6,
-                    std::env::var("nvrt_GPU_DETILE").unwrap_or_else(|_| "0".into()),
+                    std::env::var("NVRT_GPU_DETILE").unwrap_or_else(|_| "0".into()),
                     card_bytes / 1e6,
                     card_us / 1e3,
                     modes.join(", ")

@@ -154,7 +154,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `nvrt_SHADER_LOOP_LIMIT` (decimal or
+/// With the `diagnostics` feature, `NVRT_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
@@ -164,7 +164,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("nvrt_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(std::env::var("NVRT_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -435,7 +435,7 @@ pub fn bvh_miss() -> bool {
 /// by `build.rs`; its tests' own among them). For whoever keys a cache on a
 /// translation, to notice a switch that is not in the key yet.
 pub fn switches() -> impl Iterator<Item = &'static str> {
-    env!("nvrt_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
+    env!("NVRT_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
 }
 
 /// Pure decision for [`bvh_no_hit`], for testing.
@@ -450,7 +450,7 @@ pub(crate) fn bvh_no_hit_for(
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
-/// `nvrt_SHADER_OPT`:
+/// `NVRT_SHADER_OPT`:
 /// - unset: every pass except `WIDE` (`447`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -471,7 +471,7 @@ pub fn shader_opt() -> u32 {
         return passes & bitcode::opt::ALL;
     }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("nvrt_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("NVRT_SHADER_OPT").ok().as_deref()))
 }
 
 #[cfg(test)]
@@ -548,7 +548,7 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// Every `NVRT_*` switch the translator's sources name (`build.rs`,
 /// comma-separated): for a cache's check that each one that changes a
 /// translation is in its key (`nvrt-gpu`'s shader cache).
-pub const SWITCHES: &str = env!("nvrt_SHADER_SWITCHES");
+pub const SWITCHES: &str = env!("NVRT_SHADER_SWITCHES");
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
@@ -558,7 +558,7 @@ pub const SWITCHES: &str = env!("nvrt_SHADER_SWITCHES");
 /// translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(env!("nvrt_SHADER_SOURCE_HASH").as_bytes());
+    out.extend_from_slice(env!("NVRT_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
@@ -579,7 +579,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
-/// `nvrt_SHADER_OPT`'s value; every pass when it is unset or
+/// `NVRT_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -591,7 +591,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
-/// `nvrt_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `NVRT_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -3956,10 +3956,10 @@ mod tests {
 
     /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
     /// the console's range-checked load reads, a call a dword or
-    /// (`nvrt_SHADER_OPT` with 64) a call for every four: also where a
+    /// (`NVRT_SHADER_OPT` with 64) a call for every four: also where a
     /// call's four dwords lie across the view's end (the dwords out of it
     /// are 0, the others are read). On the software adapter only: run the
-    /// test once plain and once with `nvrt_SHADER_OPT=127`.
+    /// test once plain and once with `NVRT_SHADER_OPT=127`.
     #[test]
     #[cfg(windows)]
     fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {

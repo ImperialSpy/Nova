@@ -98,13 +98,13 @@ struct Totals {
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
-    // `nvrt_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
-    // digits a run's log names a shader by); `nvrt_SHADER_SAVE=<folder>`: each one's
+    // `NVRT_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
+    // digits a run's log names a shader by); `NVRT_SHADER_SAVE=<folder>`: each one's
     // bytes written there as `<hash>.bin`.
-    let only: Option<Vec<String>> = std::env::var("nvrt_SHADER_ONLY")
+    let only: Option<Vec<String>> = std::env::var("NVRT_SHADER_ONLY")
         .ok()
         .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
-    let save = std::env::var_os("nvrt_SHADER_SAVE").map(PathBuf::from);
+    let save = std::env::var_os("NVRT_SHADER_SAVE").map(PathBuf::from);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()

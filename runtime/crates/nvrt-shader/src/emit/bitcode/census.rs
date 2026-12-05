@@ -1,7 +1,7 @@
 ﻿//! Counts of a module's instructions by kind (a diagnostic): what a
 //! translated program costs before the driver's compiler sees it.
 //!
-//! `nvrt_SHADER_CENSUS` (any value) turns the counting on; the counts of
+//! `NVRT_SHADER_CENSUS` (any value) turns the counting on; the counts of
 //! the module a thread wrote last are read with [`take`]. The `translate`
 //! command writes them as a table (see `apps/Nova/src/translate.rs`).
 
@@ -68,7 +68,7 @@ thread_local! {
 }
 
 /// Tests only: runs `f` with this thread counting the modules it writes
-/// (see [`take`]), as `nvrt_SHADER_CENSUS` does for the whole process.
+/// (see [`take`]), as `NVRT_SHADER_CENSUS` does for the whole process.
 #[cfg(test)]
 pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
     let old = COUNTING.replace(true);
@@ -77,14 +77,14 @@ pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Whether modules are counted (`nvrt_SHADER_CENSUS` set).
+/// Whether modules are counted (`NVRT_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
     #[cfg(test)]
     if COUNTING.get() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_SHADER_CENSUS").is_some())
+    *ON.get_or_init(|| std::env::var_os("NVRT_SHADER_CENSUS").is_some())
 }
 
 /// The counts of the module whose bitcode the container `dxil` holds, if

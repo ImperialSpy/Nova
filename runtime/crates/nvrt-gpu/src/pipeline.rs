@@ -173,9 +173,9 @@ impl Shader {
                 let began = std::time::Instant::now();
                 let done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
-                // `nvrt_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                // `NVRT_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("nvrt_SHADER_SAVE") {
+                if let Some(dir) = std::env::var_os("NVRT_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);

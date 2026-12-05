@@ -3518,7 +3518,7 @@ mod host {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         static API: std::sync::OnceLock<Option<(GetState, SetState)>> = std::sync::OnceLock::new();
         *API.get_or_init(|| {
-            if !std::env::var_os("nvrt_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
+            if !std::env::var_os("NVRT_GAMEPAD_SHIM").is_some_and(|v| v == "1") {
                 return None;
             }
             // Load only the installed GameInput DLL. Keep it loaded for the
@@ -3663,10 +3663,10 @@ mod host {
             let through_shim = gameinput_shim()
                 .is_some_and(|(get, _)| unsafe { get(slot as u32, &mut state) } == 0);
             self.shim_slots[slot] = through_shim;
-            // `nvrt_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
+            // `NVRT_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
             // that does not work can be told apart from a pad that is not there. GameInput's own
             // XInput says 1167 for every slot when the system one does not see the pad at all.
-            if std::env::var_os("nvrt_GAMEPAD_LOG").is_some_and(|v| v == "1") {
+            if std::env::var_os("NVRT_GAMEPAD_LOG").is_some_and(|v| v == "1") {
                 use std::sync::atomic::{AtomicU8, Ordering};
                 static SAID: AtomicU8 = AtomicU8::new(0);
                 if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
@@ -3679,14 +3679,14 @@ mod host {
                             buttons = format_args!("{:#x}", state.Gamepad.wButtons),
                             left_x = state.Gamepad.sThumbLX,
                             right_x = state.Gamepad.sThumbRX,
-                            "nvrt_GAMEPAD_LOG: a pad answered this slot"
+                            "NVRT_GAMEPAD_LOG: a pad answered this slot"
                         );
                     } else {
                         tracing::info!(
                             slot,
                             system = system,
                             gameinput = "no pad in this slot either",
-                            "nvrt_GAMEPAD_LOG: no pad answered this slot"
+                            "NVRT_GAMEPAD_LOG: no pad answered this slot"
                         );
                     }
                 }

@@ -40,7 +40,7 @@
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
 //!
-//! Which passes run is `emit::shader_opt()` (`nvrt_SHADER_OPT`), part of
+//! Which passes run is `emit::shader_opt()` (`NVRT_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
@@ -83,7 +83,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`nvrt_SHADER_OPT=511` asks
+/// which no card has shown a gain for yet (`NVRT_SHADER_OPT=511` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 

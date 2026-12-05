@@ -23,7 +23,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".Nova-root",
+    ".nova-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",

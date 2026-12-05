@@ -4,7 +4,7 @@
 //! features its shaders ask for that the device lacks), and at exit one line
 //! with the count by reason.
 //!
-//! `nvrt_SHADER_CAPS=1` (off by default): a refusal whose shaders ask for
+//! `NVRT_SHADER_CAPS=1` (off by default): a refusal whose shaders ask for
 //! nothing the device lacks is made once more, straight from the driver
 //! without the pipeline library, and the result logged.
 
@@ -206,10 +206,10 @@ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     }))
 }
 
-/// `nvrt_SHADER_CAPS=1`.
+/// `NVRT_SHADER_CAPS=1`.
 fn retry_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("nvrt_SHADER_CAPS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("NVRT_SHADER_CAPS").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
@@ -279,7 +279,7 @@ pub(crate) fn failed(
     false
 }
 
-/// The result of a `nvrt_SHADER_CAPS` retry.
+/// The result of a `NVRT_SHADER_CAPS` retry.
 fn retried(shaders: &[std::sync::Arc<Shader>], made: &windows::core::Result<ID3D12PipelineState>) {
     seen(|s| {
         s.retried += 1;
@@ -306,7 +306,7 @@ fn retry_if(
     made.ok()
 }
 
-/// Under `nvrt_SHADER_CAPS=1`, a refused pipeline whose shaders ask for
+/// Under `NVRT_SHADER_CAPS=1`, a refused pipeline whose shaders ask for
 /// nothing the device lacks, made once more by `create` (straight from the driver).
 pub(crate) fn retry(
     shaders: &[std::sync::Arc<Shader>],

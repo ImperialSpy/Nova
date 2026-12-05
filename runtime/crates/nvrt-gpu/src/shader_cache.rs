@@ -27,7 +27,7 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
-/// `nvrt_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
+/// `NVRT_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
 /// on a thread of their own (a folder kept every translation each translator
 /// change made: 77,082 entries, 2.7 GB).
 pub fn use_shader_cache(dir: PathBuf) {
@@ -35,7 +35,7 @@ pub fn use_shader_cache(dir: PathBuf) {
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
-            let days = std::env::var("nvrt_SHADER_CACHE_DAYS").ok().and_then(|v| v.parse::<u64>().ok());
+            let days = std::env::var("NVRT_SHADER_CACHE_DAYS").ok().and_then(|v| v.parse::<u64>().ok());
             if let Some(days) = days.filter(|&d| d > 0) {
                 let cache = cache.clone();
                 let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
@@ -135,7 +135,7 @@ fn build() -> [u8; 32] {
         if limit != nvrt_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
                 limit,
-                "nvrt_SHADER_LOOP_LIMIT: translated loops stop sooner"
+                "NVRT_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
         let mut bytes = env!("NVRT_TRANSLATOR").as_bytes().to_vec();
@@ -1046,10 +1046,10 @@ mod tests {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
         // `NVRT_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
         const ELSEWHERE: &[&str] = &[
-            "nvrt_SHADER_LOOP_LIMIT",
+            "NVRT_SHADER_LOOP_LIMIT",
             "NVRT_GROUP_SYNC",
             "NVRT_EARLY_DEPTH",
-            "nvrt_SHADER_OPT",
+            "NVRT_SHADER_OPT",
             "NVRT_BVH_NO_HIT",
             "NVRT_BVH_BUILDER",
             "NVRT_RDNA_FLOAT",
@@ -1072,7 +1072,7 @@ mod tests {
             "NVRT_FOLD_DUMP",
             "NVRT_DESC_WHY",
             "NVRT_EMIT_DUMP",
-            "nvrt_SHADER_CENSUS",
+            "NVRT_SHADER_CENSUS",
             "NVRT_ADAPTER",
             "NVRT_WARP",
             "NVRT_D3D12_DEBUG",
@@ -1083,8 +1083,8 @@ mod tests {
             "NVRT_PROBE",
             "NVRT_REF_VS",
             "NVRT_REF_PS",
-            "nvrt_SHADER_SOURCE_HASH",
-            "nvrt_SHADER_SWITCHES",
+            "NVRT_SHADER_SOURCE_HASH",
+            "NVRT_SHADER_SWITCHES",
             "NVRT_REQUIRE_HW_GPU",
         ];
         let read: Vec<&str> = nvrt_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();

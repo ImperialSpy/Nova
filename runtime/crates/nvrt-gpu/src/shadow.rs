@@ -4261,22 +4261,22 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
 }
 
 /// Whether shader UAV write declarations exclude GPU-read-only sub-ranges
-/// (`nvrt_GPU_RO_SKIP=0` disables it; `nvrt_GPU_RO_CHECK=1` also leaves
+/// (`NVRT_GPU_RO_SKIP=0` disables it; `NVRT_GPU_RO_CHECK=1` also leaves
 /// full ranges declared so the compare pass can verify zero GPU writes hit
 /// them). On by default.
 pub(crate) fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !gpu_ro_check() && std::env::var_os("nvrt_GPU_RO_SKIP").is_none_or(|v| v != "0")
+        !gpu_ro_check() && std::env::var_os("NVRT_GPU_RO_SKIP").is_none_or(|v| v != "0")
     })
 }
 
-/// Verification mode (`nvrt_GPU_RO_CHECK=1`, off by default): keeps full
+/// Verification mode (`NVRT_GPU_RO_CHECK=1`, off by default): keeps full
 /// UAV ranges declared and warns if any GPU compare pass ever sees a changed
 /// 64 KiB piece inside a GPU-read-only region.
 pub(crate) fn gpu_ro_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("nvrt_GPU_RO_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NVRT_GPU_RO_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// Bytes of shader UAV write declarations clipped away as GPU-read-only since
@@ -4319,7 +4319,7 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     tracing::info!(
         start = format_args!("{start:#x}"),
         len = format_args!("{len:#x}"),
-        "GPU-read-only title memory noted (nvrt_GPU_RO_SKIP={})",
+        "GPU-read-only title memory noted (NVRT_GPU_RO_SKIP={})",
         u8::from(gpu_ro_skip())
     );
 }
@@ -6119,7 +6119,7 @@ impl Shadow {
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
     /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
     /// sub-ranges whose title page protection forbids GPU writes
-    /// ([`title_memory_gpu_readonly`]) when `nvrt_GPU_RO_SKIP` is enabled.
+    /// ([`title_memory_gpu_readonly`]) when `NVRT_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
@@ -6183,7 +6183,7 @@ impl Shadow {
                         declared = format_args!("{address:#x}..{:#x}", address + len),
                         clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
                         kept = kept_desc.join(", "),
-                        "shader UAV write clipped GPU-read-only prefix/sub-range (nvrt_GPU_RO_SKIP=0 disables)"
+                        "shader UAV write clipped GPU-read-only prefix/sub-range (NVRT_GPU_RO_SKIP=0 disables)"
                     );
                 }
             }
@@ -6351,7 +6351,7 @@ impl Shadow {
         self.copy_back_with(address, len, None)
     }
 
-    /// Verification mode (`nvrt_GPU_RO_CHECK=1`): warns if any GPU-to-title
+    /// Verification mode (`NVRT_GPU_RO_CHECK=1`): warns if any GPU-to-title
     /// copy-back/merge writes changed bytes inside a GPU-read-only region.
     /// Covers card and non-card copies, compared and uncompared ranges, and
     /// both relay and synchronous paths.
@@ -6371,7 +6371,7 @@ impl Shadow {
                     range = format_args!("{at:#x}..{:#x}", at + len),
                     shadow = format_args!("{:#x}+{:#x}", self.start, self.len),
                     card = self.card.is_some(),
-                    "nvrt_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
+                    "NVRT_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
                 );
             }
         }
