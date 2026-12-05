@@ -4,7 +4,8 @@
 //! Instead of loading the Xbox software BVH compute builder DLL and dispatching
 //! its ~52 spilled compute shaders, this module intercepts all 12 C++ exports
 //! of `XboxBvhBuilder` and forwards BLAS/TLAS prebuild, build, rehydrate, and
-//! copy operations directly to `nvrt_gpu::hwrt` (native host DXR 1.1).
+//! copy operations directly to `nvrt_gpu::hwrt` or `nova_host::hwrt` (native
+//! host DXR 1.1).
 //!
 //! Ported from Leslie-d-a/Nova-HWRT 61e389e0; original by
 //! dakisback2/Nova-Linux ecc49d5b (GPL-3.0).
@@ -54,7 +55,11 @@ extern "system" fn get_prebuild_info(
     stream_desc: *const u8,
     out: *mut XboxPrebuildInfo,
 ) {
-    nvrt_gpu::hwrt::prebuild_info(inputs, stream_desc, out);
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::prebuild_info(inputs.cast(), stream_desc, out.cast());
+    } else {
+        nvrt_gpu::hwrt::prebuild_info(inputs, stream_desc, out);
+    }
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure(...)`.
@@ -65,7 +70,11 @@ extern "system" fn build_single(
     num_postbuild: u32,
     postbuild: *const XboxPostbuildDesc,
 ) {
-    nvrt_gpu::hwrt::build_single(list, desc, num_postbuild, postbuild);
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::build_single(list.cast(), desc.cast(), num_postbuild, postbuild.cast());
+    } else {
+        nvrt_gpu::hwrt::build_single(list, desc, num_postbuild, postbuild);
+    }
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(...)`.
@@ -75,7 +84,11 @@ extern "system" fn build_batched2(
     num_descs: u32,
     descs: *const XboxBatchedBuildDesc2,
 ) {
-    nvrt_gpu::hwrt::build_batched2(list, num_descs, descs);
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::build_batched2(list.cast(), num_descs, descs.cast());
+    } else {
+        nvrt_gpu::hwrt::build_batched2(list, num_descs, descs);
+    }
 }
 
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure(...)`.
@@ -86,7 +99,11 @@ extern "system" fn copy_as(
     src_va: u64,
     mode: u32,
 ) {
-    nvrt_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::copy_as(list.cast(), dest_va, src_va, mode);
+    } else {
+        nvrt_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
+    }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(...)`.
@@ -97,7 +114,11 @@ extern "system" fn rehydrate_batched2(
     descs: *const XboxBuildDesc,
     src_vas: *const u64,
 ) -> HRESULT {
-    nvrt_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, src_vas)
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::rehydrate_batched2(list.cast(), num_descs, descs.cast(), src_vas)
+    } else {
+        nvrt_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, src_vas)
+    }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatchedX(...)`.
@@ -107,7 +128,11 @@ extern "system" fn rehydrate_batched(
     num_descs: u32,
     descs: *const XboxBuildDesc,
 ) -> HRESULT {
-    nvrt_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, std::ptr::null())
+    if super::d3d12x::nova_renderer() {
+        nova_host::hwrt::rehydrate_batched2(list.cast(), num_descs, descs.cast(), std::ptr::null())
+    } else {
+        nvrt_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, std::ptr::null())
+    }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX(...)`.

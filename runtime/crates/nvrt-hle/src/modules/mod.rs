@@ -89,9 +89,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // Hardware ray tracing (`NVRT_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
+    // Hardware ray tracing (`NVRT_HW_RT=1` / `NOVA_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
-    if nvrt_gpu::hwrt::requested() {
+    if nvrt_gpu::hwrt::requested() || nova_host::hwrt::requested() {
         all.push(xboxbvh::module());
     }
     all

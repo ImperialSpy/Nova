@@ -256,6 +256,8 @@ pub struct HostPipeline {
     /// Precomputed once at PSO creation (avoids per-draw `format!` / shader map lookups on the hot path).
     pub builder: bool,
     pub skipped: bool,
+    pub(crate) ray_queries: Option<nvrt_shader::emit::RayQueries>,
+    pub(crate) interface_composite: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -275,6 +277,9 @@ pub fn translated(s: &Shader) -> Option<&Translated> {
             match done {
                 Ok(Ok(host)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
+                    if s.stage == "compute" && crate::hwrt::requested() {
+                        crate::hwrt::note_program(bytes, &host.ray_queries);
+                    }
                     let used = used_of(bytes);
                     let tables = table_uses(&used);
                     Some(Box::new(Translated { host, used, tables, builder: builder_of(bytes) }) as Box<dyn std::any::Any + Send + Sync>)
@@ -790,7 +795,17 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
     };
     let builder = bound.iter().any(|s| translated(&s.shader).is_some_and(|t| t.builder));
     let skipped = crate::draw::is_skipped_shaders(&p.shaders);
-    Ok(HostPipeline { pso, root, compute, stages: bound, builder, skipped })
+    let ray_queries = if compute {
+        bound.first().and_then(|s| translated(&s.shader)).map(|t| t.host.ray_queries.clone())
+    } else {
+        None
+    };
+    let interface_composite = !compute
+        && bound.iter().any(|s| {
+            let h = blake3::hash(&s.shader.bytes).to_hex();
+            matches!(&h[..16], "0602c2384acbb3b2" | "a78d088fa55aa495")
+        });
+    Ok(HostPipeline { pso, root, compute, stages: bound, builder, skipped, ray_queries, interface_composite })
 }
 
 fn graphics(

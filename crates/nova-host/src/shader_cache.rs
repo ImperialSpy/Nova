@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use nvrt_shader::emit::{HostShader, StaticSampler, UserData};
+use nvrt_shader::emit::{HostShader, RayQueries, StaticSampler, UserData};
 use nvrt_shader::resource::RootIndexedView;
 use nvrt_shader::{HwStage, RootType};
 
@@ -76,6 +76,15 @@ fn fingerprint() -> &'static [u8] {
             }
             bytes.push(0);
         }
+        // Only mix HW RT switches when set so existing VSH1 shader caches stay valid with RT off.
+        for name in ["NVRT_HW_RT", "NVRT_HW_RT_LIFT"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         if nvrt_shader::emit::early_depth() {
             bytes.extend_from_slice(b"NVRT_EARLY_DEPTH=1\0");
         }
@@ -130,7 +139,7 @@ pub fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     Ok(s)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] =
     [HwStage::Ls, HwStage::Hs, HwStage::Es, HwStage::Gs, HwStage::Vs, HwStage::Ps, HwStage::Ms, HwStage::Cs];
 
@@ -212,6 +221,18 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    let q = &s.ray_queries;
+    word(&mut out, q.tlas_srvs.len() as u32);
+    for &(tlas, table, dword) in &q.tlas_srvs {
+        word(&mut out, u32::from(tlas));
+        word(&mut out, u32::from(table));
+        word(&mut out, dword);
+    }
+    word(&mut out, u32::from(q.found[0]) | (u32::from(q.found[1]) << 16));
+    word(&mut out, u32::from(q.lifted[0]) | (u32::from(q.lifted[1]) << 16));
+    let why = q.why.as_deref().unwrap_or("");
+    word(&mut out, why.len() as u32);
+    out.extend(why.as_bytes());
     out
 }
 
@@ -232,7 +253,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let magic = r.take(4)?;
+    let is_v1 = magic == b"VSH1";
+    if magic != MAGIC && (!is_v1 || crate::hwrt::requested()) {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
@@ -280,6 +303,33 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let ray_queries = if is_v1 {
+        RayQueries::default()
+    } else {
+        let n = r.word()? as usize;
+        let mut tlas_srvs = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        let found_w = r.word()?;
+        let lifted_w = r.word()?;
+        let why_bytes = r.list()?;
+        let why = if why_bytes.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(why_bytes).ok()?)
+        };
+        RayQueries {
+            tlas_srvs,
+            found: [found_w as u16, (found_w >> 16) as u16],
+            lifted: [lifted_w as u16, (lifted_w >> 16) as u16],
+            why,
+        }
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -290,8 +340,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
-        // Nova 5fabb46e's translator reports its hardware ray queries here (empty without `hw_rt`, which
-        // Nova does not turn on); not cached.
-        ray_queries: Default::default(),
+        ray_queries,
     })
 }
