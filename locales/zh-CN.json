@@ -837,6 +837,7 @@
     "preload.progress.step": "第 {0}／{1} 步：{2}",
     "preload.progress.step_time": "{0}（本步骤已用 {1}）",
     "preload.quit": "退出",
+    "preload.ready": "着色器已就绪，正在启动游戏",
     "preload.resume": "继续之前的预编译",
     "preload.resume_button": "继续",
     "preload.resume_files": "继续：此前剩余 {0} 个文件",

@@ -15,8 +15,8 @@
 //! compiles go on. The preload's lines, and what it logs, are also written to
 //! `<home>\logs\Nova-preload-<time>.log`, which a player can attach to a report.
 //!
-//! Drawn by hand with GDI in the project's colours, so it needs no manifest and no common
-//! controls.
+//! Drawn by hand, a wireframe brain in software and the text with GDI ([`window`]), so it needs
+//! no manifest and no common controls.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -457,365 +457,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     }
 }
 
-mod window {
-    use super::{CHOICE, ENDED, HOVER, LOAD, Ordering, PAUSED, control, lines, preload_gate, progress};
-    use crate::preload_gate::Control;
-    use std::time::Instant;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FillRect, FrameRect, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
-        SetTextColor,
-    };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetSystemMetrics, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage, RegisterClassExW,
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX,
-        WS_SYSMENU,
-    };
-
-    /// The client area at 96 dots an inch.
-    const SIZE: (i32, i32) = (600, 306);
-    const MARGIN: i32 = 26;
-    /// Play now and Quit, at 96 dots an inch: left, top, right, bottom.
-    const PLAY: [i32; 4] = [SIZE.0 - MARGIN - 160, 226, SIZE.0 - MARGIN, 262];
-    const QUIT: [i32; 4] = [SIZE.0 - MARGIN - 160 - 12 - 96, 226, SIZE.0 - MARGIN - 160 - 12, 262];
-    /// With the controls (`NVRT_PRELOAD_CONTROLS=1`) the window is this much taller: a line
-    /// with the load and a row of buttons above Play now and Quit.
-    const CONTROLS_HEIGHT: i32 = 52;
-    /// The load presets in percent, left to right (the last is "no limit").
-    const PRESETS: [usize; 4] = [10, 50, 80, 100];
-    /// The pause button, at the right of the preset row.
-    const PAUSE: [i32; 4] = [SIZE.0 - MARGIN - 120, 246, SIZE.0 - MARGIN, 270];
-    /// Preset `i`'s button.
-    fn preset(i: usize) -> [i32; 4] {
-        let left = MARGIN + 64 * i as i32;
-        [left, 246, left + 56, 270]
-    }
-    /// What is added to the window's height and to the two buttons' place.
-    fn extra() -> i32 {
-        if preload_gate::enabled() { CONTROLS_HEIGHT } else { 0 }
-    }
-    fn lowered(at: [i32; 4]) -> [i32; 4] {
-        [at[0], at[1] + extra(), at[2], at[3] + extra()]
-    }
-    const DT_LEFT: u32 = 0x0;
-    const DT_CENTER: u32 = 0x1;
-    const DT_VCENTER: u32 = 0x4;
-    const DT_SINGLELINE: u32 = 0x20;
-    const DT_NOPREFIX: u32 = 0x800;
-    const DT_PATH_ELLIPSIS: u32 = 0x4000;
-    const VK_RETURN: usize = 0x0D;
-
-    const fn rgb(r: u32, g: u32, b: u32) -> u32 {
-        r | g << 8 | b << 16
-    }
-    const BACK: u32 = rgb(13, 20, 15);
-    const TRACK: u32 = rgb(30, 42, 34);
-    const GREEN: u32 = rgb(84, 210, 58);
-    const GREEN_HOT: u32 = rgb(120, 232, 92);
-    const WHITE: u32 = rgb(240, 246, 241);
-    const SOFT: u32 = rgb(160, 182, 167);
-    const DIM: u32 = rgb(122, 142, 128);
-    const EDGE: u32 = rgb(70, 92, 76);
-    const INK: u32 = rgb(8, 22, 10);
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn dpi() -> i32 {
-        // SAFETY: a plain query.
-        (unsafe { GetDpiForSystem() } as i32).max(96)
-    }
-
-    fn scaled(v: i32) -> i32 {
-        v * dpi() / 96
-    }
-
-    fn rect(at: [i32; 4]) -> RECT {
-        RECT { left: scaled(at[0]), top: scaled(at[1]), right: scaled(at[2]), bottom: scaled(at[3]) }
-    }
-
-    /// The button at a point of the client area (pixels): 1 play now, 2 quit, 3 to 6 the load
-    /// presets, 7 pause or resume, 0 none.
-    fn button_at(x: i32, y: i32) -> u8 {
-        let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        if inside(rect(lowered(PLAY))) {
-            1
-        } else if inside(rect(lowered(QUIT))) {
-            2
-        } else if extra() > 0 {
-            if let Some(i) = (0..PRESETS.len()).find(|&i| inside(rect(preset(i)))) {
-                3 + i as u8
-            } else if inside(rect(PAUSE)) {
-                7
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    }
-
-    /// A button with a label: filled when `on`, framed otherwise.
-    ///
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn small(dc: HDC, at: [i32; 4], label: &str, on: bool, hot: bool) {
-        unsafe {
-            let r = rect(at);
-            if on {
-                fill(dc, &r, if hot { GREEN_HOT } else { GREEN });
-            } else {
-                if hot {
-                    fill(dc, &r, TRACK);
-                }
-                let edge = CreateSolidBrush(EDGE);
-                FrameRect(dc, &r, edge);
-                DeleteObject(edge);
-            }
-            text(dc, label, at, 14, if on { 600 } else { 400 }, if on { INK } else { SOFT }, DT_CENTER | DT_VCENTER);
-        }
-    }
-
-    /// A load preset or the pause button was pressed.
-    fn pressed_control(button: u8) {
-        match button {
-            3..=6 => control(Control::Limit(PRESETS[button as usize - 3])),
-            _ if PAUSED.load(Ordering::Relaxed) => control(Control::Go),
-            _ => control(Control::Pause),
-        }
-    }
-
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn fill(dc: HDC, r: &RECT, colour: u32) {
-        unsafe {
-            let brush = CreateSolidBrush(colour);
-            FillRect(dc, r, brush);
-            DeleteObject(brush);
-        }
-    }
-
-    /// # Safety
-    /// `dc` is a device context to draw into.
-    unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
-        unsafe {
-            let face = wide(if nvrt_core::i18n::chinese() { "Microsoft YaHei UI" } else { "Segoe UI" });
-            let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-            let old = SelectObject(dc, font);
-            SetTextColor(dc, colour);
-            let mut r = rect(at);
-            let w = wide(what);
-            DrawTextW(dc, w.as_ptr(), -1, &mut r, format | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, old);
-            DeleteObject(font);
-        }
-    }
-
-    /// # Safety
-    /// `dc` is a device context the size of the client area.
-    unsafe fn paint(dc: HDC, client: &RECT) {
-        let p = progress();
-        let (mut step, count, activity) = lines(&p, Instant::now());
-        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("NVRT_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
-        let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let resume = super::RESUME.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if !resume.is_empty() {
-            step = format!("{step}  -  {resume}");
-        }
-        let hover = HOVER.load(Ordering::Relaxed);
-        unsafe {
-            fill(dc, client, BACK);
-            // A green line along the top, the project's colour.
-            fill(dc, &RECT { left: 0, top: 0, right: client.right, bottom: scaled(3) }, GREEN);
-            SetBkMode(dc, 1);
-            let right = SIZE.0 - MARGIN;
-            text(dc, super::tr("preload.title"), [MARGIN, 20, right, 52], 24, 600, WHITE, DT_LEFT);
-            text(dc, &step, [MARGIN, 58, right, 80], 15, 400, SOFT, DT_LEFT);
-            let bar = rect([MARGIN, 92, right, 104]);
-            fill(dc, &bar, TRACK);
-            if p.total > 0 {
-                let width = i64::from(bar.right - bar.left) * p.done.min(p.total) as i64 / p.total as i64;
-                fill(dc, &RECT { right: bar.left + width as i32, ..bar }, GREEN);
-            }
-            text(dc, &count, [MARGIN, 114, right, 136], 15, 400, WHITE, DT_LEFT);
-            text(dc, &activity, [MARGIN, 138, right, 158], 13, 400, SOFT, DT_LEFT);
-            text(dc, super::tr("preload.description"), [MARGIN, 172, right, 192], 13, 400, DIM, DT_LEFT);
-            text(dc, super::tr(hint), [MARGIN, 192, right, 212], 13, 400, DIM, DT_LEFT);
-            if !log.is_empty() {
-                let shown = super::tr_format("preload.log", &[&log]);
-                text(dc, &shown, [MARGIN, 276 + extra(), right, 296 + extra()], 11, 400, DIM, DT_LEFT | DT_PATH_ELLIPSIS);
-            }
-            if extra() > 0 {
-                let (load, paused) = (LOAD.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed));
-                let now = if paused {
-                    super::tr_format("preload.load_paused", &[&load])
-                } else if load >= 100 {
-                    super::tr("preload.load_max").to_string()
-                } else {
-                    super::tr_format("preload.load_now", &[&load])
-                };
-                text(dc, &now, [MARGIN, 218, right, 240], 13, 400, SOFT, DT_LEFT);
-                for (i, p) in PRESETS.iter().enumerate() {
-                    let label = if *p >= 100 { super::tr("preload.load_max_button").to_string() } else { format!("{p} %") };
-                    small(dc, preset(i), &label, load == *p, hover as usize == 3 + i);
-                }
-                let label = super::tr(if paused { "preload.resume_button" } else { "preload.pause" });
-                small(dc, PAUSE, label, paused, hover == 7);
-            }
-            let (play_at, quit_at) = (lowered(PLAY), lowered(QUIT));
-            let play = rect(play_at);
-            fill(dc, &play, if hover == 1 { GREEN_HOT } else { GREEN });
-            text(dc, super::tr("preload.play_now"), play_at, 15, 600, INK, DT_CENTER | DT_VCENTER);
-            let quit = rect(quit_at);
-            if hover == 2 {
-                fill(dc, &quit, TRACK);
-            }
-            let edge = CreateSolidBrush(EDGE);
-            FrameRect(dc, &quit, edge);
-            DeleteObject(edge);
-            text(dc, super::tr("preload.quit"), quit_at, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
-        }
-    }
-
-    unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        let point = || ((lparam & 0xFFFF) as i16 as i32, (lparam >> 16 & 0xFFFF) as i16 as i32);
-        unsafe {
-            match message {
-                WM_ERASEBKGND => return 1,
-                WM_PAINT => {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let dc = BeginPaint(hwnd, &mut ps);
-                    let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    // Drawn off screen and copied over, so nothing flickers.
-                    let mem = CreateCompatibleDC(dc);
-                    let bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
-                    let old = SelectObject(mem, bitmap);
-                    paint(mem, &client);
-                    BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-                    SelectObject(mem, old);
-                    DeleteObject(bitmap);
-                    DeleteDC(mem);
-                    EndPaint(hwnd, &ps);
-                    return 0;
-                }
-                WM_TIMER => {
-                    if ENDED.load(Ordering::Relaxed) {
-                        DestroyWindow(hwnd);
-                    } else {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    return 0;
-                }
-                WM_MOUSEMOVE => {
-                    let (x, y) = point();
-                    let over = button_at(x, y);
-                    if HOVER.swap(over, Ordering::Relaxed) != over {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                    return 0;
-                }
-                WM_LBUTTONUP => {
-                    let (x, y) = point();
-                    let pressed = button_at(x, y);
-                    if pressed >= 3 {
-                        // A load preset or pause: the window stays.
-                        pressed_control(pressed);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    } else if pressed != 0 {
-                        CHOICE.store(pressed, Ordering::Relaxed);
-                        DestroyWindow(hwnd);
-                    }
-                    return 0;
-                }
-                WM_KEYDOWN if wparam == VK_RETURN => {
-                    CHOICE.store(1, Ordering::Relaxed);
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                WM_CLOSE => {
-                    CHOICE.store(2, Ordering::Relaxed);
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                WM_DESTROY => {
-                    KillTimer(hwnd, 1);
-                    PostQuitMessage(0);
-                    return 0;
-                }
-                _ => {}
-            }
-            DefWindowProcW(hwnd, message, wparam, lparam)
-        }
-    }
-
-    /// Shows the window and returns once it is gone: the preload ended, or a choice was made.
-    /// Without a window it waits for the preload's end.
-    pub(super) fn show() {
-        // SAFETY: a window of our own class on this thread, with its message loop.
-        let made = unsafe {
-            let instance = GetModuleHandleW(std::ptr::null());
-            let class = wide("NovaPreload");
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(proc),
-                hInstance: instance,
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                // The program's own icon (the first in its resources, `build.rs`).
-                hIcon: LoadIconW(instance, std::ptr::without_provenance(1)),
-                lpszClassName: class.as_ptr(),
-                ..std::mem::zeroed()
-            };
-            RegisterClassExW(&wc);
-            let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut r = RECT { left: 0, top: 0, right: scaled(SIZE.0), bottom: scaled(SIZE.1 + extra()) };
-            AdjustWindowRect(&mut r, style, 0);
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let title = wide("Nova");
-            let hwnd = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                title.as_ptr(),
-                style,
-                x.max(0),
-                y.max(0),
-                w,
-                h,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                instance,
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                println!("(The preload's window could not be made: {}. It goes on here.)", std::io::Error::last_os_error());
-            }
-            if !hwnd.is_null() {
-                SetTimer(hwnd, 1, 250, None);
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            !hwnd.is_null()
-        };
-        if !made {
-            while !ENDED.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-        }
-    }
-}
+mod window;
 
 #[cfg(test)]
 mod tests {
@@ -968,24 +610,34 @@ mod tests {
 mod demo {
     use super::*;
 
-    /// `NVRT_PRELOAD_DEMO=<seconds>`: the window with a count that moves, to look at it.
+    /// `NVRT_PRELOAD_DEMO=<seconds>`: the window over a made-up preload of that long, through
+    /// its three steps to the saved library, to look at it.
     #[test]
     #[ignore = "opens a window; run with NVRT_PRELOAD_DEMO"]
     fn the_window_for_a_look() {
         let Some(secs) = std::env::var("NVRT_PRELOAD_DEMO").ok().and_then(|v| v.parse::<u64>().ok()) else { return };
         ENDED.store(false, Ordering::Relaxed);
-        *PROGRESS.lock().unwrap() = Progress {
-            step: 2,
-            done: 21000,
-            total: 83559,
-            since: Instant::now().checked_sub(std::time::Duration::from_secs(640)),
-            ..Progress::NEW
-        };
+        SAVED.store(false, Ordering::Relaxed);
+        *PROGRESS.lock().unwrap() = Progress::NEW;
         std::thread::spawn(move || {
-            for _ in 0..secs * 4 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                PROGRESS.lock().unwrap().done += 40;
+            // The counts of a measured first preload, and the share of the time each step took.
+            let steps = [(25_789u64, 0.05f64), (83_559, 0.42), (9_694, 0.53)];
+            let ticks = (secs.max(6) * 20) as f64;
+            for (i, (total, share)) in steps.iter().enumerate() {
+                let n = (ticks * share).max(1.0) as u64;
+                {
+                    let mut p = PROGRESS.lock().unwrap();
+                    *p = Progress { step: i + 1, total: *total, since: Some(Instant::now()), step_since: Some(Instant::now()), ..Progress::NEW };
+                    p.activity = if i == 2 { Activity::Saving } else { Activity::Building };
+                }
+                for k in 1..=n {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let mut p = PROGRESS.lock().unwrap();
+                    p.done = total * k / n;
+                    p.changed = Some(Instant::now());
+                }
             }
+            SAVED.store(true, Ordering::Relaxed);
             ENDED.store(true, Ordering::Relaxed);
         });
         window::show();

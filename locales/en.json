@@ -852,6 +852,7 @@
     "preload.progress.step": "Step {0} of {1}: {2}",
     "preload.progress.step_time": "{0}  ({1} in this step)",
     "preload.quit": "Quit",
+    "preload.ready": "Shaders ready. Starting the game",
     "preload.resume": "resuming an earlier preload",
     "preload.resume_button": "Resume",
     "preload.resume_files": "resuming: {0} files were left",
