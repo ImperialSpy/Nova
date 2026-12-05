@@ -3,10 +3,14 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod brain;
 mod census;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod preload_screen;
+mod progress;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -417,7 +421,7 @@ enum Command {
         jobs: Option<NonZeroUsize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `nvrt_PIPELINE_BOOK=1` write them down), so that the
+    /// (runs with `NVRT_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped. One that
     /// ended a process is left out (`warm-bad.txt`) until the translator, the
@@ -511,6 +515,14 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Show the preload's window over a made-up preload, to look at it.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PreloadScreen {
+        /// How long the made-up preload takes, in seconds.
+        #[arg(long, default_value_t = 40)]
+        seconds: u64,
+    },
     /// Prepare, map and bind a title executable (or the title in a dump
     /// folder); with --execute, run it.
     Run {
@@ -716,21 +728,35 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (NVRT_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
-            let recorded = warm::used_pipelines_recorded()?;
-            let used = preload_used(used, all, recorded);
-            println!(
-                "Pipeline warm-up: {}",
-                if used {
-                    "only pipelines used by earlier runs (--all warms every known pipeline)"
-                } else if recorded {
-                    "every known pipeline (--all)"
-                } else {
-                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
-                }
-            );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            // The brain filling up as it goes (`NVRT_PRELOAD_WINDOW=0`: the console alone).
+            let screen = preload_screen::open();
+            let done = (|| {
+                translate::precompile(paths, jobs)?;
+                let recorded = warm::used_pipelines_recorded()?;
+                let used = preload_used(used, all, recorded);
+                println!(
+                    "Pipeline warm-up: {}",
+                    if used {
+                        "only pipelines used by earlier runs (--all warms every known pipeline)"
+                    } else if recorded {
+                        "every known pipeline (--all)"
+                    } else {
+                        "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
+                    }
+                );
+                warm::run(jobs, None, false, used, None)?;
+                warm::into_library(jobs)
+            })();
+            progress::finish(done.is_ok());
+            if let Some(screen) = screen {
+                screen.close();
+            }
+            done
+        }
+        #[cfg(windows)]
+        Command::PreloadScreen { seconds } => {
+            preload_screen::demo(seconds);
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),

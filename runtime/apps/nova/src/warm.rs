@@ -133,6 +133,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    // The preload's window: counting until `total` is known.
+    crate::progress::step(crate::progress::PIPELINES, None);
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -205,6 +207,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let total = all.len();
+    crate::progress::total(total);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -236,6 +239,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
+                                crate::progress::count(count + state.2);
                                 if count.is_multiple_of(1000) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
                                 }
@@ -259,7 +263,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                     println!("pipeline {n} {}: {why}", keys[n]);
                                     let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
                                     lock(&answered).insert(n);
-                                    lock(&state).2 += 1;
+                                    let mut state = lock(&state);
+                                    state.2 += 1;
+                                    crate::progress::count(state.0.len() + state.2);
+                                    crate::progress::problem();
+                                    drop(state);
                                     rest = after;
                                 }
                                 _ => break,
@@ -444,6 +452,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
+    crate::progress::step(crate::progress::LIBRARY, Some(all.len()));
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -456,6 +465,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    crate::progress::count(n);
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }

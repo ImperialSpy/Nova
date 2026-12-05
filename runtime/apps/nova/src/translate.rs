@@ -185,7 +185,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     // Resolve and validate the optional dump directory once. Doing this inside
     // every worker iteration performs an environment lookup and repository
     // policy check for every shader.
-    let shader_save = std::env::var_os("nvrt_SHADER_SAVE").and_then(|dir| {
+    let shader_save = std::env::var_os("NVRT_SHADER_SAVE").and_then(|dir| {
         let path = PathBuf::from(dir);
         nvrt_core::ensure_outside_repo(&path).ok().map(|_| path)
     });
@@ -221,7 +221,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
                                 continue;
                             }
-                            // `nvrt_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+                            // `NVRT_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
                             // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
                             if let Some(dir) = shader_save.as_deref() {
                                 let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
@@ -575,6 +575,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+    // The preload's window: how far, by the bytes of the files gone through (their shaders are
+    // not counted before they are read).
+    crate::progress::step(crate::progress::SHADERS, None);
     let mut bytes_before = 0;
     for (index, (path, len)) in files.iter().enumerate() {
         let at = (index + 1, files.len(), bytes_before, total_bytes);
@@ -583,7 +586,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             continue;
         };
         let jobs = sources(&data);
+        let handled = AtomicUsize::new(0);
+        let (before, len) = (at.2 as f64, *len as f64);
         for_sources(&jobs, threads, |job| {
+            let h = handled.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_bytes > 0 {
+                crate::progress::part((before + len * h as f64 / jobs.len() as f64) / total_bytes as f64);
+            }
             let Some(bytes) = job.bytes() else { return };
             let hash = blake3::hash(&bytes);
             if !lock(&seen).insert(hash) {
@@ -592,6 +601,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             match contain_panic(|| nvrt_hle::modules::d3d12x::precompile(&bytes)) {
                 Ok(_) => {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    crate::progress::count(n);
                     if n.is_multiple_of(1000) {
                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
                     }
@@ -603,6 +613,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
         });
     }
+    crate::progress::part(1.0);
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -813,7 +824,7 @@ fn translate_programs(
     }
 }
 
-/// `nvrt_SHADER_CENSUS=<file>`: one line per emitted program, appended:
+/// `NVRT_SHADER_CENSUS=<file>`: one line per emitted program, appended:
 /// its label, the console program's instructions by encoding class (a
 /// static count of the whole program, not of one thread's path), and the
 /// host module's instructions by kind (`emit::census::KINDS`).
@@ -822,7 +833,7 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     use nvrt_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("nvrt_SHADER_CENSUS")?;
+        let path = std::env::var_os("NVRT_SHADER_CENSUS")?;
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
         Some(Mutex::new(file))
     }) else {

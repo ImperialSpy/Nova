@@ -25,8 +25,19 @@ walkdir.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The main monitor's size, for the output size's default (`native_1440p::size`).
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+# The main monitor's size, for the output size's default (`native_1440p::size`); the preload's
+# window (`preload_screen`: GDI, DWM's rounded corners, the job its pipeline processes are in).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

@@ -164,7 +164,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Left out: the face-relocation compute and the heat-haze pass
     ("NVRT_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `Nova warm`
-    ("nvrt_PIPELINE_BOOK", "1"),
+    ("NVRT_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("NVRT_SLOT_EVICT", "1"),
@@ -210,7 +210,7 @@ const KEPT: &[&str] = &[
     "NVRT_HOME",
     "NVRT_ADAPTER",
     "NVRT_CONFIG",
-    "nvrt_GAME_DIR",
+    "NVRT_GAME_DIR",
     "NVRT_CACHE_DIR",
     "NVRT_DATA_DIR",
     "NVRT_STREAMLINE_DIR",
@@ -232,7 +232,7 @@ const KEPT: &[&str] = &[
 
 /// A `NVRT_...` variable (in any case, as Windows reads the names) that is not a kept path.
 fn stale_switch(name: &str) -> bool {
-    name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("NVRT_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+    name.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("NVRT_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
@@ -497,6 +497,9 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
                 }
             }
             println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+        }
+        Ok(s) if s.code() == Some(crate::preload_screen::SKIPPED) => {
+            println!("The preload was skipped after {minutes:.1} min; what it did is kept. Starting the game.")
         }
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
@@ -1502,7 +1505,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // title's first frame instead of making them while the world loads.
     // `--set NVRT_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // With or without frame generation: draws wait for their pipelines
-    // (nvrt_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
+    // (NVRT_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
     // A named NVRT_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("NVRT_WARMUP_RESTART");
     let named_cache = std::env::var_os("NVRT_CACHE_DIR").is_some();
@@ -1811,21 +1814,21 @@ mod tests {
 
     /// The clearing takes every `NVRT_...` variable however it is
     /// cased, and leaves the kept paths: Windows reads the names without
-    /// case, so `NVRT_framegen` would answer a `NVRT_FRAMEGEN`
+    /// case, so `nvrt_framegen` would answer a `NVRT_FRAMEGEN`
     /// lookup and survive the settings.
     #[test]
-    fn a_differently_cased_NVRT_leftover_is_cleared_too() {
+    fn a_differently_cased_nvrt_leftover_is_cleared_too() {
         let names = [
-            "NVRT_framegen",
-            "NVRT_Fps",
-            "nvrt_GAME_DIR",
-            "OTHER_Nova",
-            "NVRT_lowercase",
+            "nvrt_framegen",
+            "Nvrt_Fps",
+            "NVRT_GAME_DIR",
+            "OTHER_NVRT",
+            "nvrt_lowercase",
         ];
         let gone = leftovers(names.into_iter().map(String::from));
         assert_eq!(
             gone,
-            ["NVRT_framegen", "NVRT_Fps", "NVRT_lowercase"]
+            ["nvrt_framegen", "Nvrt_Fps", "nvrt_lowercase"]
         );
     }
 
